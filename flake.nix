@@ -22,7 +22,10 @@
           postInstall = ''
             install -Dm644 skills/chit/SKILL.md $out/share/chit/skills/chit/SKILL.md
           '';
-          meta.mainProgram = "chit";
+          meta = {
+            mainProgram = "chit";
+            license = nixpkgs.lib.licenses.asl20;
+          };
         };
         default = chit;
       });

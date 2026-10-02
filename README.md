@@ -155,3 +155,7 @@ Codex to request approval; you can approve `chit` commands permanently.
   at most 100 messages at a time, and marks those read. Your own topic posts
   never count as unread.
 - `--wait` holds the request open until a message arrives, so nothing polls.
+
+## License
+
+Apache License 2.0; see [LICENSE](LICENSE).
