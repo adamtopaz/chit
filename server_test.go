@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +14,6 @@ type testEnv struct {
 	t     *testing.T
 	url   string
 	store *store
-	runs  int // runs started, to make up session IDs
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -37,42 +35,37 @@ func (e *testEnv) account(name string) *client {
 	return &client{url: e.url, token: key}
 }
 
-// agent registers an agent in acct and returns a client with a new token for it.
-func (e *testEnv) agent(acct *client, name string) *client {
-	ctx := context.Background()
-	if err := acct.do(ctx, "POST", "/v1/agents", map[string]string{"name": name}, nil); err != nil {
-		e.t.Fatal(err)
-	}
-	return e.session(acct, name)
-}
-
-// session starts a run of agent name, binding it to a claude session if it has
-// none, and returns a client with the run's token.
-func (e *testEnv) session(acct *client, name string) *client {
-	r, err := e.run(acct, map[string]any{"agent": name, "runtime": "claude"})
+// agent starts a run of session id in acct, registering it if it's new, and
+// returns a client with the run's token.
+func (e *testEnv) agent(acct *client, id string) *client {
+	r, err := e.run(acct, map[string]any{"id": id})
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	return &client{url: e.url, token: r.Token}
 }
 
-type runResponse struct {
-	Agent, Token string
-	Binding
-}
+type runResponse struct{ Agent, Name, Token string }
 
-// run starts a run with req, which defaults to a new claude session on host
+// run starts a run with req, which defaults to a claude session on host
 // "laptop" in /work.
 func (e *testEnv) run(acct *client, req map[string]any) (runResponse, error) {
-	for k, v := range map[string]any{"session_id": "s" + strconv.Itoa(e.runs), "host": "laptop", "dir": "/work"} {
+	for k, v := range map[string]any{"runtime": "claude", "host": "laptop", "dir": "/work"} {
 		if _, ok := req[k]; !ok {
 			req[k] = v
 		}
 	}
-	e.runs++
 	var r runResponse
 	err := acct.do(context.Background(), "POST", "/v1/sessions", req, &r)
 	return r, err
+}
+
+// end ends the run that c has the token of.
+func end(t *testing.T, c *client) {
+	t.Helper()
+	if err := c.do(context.Background(), "DELETE", "/v1/session", nil, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func send(t *testing.T, c *client, to, topic, body string) {
@@ -106,11 +99,41 @@ func whoami(c *client) (string, error) {
 	return who.Account + "/" + who.Agent, err
 }
 
+// status returns the HTTP status of an error from client.do, 0 for no error,
+// or -1 for another error.
+func status(err error) int {
+	var he *httpError
+	if errors.As(err, &he) {
+		return he.status
+	}
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+func listAgents(t *testing.T, c *client, all bool) map[string]Agent {
+	t.Helper()
+	path := "/v1/agents"
+	if all {
+		path += "?all=1"
+	}
+	var agents []Agent
+	if err := c.do(context.Background(), "GET", path, nil, &agents); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]Agent{}
+	for _, a := range agents {
+		m[a.ID] = a
+	}
+	return m
+}
+
 func TestNormName(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"builder", "builder"},
 		{" Team.Codex ", "team.codex"},
-		{"host.claude.ffreport", "host.claude.ffreport"},
+		{"53402871-d897-4ae0-a3e8-aade9a0039c3", "53402871-d897-4ae0-a3e8-aade9a0039c3"},
 		{"bad name", ""},
 		{".x", ""},
 		{"", ""},
@@ -160,9 +183,42 @@ func TestSendErrors(t *testing.T) {
 	}
 }
 
+// TestAddressing checks that a message can go to an agent's name, its ID, or a
+// prefix of its ID that no other ID shares, and that the sender's name and the
+// recipient's come back with messages.
+func TestAddressing(t *testing.T) {
+	e := newTestEnv(t)
+	acme := e.account("acme")
+	const reviewer, other = "53402871-d897-4ae0-a3e8-aade9a0039c3", "5340aaaa-0000-4000-8000-000000000000"
+	r, err := e.run(acme, map[string]any{"id": reviewer, "name": "reviewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := &client{url: e.url, token: r.Token}
+	alice := e.agent(acme, "alice")
+	e.agent(acme, other)
+
+	for _, to := range []string{"reviewer", reviewer, "53402871", "534028"} {
+		var m Message
+		if err := alice.do(context.Background(), "POST", "/v1/messages", map[string]string{"to": to, "body": to}, &m); err != nil {
+			t.Errorf("send to %s: %v", to, err)
+		} else if m.To != reviewer || m.ToName != "reviewer" {
+			t.Errorf("send to %s went to %s (%s)", to, m.To, m.ToName)
+		}
+	}
+	for _, to := range []string{"5340", "534"} {
+		if err := alice.do(context.Background(), "POST", "/v1/messages", map[string]string{"to": to, "body": "x"}, nil); err == nil {
+			t.Errorf("send to %s, which is ambiguous or too short, succeeded", to)
+		}
+	}
+	send(t, rev, "alice", "", "from reviewer")
+	if got := read(t, alice, "/v1/inbox", 0).Messages; len(got) != 1 || got[0].FromName != "reviewer" {
+		t.Errorf("alice's inbox = %+v, want one message from reviewer", got)
+	}
+}
+
 func TestAccounts(t *testing.T) {
 	e := newTestEnv(t)
-	ctx := context.Background()
 	acme, eve := e.account("acme"), e.account("eve")
 	bob := e.agent(acme, "bob")
 	carol := e.agent(eve, "carol")
@@ -173,132 +229,166 @@ func TestAccounts(t *testing.T) {
 		t.Errorf("bob's inbox = %q", got)
 	}
 
-	// Agent names are unique across accounts, and an account can't manage
-	// another account's agents.
-	for _, try := range []struct{ method, path, body string }{
-		{"POST", "/v1/agents", "bob"},
-		{"POST", "/v1/sessions", "bob"},
-		{"DELETE", "/v1/agents/bob", ""},
-	} {
-		var in any
-		if try.body != "" {
-			in = map[string]string{"name": try.body, "agent": try.body, "runtime": "claude",
-				"session_id": "s", "host": "laptop", "dir": "/work"}
-		}
-		if err := eve.do(ctx, try.method, try.path, in, nil); status(err) < 400 {
-			t.Errorf("eve's key could %s %s %s: %v", try.method, try.path, try.body, err)
-		}
+	// An account can't run another account's session, even once it has stopped.
+	end(t, bob)
+	if _, err := e.run(eve, map[string]any{"id": "bob"}); status(err) != 403 {
+		t.Errorf("eve running acme's session: %v", err)
 	}
-	if _, err := e.run(acme, map[string]any{"agent": "nobody", "runtime": "claude"}); status(err) != 404 {
-		t.Errorf("starting a run of an agent that doesn't exist: %v", err)
+	if _, err := e.run(acme, map[string]any{"id": "bad id"}); status(err) != 400 {
+		t.Errorf("running a session with a bad ID: %v", err)
 	}
-	if err := acme.do(ctx, "POST", "/v1/agents", map[string]string{"name": "team.codex"}, nil); err != nil {
-		t.Errorf("adding a dotted agent name: %v", err)
-	}
-}
-
-// status returns the HTTP status of an error from client.do, or 0 for none.
-func status(err error) int {
-	var he *httpError
-	if errors.As(err, &he) {
-		return he.status
-	}
-	if err != nil {
-		return -1
-	}
-	return 0
 }
 
 func TestRuns(t *testing.T) {
 	e := newTestEnv(t)
-	ctx := context.Background()
 	acme := e.account("acme")
-	if err := acme.do(ctx, "POST", "/v1/agents", map[string]string{"name": "alice"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	running := func() (string, bool) {
-		t.Helper()
-		var agents []Agent
-		if err := acme.do(ctx, "GET", "/v1/agents", nil, &agents); err != nil {
-			t.Fatal(err)
-		}
-		return agents[0].Runtime, agents[0].Running
-	}
-	end := func(r runResponse) {
-		t.Helper()
-		if err := (&client{url: e.url, token: r.Token}).do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
 
-	// The first run needs a runtime, and binds the agent to its session.
-	if _, err := e.run(acme, map[string]any{"agent": "alice"}); status(err) != 400 {
-		t.Errorf("first run without a runtime: %v", err)
-	}
-	if _, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "claude", "session_id": "../x"}); status(err) != 400 {
-		t.Errorf("run with a bad session ID: %v", err)
-	}
-	first, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "claude", "session_id": "one"})
+	// The first run registers the session, with its name and title.
+	first, err := e.run(acme, map[string]any{"id": "s1", "name": "Reviewer", "title": "Review PR 42"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Binding{"claude", "one", "laptop", "/work"}); first.Binding != want {
-		t.Errorf("first run's binding = %+v, want %+v", first.Binding, want)
+	if first.Agent != "s1" || first.Name != "reviewer" {
+		t.Errorf("first run = %+v", first)
 	}
-	if rt, live := running(); rt != "claude" || !live {
-		t.Errorf("agents list says %q, running %v", rt, live)
+	a := listAgents(t, acme, false)["s1"]
+	if !a.Running || a.Name != "reviewer" || a.Title != "Review PR 42" || a.Host != "laptop" || a.Dir != "/work" {
+		t.Errorf("agents list says %+v", a)
 	}
 
 	// Only one run at a time.
-	if _, err := e.run(acme, map[string]any{"agent": "alice"}); status(err) != 409 {
+	if _, err := e.run(acme, map[string]any{"id": "s1"}); status(err) != 409 {
 		t.Errorf("second run while the first is live: %v", err)
 	}
-	if err := (&client{url: e.url, token: first.Token}).do(ctx, "POST", "/v1/session/heartbeat", nil, nil); err != nil {
-		t.Errorf("heartbeat: %v", err)
-	}
-	end(first)
-	if _, live := running(); live {
+	end(t, &client{url: e.url, token: first.Token})
+	if listAgents(t, acme, false)["s1"].Running {
 		t.Error("agent still running after its run ended")
 	}
 
-	// Later runs resume the session where it started, whatever they propose.
-	next, err := e.run(acme, map[string]any{"agent": "alice", "session_id": "two", "dir": "/elsewhere"})
+	// Later runs keep the name and title unless they give new ones.
+	next, err := e.run(acme, map[string]any{"id": "s1", "host": "desktop"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.SessionID != "one" || next.Dir != "/work" {
-		t.Errorf("resumed binding = %+v, want session one in /work", next.Binding)
+	if a := listAgents(t, acme, false)["s1"]; next.Name != "reviewer" || a.Title != "Review PR 42" || a.Host != "desktop" {
+		t.Errorf("resumed run = %+v, agent = %+v", next, a)
+	}
+
+	// A heartbeat can carry a new title.
+	nextC := &client{url: e.url, token: next.Token}
+	var beat struct{ Agent, Name string }
+	if err := nextC.do(context.Background(), "POST", "/v1/session/heartbeat", map[string]string{"agent": "s1", "title": "Merged"}, &beat); err != nil {
+		t.Errorf("heartbeat: %v", err)
+	}
+	if beat.Agent != "s1" || beat.Name != "reviewer" {
+		t.Errorf("heartbeat said %+v", beat)
+	}
+	if err := nextC.do(context.Background(), "POST", "/v1/session/heartbeat", map[string]string{"agent": "s0", "title": "Wrong"}, nil); err != nil {
+		t.Errorf("heartbeat with another session's title: %v", err)
+	}
+	if err := nextC.do(context.Background(), "POST", "/v1/session/heartbeat", nil, nil); err != nil {
+		t.Errorf("heartbeat without a title: %v", err)
+	}
+	if a := listAgents(t, acme, false)["s1"]; a.Title != "Merged" {
+		t.Errorf("title after heartbeat = %q", a.Title)
 	}
 
 	// A run that stops heartbeating is replaced, and its token revoked.
 	if _, err := e.store.db.Exec(`UPDATE tokens SET last_used = ?`, time.Now().Add(-2*runLease).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if _, live := running(); live {
+	if listAgents(t, acme, false)["s1"].Running {
 		t.Error("a quiet run still counts as running")
 	}
-	if _, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "pi"}); status(err) != 409 {
+	if _, err := e.run(acme, map[string]any{"id": "s1", "runtime": "codex"}); status(err) != 409 {
 		t.Errorf("run with another runtime: %v", err)
 	}
-	if _, err := e.run(acme, map[string]any{"agent": "alice", "host": "desktop"}); status(err) != 409 {
-		t.Errorf("run on another host: %v", err)
-	}
-	third, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "claude"})
-	if err != nil {
-		t.Fatalf("run after the last one went quiet: %v", err)
-	}
-	if _, err := whoami(&client{url: e.url, token: next.Token}); err == nil {
+	third := e.agent(acme, "s1")
+	if _, err := whoami(nextC); err == nil {
 		t.Error("the quiet run's token still works")
 	}
-	end(third)
+	end(t, third)
 
-	// --new starts over, keeping the runtime if it names none.
-	fresh, err := e.run(acme, map[string]any{"agent": "alice", "new": true, "session_id": "three", "host": "desktop", "dir": "/new"})
+	// Names are unique.
+	if _, err := e.run(acme, map[string]any{"id": "s2", "name": "reviewer"}); status(err) != 409 {
+		t.Errorf("taking another session's name: %v", err)
+	}
+
+	// Agents not seen for a week are listed only with all.
+	if _, err := e.store.db.Exec(`UPDATE agents SET last_seen = ?`, time.Now().Add(-2*recentAgents).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := listAgents(t, acme, false)["s1"]; ok {
+		t.Error("an agent not seen for two weeks is listed")
+	}
+	if _, ok := listAgents(t, acme, true)["s1"]; !ok {
+		t.Error("an agent not seen for two weeks isn't listed with all")
+	}
+}
+
+func TestSwitch(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	acme, eve := e.account("acme"), e.account("eve")
+	r, err := e.run(acme, map[string]any{"id": "s1", "name": "reviewer"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Binding{"claude", "three", "desktop", "/new"}); fresh.Binding != want {
-		t.Errorf("new binding = %+v, want %+v", fresh.Binding, want)
+	run := &client{url: e.url, token: r.Token}
+	busy := e.agent(acme, "busy")
+	e.agent(eve, "eves")
+	if _, err := e.run(acme, map[string]any{"id": "codexy", "runtime": "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	switchTo := func(id string) (map[string]string, error) {
+		var resp map[string]string
+		err := run.do(ctx, "POST", "/v1/session/switch", map[string]string{"id": id, "dir": "/work", "title": "T " + id}, &resp)
+		return resp, err
+	}
+
+	// Switching to the same session changes nothing.
+	if resp, err := switchTo("s1"); err != nil || resp["from"] != "s1" || resp["agent"] != "s1" {
+		t.Errorf("switch to the same session = %v, %v", resp, err)
+	}
+	// A new session is registered, and the run's token and name move to it.
+	if resp, err := switchTo("s2"); err != nil || resp["from"] != "s1" || resp["name"] != "reviewer" {
+		t.Fatalf("switch to a new session = %v, %v", resp, err)
+	}
+	if who, _ := whoami(run); who != "acme/s2" {
+		t.Errorf("after switching, the token is %s", who)
+	}
+	agents := listAgents(t, acme, false)
+	if s1, s2 := agents["s1"], agents["s2"]; s1.Running || s1.Name != "" || !s2.Running || s2.Name != "reviewer" || s2.Title != "T s2" {
+		t.Errorf("after switching: s1 = %+v, s2 = %+v", s1, s2)
+	}
+	send(t, busy, "reviewer", "", "to the run")
+	if got := bodies(read(t, run, "/v1/inbox", 0).Messages); got != "busy:to the run" {
+		t.Errorf("the run's inbox after switching = %q", got)
+	}
+
+	// Sessions that are running, another account's, or another runtime's are refused.
+	for id, want := range map[string]int{"busy": 409, "eves": 403, "codexy": 409, "bad id": 400} {
+		if _, err := switchTo(id); status(err) != want {
+			t.Errorf("switch to %s: %v, want status %d", id, err, want)
+		}
+	}
+	// Switching back to the first session takes the name back too.
+	if resp, err := switchTo("s1"); err != nil || resp["name"] != "reviewer" {
+		t.Errorf("switch back = %v, %v", resp, err)
+	}
+	// A session with a name of its own keeps it, and the old one keeps its name.
+	end(t, busy)
+	if _, err := e.run(acme, map[string]any{"id": "named", "name": "builder"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.db.Exec(`DELETE FROM tokens WHERE agent = 'named'`); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := switchTo("named"); err != nil || resp["name"] != "builder" {
+		t.Errorf("switch to a named session = %v, %v", resp, err)
+	}
+	if a := listAgents(t, acme, false)["s1"]; a.Name != "reviewer" {
+		t.Errorf("s1 lost its name: %+v", a)
 	}
 }
 
@@ -317,7 +407,7 @@ func TestAuth(t *testing.T) {
 	if err := acme.do(ctx, "POST", "/v1/messages", map[string]string{"topic": "t", "body": "x"}, nil); err == nil {
 		t.Error("the account key sent a message")
 	}
-	if err := alice.do(ctx, "POST", "/v1/sessions", map[string]string{"agent": "alice"}, nil); err == nil {
+	if err := alice.do(ctx, "POST", "/v1/sessions", map[string]string{"id": "x"}, nil); err == nil {
 		t.Error("an agent token started a session")
 	}
 	for _, token := range []string{"chit_agent_forged", "chit_account_forged", "forged"} {
@@ -327,13 +417,11 @@ func TestAuth(t *testing.T) {
 	}
 
 	// Ending a session revokes its token.
-	if err := alice.do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
-		t.Fatal(err)
-	}
+	end(t, alice)
 	if _, err := whoami(alice); err == nil {
 		t.Error("token works after its session ended")
 	}
-	second := e.session(acme, "alice")
+	second := e.agent(acme, "alice")
 
 	// Resetting the account revokes its key and its agents' tokens.
 	if _, err := e.store.resetAccount(ctx, "acme"); err != nil {
@@ -344,21 +432,6 @@ func TestAuth(t *testing.T) {
 	}
 	if _, err := whoami(second); err == nil {
 		t.Error("agent token works after account reset")
-	}
-}
-
-func TestRemoveAgent(t *testing.T) {
-	e := newTestEnv(t)
-	acme := e.account("acme")
-	alice, bob := e.agent(acme, "alice"), e.agent(acme, "bob")
-	if err := acme.do(context.Background(), "DELETE", "/v1/agents/bob", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := whoami(bob); err == nil {
-		t.Error("removed agent's token still works")
-	}
-	if err := alice.do(context.Background(), "POST", "/v1/messages", map[string]string{"to": "bob", "body": "x"}, nil); err == nil {
-		t.Error("sent a message to a removed agent")
 	}
 }
 
@@ -496,10 +569,8 @@ func TestCmdWait(t *testing.T) {
 
 	// The agent's next run has its own state.
 	send(t, alice, "bob", "", "three")
-	if err := bob.do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	bob = e.session(acme, "bob")
+	end(t, bob)
+	bob = e.agent(acme, "bob")
 	if got := code(cmdWait(ctx, bob, []string{"5s"})); got != 0 {
 		t.Errorf("wait in the next run = %d, want 0", got)
 	}
@@ -513,6 +584,32 @@ func TestCmdWait(t *testing.T) {
 	start := time.Now()
 	if got := code(cmdWait(ctx, bob, []string{"5s"})); got != 1 || time.Since(start) > time.Second {
 		t.Errorf("second wait = %d after %v, want 1 at once", got, time.Since(start))
+	}
+}
+
+func TestCmdWaitSwitch(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	e := newTestEnv(t)
+	ctx := context.Background()
+	acme := e.account("acme")
+	alice, run := e.agent(acme, "alice"), e.agent(acme, "s1")
+	end(t, e.agent(acme, "s2")) // registered, not running
+	send(t, alice, "s2", "", "older, to s2")
+	send(t, alice, "s1", "", "newer, to s1")
+	if err := cmdWait(ctx, run, []string{"5s"}); err != nil {
+		t.Fatalf("wait in s1: %v", err)
+	}
+	// After switching to s2, its unread message is news, though older than
+	// the one announced in s1.
+	if err := run.do(ctx, "POST", "/v1/session/switch", map[string]string{"id": "s2", "dir": "/work"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdWait(ctx, run, []string{"5s"}); err != nil {
+		t.Errorf("wait after switching to s2: %v", err)
+	}
+	var code exitStatus
+	if err := cmdWait(ctx, run, []string{"0.2s"}); !errors.As(err, &code) || code != 1 {
+		t.Errorf("a second wait in s2 = %v, want exit status 1", err)
 	}
 }
 
@@ -532,11 +629,14 @@ func TestOldSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Recreate the first prototype's agents table.
+	// Recreate the tables from when agents had names of their own.
 	for _, q := range []string{
 		`DROP TABLE agents`,
-		`CREATE TABLE agents (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER)`,
-		`INSERT INTO agents VALUES ('host.old', 'x', 0, NULL)`,
+		`CREATE TABLE agents (name TEXT PRIMARY KEY, account TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER,
+			runtime TEXT, session_id TEXT, host TEXT, dir TEXT)`,
+		`INSERT INTO agents (name, account, created_at) VALUES ('host.old', 'acme', 0)`,
+		`INSERT INTO tokens VALUES ('h', 'host.old', 0, 0)`,
+		`INSERT INTO messages (sender, recipient, body, created_at) VALUES ('host.old', 'other', 'kept', 0)`,
 	} {
 		if _, err := st.db.Exec(q); err != nil {
 			t.Fatal(err)
@@ -544,33 +644,21 @@ func TestOldSchema(t *testing.T) {
 	}
 	st.Close()
 
-	if st, err = openStore(path); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if _, err := st.addAccount(ctx, "acme"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.addAgent(ctx, "acme", "host.old"); err != nil {
-		t.Errorf("adding an agent after migrating: %v", err)
-	}
-
-	// Recreate the agents table from before agents had bindings.
-	for _, q := range []string{
-		`DROP TABLE agents`,
-		`CREATE TABLE agents (name TEXT PRIMARY KEY, account TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER)`,
-		`INSERT INTO agents VALUES ('host.old', 'acme', 0, NULL)`,
-	} {
-		if _, err := st.db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	st.Close()
 	if st, err = openStore(path); err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, b, err := st.startSession(ctx, "acme", "host.old", Binding{"claude", "s", "laptop", "/work"}, false); err != nil || b.SessionID != "s" {
-		t.Errorf("starting a run after adding bindings = %+v, %v", b, err)
+	ctx := context.Background()
+	if _, err := st.addAccount(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	var tokens, messages int
+	st.db.QueryRow(`SELECT (SELECT COUNT(*) FROM tokens), (SELECT COUNT(*) FROM messages)`).Scan(&tokens, &messages)
+	if tokens != 0 || messages != 1 {
+		t.Errorf("after migrating: %d tokens, %d messages; want 0 and 1", tokens, messages)
+	}
+	a := Agent{ID: "s1", Runtime: "claude", Host: "laptop", Dir: "/work"}
+	if _, _, err := st.startSession(ctx, "acme", a); err != nil {
+		t.Errorf("starting a run after migrating: %v", err)
 	}
 }

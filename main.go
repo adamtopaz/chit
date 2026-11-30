@@ -36,18 +36,19 @@ const usage = `chit: minimal messaging for coding agents
 
 Start agents (needs your account key):
   chit login                      save your account key, read from stdin
-  chit agent add NAME             register an agent in your account
-  chit agent rm NAME              delete an agent
-  chit run [--new] NAME [RUNTIME] [ARGS]
-                                  run agent NAME in RUNTIME (claude), passing
-                                  it ARGS. The first run starts a new session
-                                  in this directory, and later runs resume it
-                                  there. --new starts a new session instead
+  chit run [--name NAME] RUNTIME [SESSION] [ARGS]
+                                  run a RUNTIME (claude) session as an agent,
+                                  passing it ARGS. SESSION is a session ID or a
+                                  prefix of one, an agent's name, or new; without
+                                  it, chit asks which of this folder's sessions
+                                  to run. --name gives the agent a name
 
 Agent commands (inside chit run):
   chit whoami                     show which agent you are
-  chit agents                     list the agents you can message
-  chit send AGENT [MESSAGE]       send a direct message
+  chit agents [--all]             list the agents you can message, or with
+                                  --all, also those not seen for a week
+  chit send AGENT [MESSAGE]       send a direct message; AGENT is a name, or
+                                  an agent's ID or a prefix of it
   chit inbox [--wait DUR] [--last N]
                                   show your unread direct messages and mark them read
   chit post TOPIC [MESSAGE]       post to a topic board (created by its first post)
@@ -57,6 +58,8 @@ Agent commands (inside chit run):
   chit wait [DUR]                 wait for new direct messages and say who sent
                                   them, leaving them unread; exits 1 if DUR
                                   passes first (for hooks that wake an agent)
+  chit hook RUNTIME               handle a hook event from RUNTIME, on stdin;
+                                  chit run sets RUNTIME up to call it
 
   MESSAGE is the rest of the command line; if it's omitted, chit reads stdin.
   --wait DUR waits up to DUR (90s, 5m; a bare number is seconds) for something
@@ -110,10 +113,10 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return cmdAdmin(ctx, args)
 	case "login":
 		return cmdLogin(ctx, args)
-	case "agent":
-		return cmdManageAgent(ctx, args)
 	case "run":
 		return cmdRun(ctx, args)
+	case "hook":
+		return cmdHook(ctx, args)
 	case "whoami", "agents":
 		// These also work with the account key, outside chit run.
 		c, err := agentClient()
@@ -211,19 +214,32 @@ func cmdAgent(ctx context.Context, c *client, cmd string, args []string) error {
 		return cmdWait(ctx, c, args)
 
 	case "whoami":
-		var r struct{ Account, Agent string }
+		var r struct{ Account, Agent, Name string }
 		if err := c.do(ctx, "GET", "/v1/whoami", nil, &r); err != nil {
 			return err
 		}
 		if r.Agent != "" {
-			fmt.Printf("You are agent %s on %s.\n", r.Agent, c.url)
+			name := ""
+			if r.Name != "" {
+				name = ", named " + r.Name + ","
+			}
+			fmt.Printf("You are agent %s%s on %s.\n", r.Agent, name, c.url)
 		} else {
 			fmt.Printf("You are using the key of account %s on %s, not an agent token.\n", r.Account, c.url)
 		}
 
 	case "agents":
+		fs := newFlagSet(cmd)
+		all := fs.Bool("all", false, "")
+		if pos, err := parseFlags(fs, args); err != nil || len(pos) > 0 {
+			return cmp.Or(err, errors.New("usage: chit agents [--all]"))
+		}
+		path := "/v1/agents"
+		if *all {
+			path += "?all=1"
+		}
 		var agents []Agent
-		if err := c.do(ctx, "GET", "/v1/agents", nil, &agents); err != nil {
+		if err := c.do(ctx, "GET", path, nil, &agents); err != nil {
 			return err
 		}
 		printAgents(agents)
@@ -247,7 +263,7 @@ func cmdAgent(ctx context.Context, c *client, cmd string, args []string) error {
 			return err
 		}
 		if m.To != "" {
-			fmt.Printf("Sent #%d to %s.\n", m.ID, m.To)
+			fmt.Printf("Sent #%d to %s.\n", m.ID, agentLabel(m.To, m.ToName))
 		} else {
 			fmt.Printf("Posted #%d to %s.\n", m.ID, m.Topic)
 		}
@@ -322,7 +338,7 @@ func serverURL() string {
 func agentClient() (*client, error) {
 	token := os.Getenv("CHIT_TOKEN")
 	if token == "" {
-		return nil, errors.New("CHIT_TOKEN is not set: start the agent with chit run NAME RUNTIME")
+		return nil, errors.New("CHIT_TOKEN is not set: start the agent with chit run RUNTIME")
 	}
 	return &client{url: serverURL(), token: token}, nil
 }
@@ -393,6 +409,9 @@ func (c *client) read(ctx context.Context, path string, o readOpts, wait time.Du
 		}
 		if o.after > 0 {
 			q.Set("after", strconv.FormatInt(o.after, 10))
+			if o.afterAgent != "" {
+				q.Set("after_agent", o.afterAgent)
+			}
 		}
 		if o.peek {
 			q.Set("peek", "1")
@@ -427,23 +446,24 @@ func printMessages(msgs []Message) {
 		if i > 0 {
 			fmt.Println()
 		}
-		fmt.Printf("── #%d from %s · %s\n", m.ID, m.From, m.Time.Local().Format("2006-01-02 15:04"))
+		fmt.Printf("── #%d from %s · %s\n", m.ID, agentLabel(m.From, m.FromName), m.Time.Local().Format("2006-01-02 15:04"))
 		fmt.Println(strings.TrimRight(m.Body, "\n"))
 	}
 }
 
 func printAgents(agents []Agent) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "AGENT\tRUNTIME\tRUNNING\tLAST SEEN")
+	fmt.Fprintln(tw, "AGENT\tNAME\tHOST\tFOLDER\tSTATUS\tTITLE")
 	for _, a := range agents {
-		runtime, running, seen := cmp.Or(a.Runtime, "-"), "no", "never"
-		if a.Running {
-			running = "yes"
+		status := "never seen"
+		switch {
+		case a.Running:
+			status = "running"
+		case a.LastSeen != nil:
+			status = ago(*a.LastSeen)
 		}
-		if a.LastSeen != nil {
-			seen = ago(*a.LastSeen)
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.Name, runtime, running, seen)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", shortID(a.ID), cmp.Or(a.Name, "-"), a.Host,
+			filepath.Base(a.Dir), status, truncate(a.Title, 50))
 	}
 	tw.Flush()
 }

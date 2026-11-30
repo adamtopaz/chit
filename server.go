@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -83,11 +82,10 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/whoami", s.authed(s.handleWhoami))
 	mux.HandleFunc("GET /v1/agents", s.authed(s.handleAgents))
-	mux.HandleFunc("POST /v1/agents", s.accountOnly(s.handleAddAgent))
-	mux.HandleFunc("DELETE /v1/agents/{agent}", s.accountOnly(s.handleRemoveAgent))
 	mux.HandleFunc("POST /v1/sessions", s.accountOnly(s.handleStartSession))
 	mux.HandleFunc("DELETE /v1/session", s.agentOnly(s.handleEndSession))
 	mux.HandleFunc("POST /v1/session/heartbeat", s.agentOnly(s.handleHeartbeat))
+	mux.HandleFunc("POST /v1/session/switch", s.agentOnly(s.handleSwitch))
 	mux.HandleFunc("POST /v1/messages", s.agentOnly(s.handleSend))
 	mux.HandleFunc("GET /v1/inbox", s.agentOnly(s.handleInbox))
 	mux.HandleFunc("GET /v1/topics", s.agentOnly(s.handleTopics))
@@ -155,11 +153,19 @@ func validName(w http.ResponseWriter, kind, name string) (string, bool) {
 }
 
 func (s *server) handleWhoami(w http.ResponseWriter, r *http.Request, c caller) {
-	writeJSON(w, http.StatusOK, map[string]string{"account": c.account, "agent": c.agent})
+	var name string
+	if c.agent != "" {
+		var err error
+		if name, err = s.store.agentName(r.Context(), c.agent); err != nil {
+			internalError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"account": c.account, "agent": c.agent, "name": name})
 }
 
 func (s *server) handleAgents(w http.ResponseWriter, r *http.Request, c caller) {
-	agents, err := s.store.listAgents(r.Context())
+	agents, err := s.store.listAgents(r.Context(), r.URL.Query().Get("all") == "1")
 	if err != nil {
 		internalError(w, err)
 		return
@@ -167,99 +173,99 @@ func (s *server) handleAgents(w http.ResponseWriter, r *http.Request, c caller) 
 	writeJSON(w, http.StatusOK, agents)
 }
 
-func (s *server) handleAddAgent(w http.ResponseWriter, r *http.Request, account string) {
-	var req struct{ Name string }
-	if !decode(w, r, &req) {
-		return
-	}
-	agent, ok := validName(w, "agent", req.Name)
-	if !ok {
-		return
-	}
-	err := s.store.addAgent(r.Context(), account, agent)
-	if errors.Is(err, errAgentExists) {
-		writeError(w, http.StatusConflict, agent+" already exists")
-		return
-	}
-	if err != nil {
-		internalError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]string{"name": agent})
-}
-
-func (s *server) handleRemoveAgent(w http.ResponseWriter, r *http.Request, account string) {
-	agent, ok := validName(w, "agent", r.PathValue("agent"))
-	if !ok {
-		return
-	}
-	err := s.store.removeAgent(r.Context(), account, agent)
-	if errors.Is(err, errNoSuchAgent) {
-		writeError(w, http.StatusNotFound, "your account has no agent named "+agent)
-		return
-	}
-	if err != nil {
-		internalError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"name": agent})
-}
-
-// handleStartSession starts a run of an agent. The request carries the binding
-// to give the agent if it has none yet, or if new is set: chit run makes up a
-// session ID for it every time, and uses the one that comes back.
+// handleStartSession starts a run of an agent: a runtime session, which this
+// registers to the account the first time it runs.
 func (s *server) handleStartSession(w http.ResponseWriter, r *http.Request, account string) {
-	var req struct {
-		Agent string `json:"agent"`
-		Binding
-		New bool `json:"new"`
-	}
-	if !decode(w, r, &req) {
+	var a Agent
+	if !decode(w, r, &a) {
 		return
 	}
-	agent, ok := validName(w, "agent", req.Agent)
-	if !ok {
+	var ok bool
+	if a.ID, ok = validName(w, "session ID", a.ID); !ok {
 		return
 	}
-	if req.Runtime != "" && !nameRE.MatchString(req.Runtime) {
-		writeError(w, http.StatusBadRequest, "invalid runtime "+strconv.Quote(req.Runtime))
+	if a.Runtime, ok = validName(w, "runtime", a.Runtime); !ok {
 		return
 	}
-	if !sessionIDRE.MatchString(req.SessionID) || req.Host == "" || len(req.Host) > 255 ||
-		!strings.HasPrefix(req.Dir, "/") || len(req.Dir) > 4096 {
-		writeError(w, http.StatusBadRequest, "give a session_id, a host and an absolute dir")
+	if a.Name != "" {
+		if a.Name, ok = validName(w, "name", a.Name); !ok {
+			return
+		}
+	}
+	if a.Host == "" || len(a.Host) > 255 || !strings.HasPrefix(a.Dir, "/") || len(a.Dir) > 4096 || len(a.Title) > 1024 {
+		writeError(w, http.StatusBadRequest, "give a host, an absolute dir and a title of up to 1 KiB")
 		return
 	}
 
-	token, b, err := s.store.startSession(r.Context(), account, agent, req.Binding, req.New)
+	token, info, err := s.store.startSession(r.Context(), account, a)
 	switch {
-	case errors.Is(err, errNoSuchAgent):
-		writeError(w, http.StatusNotFound, "your account has no agent named "+agent+"; create it with chit agent add")
-	case errors.Is(err, errRunning):
-		writeError(w, http.StatusConflict, agent+" is already running on "+b.Host)
-	case errors.Is(err, errUnbound):
-		writeError(w, http.StatusBadRequest, agent+" has no session yet; start one with chit run "+agent+" RUNTIME")
+	case errors.Is(err, errNotYours):
+		writeError(w, http.StatusForbidden, "session "+a.ID+" belongs to another account")
 	case errors.Is(err, errWrongRuntime):
-		writeError(w, http.StatusConflict, fmt.Sprintf("%s runs %s, not %s; chit run --new %s %s starts a new session",
-			agent, b.Runtime, req.Runtime, agent, req.Runtime))
-	case errors.Is(err, errWrongHost):
-		writeError(w, http.StatusConflict, fmt.Sprintf("%s's %s session is on %s; run it there, or start a new session here with chit run --new %s",
-			agent, b.Runtime, b.Host, agent))
+		writeError(w, http.StatusConflict, "session "+a.ID+" is a "+info+" session, not "+a.Runtime)
+	case errors.Is(err, errRunning):
+		writeError(w, http.StatusConflict, "session "+a.ID+" is already running on "+info)
+	case errors.Is(err, errNameTaken):
+		writeError(w, http.StatusConflict, "the name "+a.Name+" belongs to session "+info)
 	case err != nil:
 		internalError(w, err)
 	default:
-		writeJSON(w, http.StatusCreated, struct {
-			Agent string `json:"agent"`
-			Token string `json:"token"`
-			Binding
-		}{agent, token, b})
+		writeJSON(w, http.StatusCreated, map[string]string{"agent": a.ID, "name": info, "token": token})
 	}
 }
 
-// handleHeartbeat does nothing: chit run calls it to keep its run live, and
-// authenticating the request is what records that.
+// handleHeartbeat keeps a run live: authenticating the request is what records
+// that. It can also carry the session's current title. It answers with the
+// session the run is in, which a switch may have changed.
 func (s *server) handleHeartbeat(w http.ResponseWriter, r *http.Request, c caller) {
-	w.WriteHeader(http.StatusNoContent)
+	// The title is the agent's, if the request says which; it may not be the
+	// caller's any more, if the run has just switched sessions.
+	var req struct{ Agent, Title string }
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	if req.Title != "" && len(req.Title) <= 1024 && (req.Agent == "" || req.Agent == c.agent) {
+		if err := s.store.setTitle(r.Context(), c.agent, req.Title); err != nil {
+			internalError(w, err)
+			return
+		}
+	}
+	name, dir, err := s.store.agentInfo(r.Context(), c.agent)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"agent": c.agent, "name": name, "dir": dir})
+}
+
+// handleSwitch moves the caller's run to another session of its runtime, which
+// it has switched to: Claude Code's /clear and /resume do.
+func (s *server) handleSwitch(w http.ResponseWriter, r *http.Request, c caller) {
+	var a Agent
+	if !decode(w, r, &a) {
+		return
+	}
+	var ok bool
+	if a.ID, ok = validName(w, "session ID", a.ID); !ok {
+		return
+	}
+	if !strings.HasPrefix(a.Dir, "/") || len(a.Dir) > 4096 || len(a.Title) > 1024 {
+		writeError(w, http.StatusBadRequest, "give an absolute dir and a title of up to 1 KiB")
+		return
+	}
+	prev, info, err := s.store.switchSession(r.Context(), bearer(r), a)
+	switch {
+	case errors.Is(err, errNotYours):
+		writeError(w, http.StatusForbidden, "session "+a.ID+" belongs to another account")
+	case errors.Is(err, errWrongRuntime):
+		writeError(w, http.StatusConflict, "session "+a.ID+" is a "+info+" session")
+	case errors.Is(err, errRunning):
+		writeError(w, http.StatusConflict, "session "+a.ID+" is already running on "+info)
+	case err != nil:
+		internalError(w, err)
+	default:
+		writeJSON(w, http.StatusOK, map[string]string{"agent": a.ID, "name": info, "from": prev})
+	}
 }
 
 func (s *server) handleEndSession(w http.ResponseWriter, r *http.Request, c caller) {
@@ -290,21 +296,20 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 	m := Message{From: c.agent, Body: req.Body}
 	var err error
 	if req.To != "" {
-		if m.To, err = normName("agent", req.To); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		to := strings.ToLower(strings.TrimSpace(req.To))
+		m.To, err = s.store.resolveAgent(r.Context(), to)
+		switch {
+		case errors.Is(err, errNoSuchAgent):
+			writeError(w, http.StatusNotFound, "no agent is named "+to+" or has an ID starting with it")
 			return
-		}
-		if m.To == c.agent {
-			writeError(w, http.StatusBadRequest, "you can't message yourself")
+		case errors.Is(err, errAmbiguous):
+			writeError(w, http.StatusConflict, "more than one agent has an ID starting with "+to+"; give more of it")
 			return
-		}
-		ok, err := s.store.agentExists(r.Context(), m.To)
-		if err != nil {
+		case err != nil:
 			internalError(w, err)
 			return
-		}
-		if !ok {
-			writeError(w, http.StatusNotFound, "no agent named "+m.To)
+		case m.To == c.agent:
+			writeError(w, http.StatusBadRequest, "you can't message yourself")
 			return
 		}
 	} else if m.Topic, err = normName("topic", req.Topic); err != nil {
@@ -316,11 +321,18 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request, c caller) {
 		internalError(w, err)
 		return
 	}
+	if m.To != "" {
+		if m.ToName, err = s.store.agentName(r.Context(), m.To); err != nil {
+			internalError(w, err)
+			return
+		}
+	}
 	s.hub.broadcast()
 	writeJSON(w, http.StatusCreated, m)
 }
 
 type readResponse struct {
+	Agent    string    `json:"agent,omitempty"` // inbox only: whose inbox it is
 	Messages []Message `json:"messages"`
 	More     int       `json:"more"`             // unread messages not returned yet
 	Topics   []Topic   `json:"topics,omitempty"` // inbox only: topics with unread posts
@@ -331,6 +343,7 @@ func (s *server) handleInbox(w http.ResponseWriter, r *http.Request, c caller) {
 	if !ok {
 		return
 	}
+	resp.Agent = c.agent
 	topics, err := s.store.topics(r.Context(), c.agent)
 	if err != nil {
 		internalError(w, err)
@@ -383,6 +396,9 @@ func (s *server) readStream(w http.ResponseWriter, r *http.Request, me string, s
 			writeError(w, http.StatusBadRequest, "bad after: "+v)
 			return readResponse{}, false
 		}
+	}
+	if a := q.Get("after_agent"); a != "" && a != me {
+		o.after = 0 // the run has switched sessions since it learned after
 	}
 	o.peek = q.Get("peek") == "1"
 	if v := q.Get("wait"); v != "" {

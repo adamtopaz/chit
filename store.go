@@ -23,16 +23,18 @@ CREATE TABLE IF NOT EXISTS accounts (
 	key_hash   TEXT NOT NULL UNIQUE,
 	created_at INTEGER NOT NULL
 );
+-- An agent is one session of a coding agent runtime, such as Claude Code, and
+-- its ID is the runtime's own ID for the session. chit run registers it.
 CREATE TABLE IF NOT EXISTS agents (
-	name       TEXT PRIMARY KEY,
+	id         TEXT PRIMARY KEY,
 	account    TEXT NOT NULL,
+	runtime    TEXT NOT NULL,
+	name       TEXT UNIQUE,             -- optional, to send to it by
+	title      TEXT NOT NULL DEFAULT '', -- the runtime's title for the session
+	host       TEXT NOT NULL,           -- where it last ran
+	dir        TEXT NOT NULL,           -- the directory it runs in
 	created_at INTEGER NOT NULL,
-	last_seen  INTEGER,
-	-- The runtime session that every chit run of the agent resumes; see Binding.
-	runtime    TEXT,
-	session_id TEXT,
-	host       TEXT,
-	dir        TEXT
+	last_seen  INTEGER
 );
 -- One token per chit run, deleted when its command exits. A run is live while
 -- it keeps using its token; see runLease.
@@ -75,40 +77,44 @@ const (
 	// chit run sends a heartbeat more often than this, so a run that was killed
 	// stops blocking new runs of its agent within runLease.
 	runLease = 90 * time.Second
+	// recentAgents is how long chit agents keeps listing an agent that has stopped.
+	recentAgents = 7 * 24 * time.Hour
+	// minPrefix is the shortest prefix of an agent's ID that can stand for it.
+	minPrefix = 4
 )
 
 var (
-	nameRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	sessionIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 	errBadToken      = errors.New("invalid token")
 	errAccountExists = errors.New("account already exists")
 	errNoSuchAccount = errors.New("no such account")
-	errAgentExists   = errors.New("agent already exists")
 	errNoSuchAgent   = errors.New("no such agent")
+	errAmbiguous     = errors.New("more than one agent matches")
+	errNotYours      = errors.New("agent belongs to another account")
 	errRunning       = errors.New("agent is already running")
-	errUnbound       = errors.New("agent has no session yet")
 	errWrongRuntime  = errors.New("agent runs another runtime")
-	errWrongHost     = errors.New("agent's session is on another host")
+	errNameTaken     = errors.New("another agent has that name")
 )
 
-// normName lowercases an account, agent or topic name and checks that it is valid.
-// Agent names are unique across the server, whichever account owns the agent.
+// normName lowercases a name or ID and checks that it is valid.
 func normName(kind, s string) (string, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if !nameRE.MatchString(s) {
-		return "", fmt.Errorf("invalid %s name %q: use up to 64 of a-z 0-9 . _ -, starting with a letter or digit", kind, s)
+		return "", fmt.Errorf("invalid %s %q: use up to 64 of a-z 0-9 . _ -, starting with a letter or digit", kind, s)
 	}
 	return s, nil
 }
 
 type Message struct {
-	ID    int64     `json:"id"`
-	From  string    `json:"from"`
-	To    string    `json:"to,omitempty"`
-	Topic string    `json:"topic,omitempty"`
-	Body  string    `json:"body"`
-	Time  time.Time `json:"time"`
+	ID       int64     `json:"id"`
+	From     string    `json:"from"`
+	FromName string    `json:"from_name,omitempty"` // the sender's name, if it has one
+	To       string    `json:"to,omitempty"`
+	ToName   string    `json:"to_name,omitempty"` // set when sending only
+	Topic    string    `json:"topic,omitempty"`
+	Body     string    `json:"body"`
+	Time     time.Time `json:"time"`
 }
 
 type Account struct {
@@ -118,20 +124,14 @@ type Account struct {
 }
 
 type Agent struct {
-	Name     string     `json:"name"`
-	Runtime  string     `json:"runtime,omitempty"` // empty until its first run
+	ID       string     `json:"id"`
+	Name     string     `json:"name,omitempty"`
+	Runtime  string     `json:"runtime"`
+	Title    string     `json:"title,omitempty"`
+	Host     string     `json:"host"`
+	Dir      string     `json:"dir"`
 	Running  bool       `json:"running"`
 	LastSeen *time.Time `json:"last_seen,omitempty"`
-}
-
-// A Binding ties an agent to one session of a coding agent runtime, such as
-// Claude Code. The agent's first run starts the session, and every later run
-// resumes it, on the same host and in the same directory.
-type Binding struct {
-	Runtime   string `json:"runtime"`
-	SessionID string `json:"session_id"` // the runtime's own ID for the session
-	Host      string `json:"host"`
-	Dir       string `json:"dir"`
 }
 
 type Topic struct {
@@ -177,27 +177,15 @@ func openStore(path string) (*store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	// The first prototype gave each agent a single token and had no accounts.
-	// Its agents can't be carried over, so drop them; their messages stay.
-	var old int
-	err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'token_hash'`).Scan(&old)
-	if err == nil && old > 0 {
-		_, err = db.Exec(`DROP TABLE agents`)
+	// Agents used to have names of their own rather than being runtime sessions.
+	// They can't be carried over, so drop them; their messages stay.
+	var cols, hasID int
+	err = db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(name = 'id'), 0) FROM pragma_table_info('agents')`).Scan(&cols, &hasID)
+	if err == nil && cols > 0 && hasID == 0 {
+		_, err = db.Exec(`DROP TABLE agents; DROP TABLE IF EXISTS tokens; DROP TABLE IF EXISTS cursors`)
 	}
 	if err == nil {
 		_, err = db.Exec(schema)
-	}
-	// Agents had no bindings before chit run resumed sessions.
-	var bound int
-	if err == nil {
-		err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'runtime'`).Scan(&bound)
-	}
-	if err == nil && bound == 0 {
-		for _, col := range []string{"runtime", "session_id", "host", "dir"} {
-			if _, err = db.Exec(`ALTER TABLE agents ADD COLUMN ` + col + ` TEXT`); err != nil {
-				break
-			}
-		}
 	}
 	if err != nil {
 		db.Close()
@@ -244,7 +232,7 @@ func (s *store) resetAccount(ctx context.Context, name string) (string, error) {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return errNoSuchAccount
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent IN (SELECT name FROM agents WHERE account = ?)`, name)
+		_, err = tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent IN (SELECT id FROM agents WHERE account = ?)`, name)
 		return err
 	})
 	return key, err
@@ -261,8 +249,8 @@ func (s *store) removeAccount(ctx context.Context, name string) error {
 			return errNoSuchAccount
 		}
 		for _, q := range []string{
-			`DELETE FROM tokens WHERE agent IN (SELECT name FROM agents WHERE account = ?)`,
-			`DELETE FROM cursors WHERE agent IN (SELECT name FROM agents WHERE account = ?)`,
+			`DELETE FROM tokens WHERE agent IN (SELECT id FROM agents WHERE account = ?)`,
+			`DELETE FROM cursors WHERE agent IN (SELECT id FROM agents WHERE account = ?)`,
 			`DELETE FROM agents WHERE account = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, name); err != nil {
@@ -293,42 +281,14 @@ func (s *store) listAccounts(ctx context.Context) ([]Account, error) {
 	return accounts, rows.Err()
 }
 
-// addAgent registers agent in account.
-func (s *store) addAgent(ctx context.Context, account, agent string) error {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO agents (name, account, created_at) VALUES (?, ?, ?)
-		ON CONFLICT (name) DO NOTHING`, agent, account, time.Now().UnixMilli())
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return errAgentExists
-	}
-	return nil
-}
-
-// removeAgent deletes an agent of account, with its tokens and read cursors.
-// Its messages stay in the history.
-func (s *store) removeAgent(ctx context.Context, account, agent string) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM agents WHERE name = ? AND account = ?`, agent, account)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return errNoSuchAgent
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent = ?`, agent); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM cursors WHERE agent = ?`, agent)
-		return err
-	})
-}
-
-func (s *store) listAgents(ctx context.Context) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, COALESCE(runtime, ''), last_seen,
-		EXISTS (SELECT 1 FROM tokens WHERE agent = agents.name AND last_used >= ?)
-		FROM agents ORDER BY name`, time.Now().Add(-runLease).UnixMilli())
+// listAgents lists agents, most recently seen first: all of them, or only those
+// seen within recentAgents.
+func (s *store) listAgents(ctx context.Context, all bool) ([]Agent, error) {
+	now := time.Now()
+	rows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(name, ''), runtime, title, host, dir, last_seen,
+		EXISTS (SELECT 1 FROM tokens WHERE agent = agents.id AND last_used >= ?)
+		FROM agents WHERE ? OR last_seen >= ? ORDER BY last_seen DESC, id`,
+		now.Add(-runLease).UnixMilli(), all, now.Add(-recentAgents).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +297,7 @@ func (s *store) listAgents(ctx context.Context) ([]Agent, error) {
 	for rows.Next() {
 		var a Agent
 		var seen sql.NullInt64
-		if err := rows.Scan(&a.Name, &a.Runtime, &seen, &a.Running); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Runtime, &a.Title, &a.Host, &a.Dir, &seen, &a.Running); err != nil {
 			return nil, err
 		}
 		if seen.Valid {
@@ -349,83 +309,218 @@ func (s *store) listAgents(ctx context.Context) ([]Agent, error) {
 	return agents, rows.Err()
 }
 
-func (s *store) agentExists(ctx context.Context, agent string) (bool, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM agents WHERE name = ?`, agent).Scan(&n)
-	return n > 0, err
+// resolveAgent returns the ID of the agent that ref stands for: its name, its
+// ID, or a prefix of its ID at least minPrefix long that no other ID shares.
+func (s *store) resolveAgent(ctx context.Context, ref string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM agents WHERE name = ? OR id = ? ORDER BY name = ? DESC`,
+		ref, ref, ref).Scan(&id)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return id, err
+	}
+	if len(ref) < minPrefix {
+		return "", errNoSuchAgent
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM agents WHERE substr(id, 1, ?) = ? LIMIT 2`, len(ref), ref)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		if err := rows.Scan(&id); err != nil {
+			return "", err
+		}
+		ids = append(ids, id)
+	}
+	switch {
+	case rows.Err() != nil:
+		return "", rows.Err()
+	case len(ids) == 0:
+		return "", errNoSuchAgent
+	case len(ids) > 1:
+		return "", errAmbiguous
+	}
+	return ids[0], nil
 }
 
-// startSession starts a run of an agent of account and issues its token, unless
-// the agent already has a live run. It returns the agent's binding, which is want
-// if the agent had none or fresh is set. Otherwise want must name the same
-// runtime, or none, and the same host; the binding comes back with the error if
-// not, and with errRunning.
-func (s *store) startSession(ctx context.Context, account, agent string, want Binding, fresh bool) (string, Binding, error) {
+// agentName returns an agent's name, or "" if it has none.
+func (s *store) agentName(ctx context.Context, id string) (string, error) {
+	var name string
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(name, '') FROM agents WHERE id = ?`, id).Scan(&name)
+	return name, err
+}
+
+// startSession starts a run of agent a and issues its token. The agent is
+// registered to account if this is its first run; otherwise it must belong to
+// account, run the same runtime and have no live run. The run records a's host,
+// directory and title, and its name if it has one; an empty name or title keeps
+// the old one. It returns the agent's name, or with errRunning the host it runs
+// on, or with errNameTaken the ID of the agent with that name.
+func (s *store) startSession(ctx context.Context, account string, a Agent) (token, info string, err error) {
 	token, hash := newSecret(agentTokenPrefix)
-	var b Binding
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT COALESCE(runtime, ''), COALESCE(session_id, ''),
-			COALESCE(host, ''), COALESCE(dir, '') FROM agents WHERE name = ? AND account = ?`,
-			agent, account).Scan(&b.Runtime, &b.SessionID, &b.Host, &b.Dir)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errNoSuchAgent
-		}
-		if err != nil {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		var owner, runtime, host string
+		err := tx.QueryRowContext(ctx, `SELECT account, runtime, host FROM agents WHERE id = ?`, a.ID).
+			Scan(&owner, &runtime, &host)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
 			return err
+		case owner != account:
+			return errNotYours
+		case runtime != a.Runtime:
+			info = runtime
+			return errWrongRuntime
 		}
 
 		now := time.Now()
 		var live bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tokens WHERE agent = ? AND last_used >= ?)`,
-			agent, now.Add(-runLease).UnixMilli()).Scan(&live)
+			a.ID, now.Add(-runLease).UnixMilli()).Scan(&live)
 		if err != nil {
 			return err
 		}
 		if live {
+			info = host
 			return errRunning
 		}
-
-		switch {
-		case b.Runtime == "" || fresh:
-			if want.Runtime == "" {
-				want.Runtime = b.Runtime // --new without a runtime keeps the old one
+		if a.Name != "" {
+			err := tx.QueryRowContext(ctx, `SELECT id FROM agents WHERE name = ? AND id != ?`, a.Name, a.ID).Scan(&info)
+			if err == nil {
+				return errNameTaken
 			}
-			if want.Runtime == "" {
-				return errUnbound
-			}
-			b = want
-			_, err = tx.ExecContext(ctx, `UPDATE agents SET runtime = ?, session_id = ?, host = ?, dir = ? WHERE name = ?`,
-				b.Runtime, b.SessionID, b.Host, b.Dir, agent)
-			if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-		case want.Runtime != "" && want.Runtime != b.Runtime:
-			return errWrongRuntime
-		case want.Host != b.Host:
-			return errWrongHost
 		}
 
-		// The agent's other tokens belong to runs that ended without saying so.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent = ? OR last_used < ?`,
-			agent, now.Add(-tokenIdle).UnixMilli()); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO tokens (hash, agent, created_at, last_used) VALUES (?, ?, ?, ?)`,
-			hash, agent, now.UnixMilli(), now.UnixMilli())
+		err = tx.QueryRowContext(ctx, `
+			INSERT INTO agents (id, account, runtime, name, title, host, dir, created_at, last_seen)
+			VALUES (?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET
+				name = COALESCE(excluded.name, name),
+				title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,
+				host = excluded.host, dir = excluded.dir, last_seen = excluded.last_seen
+			RETURNING COALESCE(name, '')`,
+			a.ID, account, a.Runtime, a.Name, a.Title, a.Host, a.Dir, now.UnixMilli(), now.UnixMilli()).Scan(&info)
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE agents SET last_seen = ? WHERE name = ?`, now.UnixMilli(), agent)
+		// The agent's other tokens belong to runs that ended without saying so.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent = ? OR last_used < ?`,
+			a.ID, now.Add(-tokenIdle).UnixMilli()); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO tokens (hash, agent, created_at, last_used) VALUES (?, ?, ?, ?)`,
+			hash, a.ID, now.UnixMilli(), now.UnixMilli())
 		return err
 	})
 	if err != nil {
-		return "", b, err
+		return "", info, err
 	}
-	return token, b, nil
+	return token, info, nil
+}
+
+// switchSession moves the run that holds token to session a.ID, as when Claude
+// Code's /clear or /resume changes the session the run is in. The token stays
+// the same, so the runtime keeps using it, but now as a.ID. A session the
+// account hasn't run yet is registered, with a's directory and title; one it
+// has must run the same runtime and have no live run. The run's name moves with
+// it, unless a.ID has a name of its own. It returns the session the run was in
+// and the new one's name, or with errRunning the host that one runs on.
+func (s *store) switchSession(ctx context.Context, token string, a Agent) (prev, info string, err error) {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		var cur Agent
+		var account string
+		err := tx.QueryRowContext(ctx, `SELECT a.id, a.account, a.runtime, a.host, COALESCE(a.name, '')
+			FROM tokens t JOIN agents a ON a.id = t.agent WHERE t.hash = ?`, hashSecret(token)).
+			Scan(&cur.ID, &account, &cur.Runtime, &cur.Host, &cur.Name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errBadToken
+		}
+		if err != nil {
+			return err
+		}
+		prev = cur.ID
+		if a.ID == cur.ID {
+			info = cur.Name
+			return nil
+		}
+
+		now := time.Now().UnixMilli()
+		var owner, runtime, name, host string
+		err = tx.QueryRowContext(ctx, `SELECT account, runtime, COALESCE(name, ''), host FROM agents WHERE id = ?`, a.ID).
+			Scan(&owner, &runtime, &name, &host)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			_, err = tx.ExecContext(ctx, `INSERT INTO agents (id, account, runtime, title, host, dir, created_at, last_seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, account, cur.Runtime, a.Title, cur.Host, a.Dir, now, now)
+			if err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case owner != account:
+			return errNotYours
+		case runtime != cur.Runtime:
+			info = runtime
+			return errWrongRuntime
+		default:
+			var live bool
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tokens WHERE agent = ? AND last_used >= ?)`,
+				a.ID, time.Now().Add(-runLease).UnixMilli()).Scan(&live)
+			if err != nil {
+				return err
+			}
+			if live {
+				info = host
+				return errRunning
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE agents SET title = CASE WHEN ? != '' THEN ? ELSE title END,
+				host = ?, last_seen = ? WHERE id = ?`, a.Title, a.Title, cur.Host, now, a.ID)
+			if err != nil {
+				return err
+			}
+		}
+
+		info = name
+		if name == "" && cur.Name != "" {
+			info = cur.Name
+			if _, err := tx.ExecContext(ctx, `UPDATE agents SET name = NULL WHERE id = ?`, cur.ID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE agents SET name = ? WHERE id = ?`, cur.Name, a.ID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET last_seen = ? WHERE id = ?`, now, cur.ID); err != nil {
+			return err
+		}
+		// a.ID's other tokens belong to runs that ended without saying so.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent = ?`, a.ID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE tokens SET agent = ? WHERE hash = ?`, a.ID, hashSecret(token))
+		return err
+	})
+	return prev, info, err
+}
+
+// agentInfo returns an agent's name and directory.
+func (s *store) agentInfo(ctx context.Context, id string) (name, dir string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(name, ''), dir FROM agents WHERE id = ?`, id).Scan(&name, &dir)
+	return name, dir, err
 }
 
 func (s *store) endSession(ctx context.Context, token string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM tokens WHERE hash = ?`, hashSecret(token))
+	return err
+}
+
+// setTitle records an agent's current title, as its runtime names the session.
+func (s *store) setTitle(ctx context.Context, agent, title string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agents SET title = ? WHERE id = ?`, title, agent)
 	return err
 }
 
@@ -442,7 +537,7 @@ func (s *store) authenticate(ctx context.Context, secret string) (caller, error)
 		err = s.db.QueryRowContext(ctx, `UPDATE tokens SET last_used = ? WHERE hash = ? RETURNING agent`,
 			now, hash).Scan(&c.agent)
 		if err == nil {
-			err = s.db.QueryRowContext(ctx, `UPDATE agents SET last_seen = ? WHERE name = ? RETURNING account`,
+			err = s.db.QueryRowContext(ctx, `UPDATE agents SET last_seen = ? WHERE id = ? RETURNING account`,
 				now, c.agent).Scan(&c.account)
 		}
 	default:
@@ -463,9 +558,10 @@ func (s *store) addMessage(ctx context.Context, m *Message) error {
 
 // readOpts changes what store.read returns.
 type readOpts struct {
-	last  int   // return the last messages instead of the unread ones
-	after int64 // skip unread messages up to this ID
-	peek  bool  // don't mark anything read
+	last       int    // return the last messages instead of the unread ones
+	after      int64  // skip unread messages up to this ID
+	afterAgent string // but only if reading this agent's messages
+	peek       bool   // don't mark anything read
 }
 
 // read returns the messages in st that agent hasn't read yet, oldest first, and marks
@@ -486,14 +582,15 @@ func (s *store) read(ctx context.Context, agent string, st stream, o readOpts) (
 		return nil, 0, err
 	}
 
-	const cols = `SELECT id, sender, COALESCE(recipient, ''), COALESCE(topic, ''), body, created_at FROM messages`
-	where := ` WHERE ` + st.column + ` = ?`
+	const cols = `SELECT m.id, m.sender, COALESCE(a.name, ''), COALESCE(m.recipient, ''), COALESCE(m.topic, ''),
+		m.body, m.created_at FROM messages m LEFT JOIN agents a ON a.id = m.sender`
+	where := ` WHERE m.` + st.column + ` = ?`
 	var rows *sql.Rows
 	if o.last > 0 {
-		rows, err = tx.QueryContext(ctx, `SELECT * FROM (`+cols+where+` ORDER BY id DESC LIMIT ?) ORDER BY id`,
+		rows, err = tx.QueryContext(ctx, `SELECT * FROM (`+cols+where+` ORDER BY m.id DESC LIMIT ?) ORDER BY 1`,
 			st.value, o.last)
 	} else {
-		rows, err = tx.QueryContext(ctx, cols+where+` AND id > ? AND sender != ? ORDER BY id LIMIT ?`,
+		rows, err = tx.QueryContext(ctx, cols+where+` AND m.id > ? AND m.sender != ? ORDER BY m.id LIMIT ?`,
 			st.value, max(cursor, o.after), agent, pageSize)
 	}
 	if err != nil {
@@ -506,7 +603,7 @@ func (s *store) read(ctx context.Context, agent string, st stream, o readOpts) (
 
 	newCursor := msgs[len(msgs)-1].ID
 	var more int
-	err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`+where+` AND id > ? AND sender != ?`,
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages m`+where+` AND m.id > ? AND m.sender != ?`,
 		st.value, newCursor, agent).Scan(&more)
 	if err != nil {
 		return nil, 0, err
@@ -568,7 +665,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	for rows.Next() {
 		var m Message
 		var created int64
-		if err := rows.Scan(&m.ID, &m.From, &m.To, &m.Topic, &m.Body, &created); err != nil {
+		if err := rows.Scan(&m.ID, &m.From, &m.FromName, &m.To, &m.Topic, &m.Body, &created); err != nil {
 			return nil, err
 		}
 		m.Time = time.UnixMilli(created)

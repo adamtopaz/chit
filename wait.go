@@ -37,7 +37,7 @@ func cmdWait(ctx context.Context, c *client, args []string) error {
 		return err
 	}
 	defer state.Close()
-	after := readWaitState(state)
+	agent, after := readWaitState(state)
 
 	deadline := time.Now().Add(time.Duration(limit))
 	for {
@@ -47,14 +47,19 @@ func cmdWait(ctx context.Context, c *client, args []string) error {
 				return exitStatus(1)
 			}
 		}
-		resp, err := c.read(ctx, "/v1/inbox", readOpts{after: after, peek: true}, wait)
+		resp, err := c.read(ctx, "/v1/inbox", readOpts{after: after, afterAgent: agent, peek: true}, wait)
 		if err != nil {
 			return err
+		}
+		if resp.Agent != agent {
+			// The run has switched sessions, so the server ignored after:
+			// whatever is unread in this inbox is news.
+			agent, after = resp.Agent, 0
 		}
 		if len(resp.Messages) == 0 {
 			continue
 		}
-		if err := writeWaitState(state, resp.Messages[len(resp.Messages)-1].ID); err != nil {
+		if err := writeWaitState(state, agent, resp.Messages[len(resp.Messages)-1].ID); err != nil {
 			return err
 		}
 		fmt.Println(announce(resp.Messages, resp.More))
@@ -68,15 +73,15 @@ func announce(msgs []Message, more int) string {
 	if n := len(msgs) + more; n > 1 {
 		var from []string
 		for _, m := range msgs {
-			if !slices.Contains(from, m.From) {
-				from = append(from, m.From)
+			if label := agentLabel(m.From, m.FromName); !slices.Contains(from, label) {
+				from = append(from, label)
 			}
 		}
 		return fmt.Sprintf("chit: %d new direct messages from %s. Read them with: chit inbox",
 			n, strings.Join(from, ", "))
 	}
 	return fmt.Sprintf("chit: new direct message #%d from %s. Read it with: chit inbox",
-		msgs[0].ID, msgs[0].From)
+		msgs[0].ID, agentLabel(msgs[0].From, msgs[0].FromName))
 }
 
 // waitStatePath is where chit wait keeps the last message it announced for the
@@ -117,20 +122,23 @@ func lockWaitState(token string) (*os.File, error) {
 	return f, nil
 }
 
-func readWaitState(f *os.File) int64 {
-	b := make([]byte, 32)
+// readWaitState returns the agent whose inbox chit wait last read, and the ID
+// of the last message it announced there.
+func readWaitState(f *os.File) (string, int64) {
+	b := make([]byte, 256)
 	n, _ := f.ReadAt(b, 0) // a short read ends in io.EOF
-	id, err := strconv.ParseInt(strings.TrimSpace(string(b[:n])), 10, 64)
+	agent, last, _ := strings.Cut(strings.TrimSpace(string(b[:n])), " ")
+	id, err := strconv.ParseInt(last, 10, 64)
 	if err != nil {
-		return 0 // a new or damaged file: announce everything unread
+		return "", 0 // a new or damaged file: announce everything unread
 	}
-	return id
+	return agent, id
 }
 
-func writeWaitState(f *os.File, id int64) error {
+func writeWaitState(f *os.File, agent string, id int64) error {
 	if err := f.Truncate(0); err != nil {
 		return err
 	}
-	_, err := f.WriteAt([]byte(strconv.FormatInt(id, 10)+"\n"), 0)
+	_, err := f.WriteAt([]byte(agent+" "+strconv.FormatInt(id, 10)+"\n"), 0)
 	return err
 }
