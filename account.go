@@ -143,6 +143,9 @@ func cmdRun(ctx context.Context, args []string) error {
 		if err := agent.do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "chit: couldn't revoke %s's token: %v\n", session.Agent, err)
 		}
+		if path, err := waitStatePath(session.Token); err == nil {
+			os.Remove(path) // chit wait's state for this run, if it made any
+		}
 	}()
 
 	cmd := exec.Command(args[1], args[2:]...)

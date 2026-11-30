@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -61,7 +62,7 @@ func send(t *testing.T, c *client, to, topic, body string) {
 
 func read(t *testing.T, c *client, path string, last int) readResponse {
 	t.Helper()
-	resp, err := c.read(context.Background(), path, last, 0)
+	resp, err := c.read(context.Background(), path, readOpts{last: last}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +273,7 @@ func TestWait(t *testing.T) {
 		send(t, alice, "bob", "", "ping")
 	}()
 	start := time.Now()
-	resp, err := bob.read(context.Background(), "/v1/inbox", 0, 10*time.Second)
+	resp, err := bob.read(context.Background(), "/v1/inbox", readOpts{}, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,12 +285,118 @@ func TestWait(t *testing.T) {
 	}
 
 	start = time.Now()
-	resp, err = bob.read(context.Background(), "/v1/inbox", 0, 300*time.Millisecond)
+	resp, err = bob.read(context.Background(), "/v1/inbox", readOpts{}, 300*time.Millisecond)
 	if err != nil || len(resp.Messages) != 0 {
 		t.Fatalf("empty wait = %v, %v", resp.Messages, err)
 	}
 	if d := time.Since(start); d < 300*time.Millisecond {
 		t.Errorf("empty wait returned after %v", d)
+	}
+}
+
+func TestPeekAfter(t *testing.T) {
+	e := newTestEnv(t)
+	acme := e.account("acme")
+	alice, bob := e.agent(acme, "alice"), e.agent(acme, "bob")
+	ctx := context.Background()
+
+	send(t, alice, "bob", "", "one")
+	send(t, alice, "bob", "", "two")
+	peek := func(after int64) readResponse {
+		t.Helper()
+		resp, err := bob.read(ctx, "/v1/inbox", readOpts{after: after, peek: true}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	first := peek(0)
+	if got := bodies(first.Messages); got != "alice:one,alice:two" {
+		t.Fatalf("peek = %q", got)
+	}
+	if got := bodies(peek(first.Messages[0].ID).Messages); got != "alice:two" {
+		t.Errorf("peek after #1 = %q", got)
+	}
+	if got := peek(first.Messages[1].ID).Messages; len(got) != 0 {
+		t.Errorf("peek after #2 = %v", got)
+	}
+	// Peeking marked nothing read, and after doesn't move the cursor back.
+	if got := bodies(read(t, bob, "/v1/inbox", 0).Messages); got != "alice:one,alice:two" {
+		t.Errorf("inbox after peeking = %q", got)
+	}
+	if got := peek(0).Messages; len(got) != 0 {
+		t.Errorf("peek after reading = %v", got)
+	}
+}
+
+func TestCmdWait(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	e := newTestEnv(t)
+	acme := e.account("acme")
+	alice, bob := e.agent(acme, "alice"), e.agent(acme, "bob")
+	ctx := context.Background()
+	code := func(err error) int {
+		var s exitStatus
+		if errors.As(err, &s) {
+			return int(s)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return 0
+	}
+
+	if got := code(cmdWait(ctx, bob, []string{"0.2s"})); got != 1 {
+		t.Errorf("wait with nothing new = %d, want 1", got)
+	}
+	send(t, alice, "bob", "", "one")
+	if got := code(cmdWait(ctx, bob, []string{"5s"})); got != 0 {
+		t.Errorf("wait with a new message = %d, want 0", got)
+	}
+	// The message is still unread, but it has been announced.
+	if got := code(cmdWait(ctx, bob, []string{"0.2s"})); got != 1 {
+		t.Errorf("wait after announcing = %d, want 1", got)
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		send(t, alice, "bob", "", "two")
+	}()
+	if got := code(cmdWait(ctx, bob, []string{"5s"})); got != 0 {
+		t.Errorf("wait for a later message = %d, want 0", got)
+	}
+	if got := bodies(read(t, bob, "/v1/inbox", 0).Messages); got != "alice:one,alice:two" {
+		t.Errorf("inbox after waits = %q", got)
+	}
+
+	// The agent's next run has its own state.
+	send(t, alice, "bob", "", "three")
+	if err := bob.do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	bob = e.session(acme, "bob")
+	if got := code(cmdWait(ctx, bob, []string{"5s"})); got != 0 {
+		t.Errorf("wait in the next run = %d, want 0", got)
+	}
+
+	// Only one wait per run at a time.
+	lock, err := lockWaitState(bob.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	start := time.Now()
+	if got := code(cmdWait(ctx, bob, []string{"5s"})); got != 1 || time.Since(start) > time.Second {
+		t.Errorf("second wait = %d after %v, want 1 at once", got, time.Since(start))
+	}
+}
+
+func TestAnnounce(t *testing.T) {
+	msgs := []Message{{ID: 7, From: "alice"}, {ID: 8, From: "bob"}, {ID: 9, From: "alice"}}
+	if got, want := announce(msgs[:1], 0), "chit: new direct message #7 from alice. Read it with: chit inbox"; got != want {
+		t.Errorf("announce one = %q", got)
+	}
+	if got, want := announce(msgs, 2), "chit: 5 new direct messages from alice, bob. Read them with: chit inbox"; got != want {
+		t.Errorf("announce several = %q", got)
 	}
 }
 

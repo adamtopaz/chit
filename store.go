@@ -378,11 +378,18 @@ func (s *store) addMessage(ctx context.Context, m *Message) error {
 		m.From, nullIfEmpty(m.To), nullIfEmpty(m.Topic), m.Body, m.Time.UnixMilli()).Scan(&m.ID)
 }
 
+// readOpts changes what store.read returns.
+type readOpts struct {
+	last  int   // return the last messages instead of the unread ones
+	after int64 // skip unread messages up to this ID
+	peek  bool  // don't mark anything read
+}
+
 // read returns the messages in st that agent hasn't read yet, oldest first, and marks
 // them read. It skips the agent's own messages and returns at most pageSize, plus the
-// number still unread. If last > 0 it instead returns the last messages in st, read
+// number still unread. If o.last > 0 it instead returns the last messages in st, read
 // or not, and marks the whole stream read.
-func (s *store) read(ctx context.Context, agent string, st stream, last int) ([]Message, int, error) {
+func (s *store) read(ctx context.Context, agent string, st stream, o readOpts) ([]Message, int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, err
@@ -399,12 +406,12 @@ func (s *store) read(ctx context.Context, agent string, st stream, last int) ([]
 	const cols = `SELECT id, sender, COALESCE(recipient, ''), COALESCE(topic, ''), body, created_at FROM messages`
 	where := ` WHERE ` + st.column + ` = ?`
 	var rows *sql.Rows
-	if last > 0 {
+	if o.last > 0 {
 		rows, err = tx.QueryContext(ctx, `SELECT * FROM (`+cols+where+` ORDER BY id DESC LIMIT ?) ORDER BY id`,
-			st.value, last)
+			st.value, o.last)
 	} else {
 		rows, err = tx.QueryContext(ctx, cols+where+` AND id > ? AND sender != ? ORDER BY id LIMIT ?`,
-			st.value, cursor, agent, pageSize)
+			st.value, max(cursor, o.after), agent, pageSize)
 	}
 	if err != nil {
 		return nil, 0, err
@@ -420,6 +427,9 @@ func (s *store) read(ctx context.Context, agent string, st stream, last int) ([]
 		st.value, newCursor, agent).Scan(&more)
 	if err != nil {
 		return nil, 0, err
+	}
+	if o.peek {
+		return msgs, more, nil
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO cursors (agent, stream, last_id) VALUES (?, ?, ?)
 		ON CONFLICT (agent, stream) DO UPDATE SET last_id = max(last_id, excluded.last_id)`,

@@ -326,20 +326,27 @@ func (s *server) handleReadTopic(w http.ResponseWriter, r *http.Request, c calle
 	}
 }
 
-// readStream reads st for me, honouring the last and wait query parameters. With
-// wait, it holds the request open until something arrives or the wait runs out.
-// If it returns false it has already written an error.
+// readStream reads st for me, honouring the last, after, peek and wait query
+// parameters (see readOpts). With wait, it holds the request open until something
+// arrives or the wait runs out. If it returns false it has already written an error.
 func (s *server) readStream(w http.ResponseWriter, r *http.Request, me string, st stream) (readResponse, bool) {
 	q := r.URL.Query()
-	var last int
+	var o readOpts
 	var wait time.Duration
 	var err error
 	if v := q.Get("last"); v != "" {
-		if last, err = strconv.Atoi(v); err != nil || last < 0 {
+		if o.last, err = strconv.Atoi(v); err != nil || o.last < 0 {
 			writeError(w, http.StatusBadRequest, "bad last: "+v)
 			return readResponse{}, false
 		}
 	}
+	if v := q.Get("after"); v != "" {
+		if o.after, err = strconv.ParseInt(v, 10, 64); err != nil || o.after < 0 {
+			writeError(w, http.StatusBadRequest, "bad after: "+v)
+			return readResponse{}, false
+		}
+	}
+	o.peek = q.Get("peek") == "1"
 	if v := q.Get("wait"); v != "" {
 		if wait, err = time.ParseDuration(v); err != nil || wait < 0 {
 			writeError(w, http.StatusBadRequest, "bad wait: "+v)
@@ -350,13 +357,13 @@ func (s *server) readStream(w http.ResponseWriter, r *http.Request, me string, s
 
 	for {
 		changed := s.hub.changed() // before reading, so no message slips between the two
-		msgs, more, err := s.store.read(r.Context(), me, st, last)
+		msgs, more, err := s.store.read(r.Context(), me, st, o)
 		if err != nil {
 			internalError(w, err)
 			return readResponse{}, false
 		}
 		remaining := time.Until(deadline)
-		if len(msgs) > 0 || last > 0 || remaining <= 0 {
+		if len(msgs) > 0 || o.last > 0 || remaining <= 0 {
 			return readResponse{Messages: msgs, More: more}, true
 		}
 		timer := time.NewTimer(remaining)

@@ -51,6 +51,9 @@ Agent commands (inside chit run):
   chit topics                     list topics with your unread counts
   chit read TOPIC [--wait DUR] [--last N]
                                   show unread posts in a topic and mark them read
+  chit wait [DUR]                 wait for new direct messages and say who sent
+                                  them, leaving them unread; exits 1 if DUR
+                                  passes first (for hooks that wake an agent)
 
   MESSAGE is the rest of the command line; if it's omitted, chit reads stdin.
   --wait DUR waits up to DUR (90s, 5m; a bare number is seconds) for something
@@ -117,7 +120,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 			}
 		}
 		return cmdAgent(ctx, c, cmd, args)
-	case "send", "post", "inbox", "read", "topics":
+	case "send", "post", "inbox", "read", "topics", "wait":
 		c, err := agentClient()
 		if err != nil {
 			return err
@@ -201,6 +204,9 @@ func cmdAdmin(ctx context.Context, args []string) error {
 
 func cmdAgent(ctx context.Context, c *client, cmd string, args []string) error {
 	switch cmd {
+	case "wait":
+		return cmdWait(ctx, c, args)
+
 	case "whoami":
 		var r struct{ Account, Agent string }
 		if err := c.do(ctx, "GET", "/v1/whoami", nil, &r); err != nil {
@@ -278,7 +284,7 @@ func cmdAgent(ctx context.Context, c *client, cmd string, args []string) error {
 		} else if len(pos) != 0 {
 			return errors.New("usage: chit inbox [--wait DUR] [--last N]")
 		}
-		resp, err := c.read(ctx, path, *last, time.Duration(wait))
+		resp, err := c.read(ctx, path, readOpts{last: *last}, time.Duration(wait))
 		if err != nil {
 			return err
 		}
@@ -367,12 +373,18 @@ func (c *client) do(ctx context.Context, method, path string, in, out any) error
 }
 
 // read fetches unread messages from path, waiting up to wait for some to arrive.
-func (c *client) read(ctx context.Context, path string, last int, wait time.Duration) (readResponse, error) {
+func (c *client) read(ctx context.Context, path string, o readOpts, wait time.Duration) (readResponse, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		q := url.Values{}
-		if last > 0 {
-			q.Set("last", strconv.Itoa(last))
+		if o.last > 0 {
+			q.Set("last", strconv.Itoa(o.last))
+		}
+		if o.after > 0 {
+			q.Set("after", strconv.FormatInt(o.after, 10))
+		}
+		if o.peek {
+			q.Set("peek", "1")
 		}
 		if w := min(time.Until(deadline), waitChunk); w > 0 {
 			q.Set("wait", w.Round(time.Millisecond).String())
@@ -381,7 +393,7 @@ func (c *client) read(ctx context.Context, path string, last int, wait time.Dura
 		if err := c.do(ctx, "GET", path+"?"+q.Encode(), nil, &resp); err != nil {
 			return resp, err
 		}
-		if len(resp.Messages) > 0 || last > 0 || time.Until(deadline) <= 0 {
+		if len(resp.Messages) > 0 || o.last > 0 || time.Until(deadline) <= 0 {
 			return resp, nil
 		}
 	}
