@@ -7,7 +7,7 @@ self:
 let
   cfg = config.services.chit-host;
   home = config.users.users.${cfg.user}.home;
-  # Non-secret settings; the hub and token come from the environment.
+  # Non-secret settings; the hub and the credentials come from the join code.
   configFile = pkgs.writeText "chit-host.json" (builtins.toJSON {
     roots = if cfg.roots == [ ] then [ home ] else cfg.roots;
     idle_timeout = cfg.idleTimeout;
@@ -29,27 +29,15 @@ in
         login and ~/.claude, so log in to Claude Code as this user first.
       '';
     };
-    hub = lib.mkOption {
+    joinCodeFile = lib.mkOption {
       type = lib.types.str;
-      example = "https://chit.example.com";
-      description = "The hub's URL.";
-    };
-    tokenFile = lib.mkOption {
-      type = lib.types.str;
-      example = "/run/secrets/chit-host-token";
+      example = "/run/secrets/chit-join-code";
       description = ''
-        A file that holds this machine's token, from the hub's web app
-        (Machines, +). It must be readable by the user; a sops-nix secret with
-        owner set to the user works.
-      '';
-    };
-    accessEnvironmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      example = "/run/secrets/chit-access.env";
-      description = ''
-        If the hub is behind Cloudflare Access, an environment file that sets
-        CHIT_ACCESS_CLIENT_ID and CHIT_ACCESS_CLIENT_SECRET for a service token.
+        A file that holds this machine's join code, from the hub's web app
+        (Machines, +). It has the hub's address and the machine's credentials,
+        so it must be readable by the user and nobody else; a sops-nix secret
+        owned by the user works. chit reads it each time it starts and never
+        writes it: after rotating the machine's tokens, put the new code here.
       '';
     };
     roots = lib.mkOption {
@@ -87,8 +75,7 @@ in
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
       environment = {
-        CHIT_HUB = cfg.hub;
-        CHIT_HOST_TOKEN_FILE = cfg.tokenFile;
+        CHIT_JOIN_FILE = cfg.joinCodeFile;
         HOME = home;
         # Agents run commands, so give them roughly the user's own PATH.
         PATH = lib.mkForce (lib.concatStringsSep ":" [
@@ -103,7 +90,6 @@ in
         User = cfg.user;
         WorkingDirectory = home;
         ExecStart = "${lib.getExe cfg.package} host --config ${configFile}";
-        EnvironmentFile = lib.optional (cfg.accessEnvironmentFile != null) cfg.accessEnvironmentFile;
         Restart = "always";
         RestartSec = 5;
         # Let agents finish writing before they're stopped.

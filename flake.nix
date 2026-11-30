@@ -18,7 +18,7 @@
             root = ./.;
             fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum") ./.;
           };
-          vendorHash = "sha256-1ckWAhiyEgGgIk/9Y/bgj4msc4eNVpsRgyIpxK8hDks=";
+          vendorHash = "sha256-CvPUeED7FVOwV1rUQHiVr1P4Z1eWC51CuQqLKG4Ise0=";
           # Static, so it can be copied into containers.
           env.CGO_ENABLED = 0;
           ldflags = [ "-s" "-w" ];

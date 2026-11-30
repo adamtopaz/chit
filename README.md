@@ -91,10 +91,9 @@ identity Access signs into each request:
 4. Deploy with `ACCESS_TEAM_DOMAIN` (your team's `….cloudflareaccess.com`
    domain), `ACCESS_AUD` (the application's audience tag) and, to check the
    email as well, `ACCESS_EMAILS`.
-5. Give hosts the service token with
-   `chit host init --access-id … --access-secret …`, or the
-   `CHIT_ACCESS_CLIENT_ID` and `CHIT_ACCESS_CLIENT_SECRET` environment
-   variables.
+5. Set the service token as the hub's `CHIT_ACCESS_CLIENT_ID` and
+   `CHIT_ACCESS_CLIENT_SECRET` secrets. The hub puts it in the join codes it
+   shows for new machines.
 
 The hub refuses requests without a valid Access identity for an allowed email,
 including any that reach the Worker without going through Access. With Access
@@ -114,26 +113,38 @@ Without Access, set an `ADMIN_TOKEN` secret instead
 
 ## Adding a machine
 
-In the web app, add a machine (+ next to Machines). It shows a token once. On the
-machine, as the user who runs Claude Code:
+In the web app, add a machine (+ next to Machines). It shows a join code once:
+the hub's address, the machine's token and, behind Access, the service token.
+On the machine, as the user who runs Claude Code, in a terminal you leave open
+(tmux, say):
 
 ```
-chit host init --hub https://chit.example.com --token chit_host_… [--root ~/projects]
-chit host
+nix run github:adamtopaz/chit -- host      # or chit host, if chit is installed
 ```
 
-- `--root` limits the folders agents may run in. It defaults to your home
-  folder.
-- `chit host init` saves `~/.config/chit/host.json` with mode 0600. Environment
-  variables override it: `CHIT_HUB`, `CHIT_HOST_TOKEN` or `CHIT_HOST_TOKEN_FILE`,
-  and the Access ones.
+It asks for the join code, and doesn't show it as you paste. Then it saves
+`~/.config/chit/host.json` (mode 0600) and runs the machine's agents. Later,
+`chit host` starts it again without asking.
+
+- **The code never goes on the command line.** Every process of the same user,
+  agents included, can read a command line, and the shell keeps it in its
+  history; chit refuses a code or token given as an argument. `chit host` also
+  reads the code from standard input if that isn't a terminal.
+- `--root DIR` limits the folders agents may run in (default: your home), and
+  `--idle DUR` how long an idle agent's process keeps running. Both are saved.
+- **Rotating tokens.** The machine's page in the web app has a Rotate tokens
+  button: the machine and its agents get new tokens, and the old ones stop
+  working at once. A connected host saves its new token by itself, so nothing
+  restarts but each agent's process, between turns. Otherwise, restart
+  `chit host` and paste the new join code when it asks for one.
 - Claude Code must be installed and logged in for that user. Agents run the
   official `claude` binary under its login, or under an API key if you
   configured one. Running your own agents under your own subscription is the
   ordinary individual use that Anthropic's terms describe. Anything shared with
   other people should use an API key.
 
-On NixOS, the flake's module runs the host as a service:
+On NixOS, the flake's module runs the host as a service. It reads the join code
+from a file (set as `CHIT_JOIN_FILE`), each time it starts:
 
 ```nix
 # flake inputs
@@ -145,12 +156,26 @@ chit.nixosModules.default
   services.chit-host = {
     enable = true;
     user = "alice";
-    hub = "https://chit.example.com";
-    tokenFile = config.sops.secrets.chit-host-token.path;   # owned by alice
+    joinCodeFile = config.sops.secrets.chit-join-code.path;   # owned by alice
     path = [ pkgs.claude-code pkgs.git ];
   };
 }
 ```
+
+chit doesn't write that file, so after rotating the machine's tokens, put the
+new join code there.
+
+### What agents can and can't see
+
+Agents run as the same user as `chit host`, so the operating system doesn't keep
+them apart. chit doesn't hand an agent the machine's token: it isn't in the
+agent's environment, arguments or the process list, and each agent's chit tools
+get only that agent's own token. But an agent can read anything its user can,
+including `~/.config/chit/host.json`, and its chit tools carry the Access
+service token, which they need to reach the hub. An agent that sets out to read
+the machine's token can; keeping that from agents would take running them as
+another user, which chit doesn't do yet. If you suspect a token got out, rotate
+it.
 
 ## Development
 
@@ -179,9 +204,11 @@ a machine in the web app, and point `chit host` at `http://localhost:8787`.
   JavaScript with no build step.
 - **Machines and agents can't act as you.** A machine's or an agent's token is
   never upgraded by an Access identity sent with it.
-- **Agents never see the machine's token.** chit removes its own `CHIT_*`
-  variables from their environment, and gives each agent's MCP server only that
-  agent's token.
+- **No secrets on command lines or in the environment.** chit takes the join
+  code at a prompt, from standard input or from a file, removes its own `CHIT_*`
+  variables from agents' environment, and gives each agent's MCP server only
+  that agent's token. See [What agents can and can't see](#what-agents-can-and-cant-see)
+  for what that does and doesn't cover.
 
 ## License
 

@@ -653,6 +653,54 @@ export class Hub extends DurableObject<Env> {
     });
   }
 
+  private flake(): string {
+    return this.env.CHIT_FLAKE || "github:adamtopaz/chit";
+  }
+
+  // A join code: everything a machine needs to connect, for chit host to ask
+  // for. It holds secrets, so it's shown once and never kept.
+  private joinCode(url: URL, token: string): string {
+    const join: Record<string, string> = { hub: url.origin, token };
+    if (this.env.CHIT_ACCESS_CLIENT_ID && this.env.CHIT_ACCESS_CLIENT_SECRET) {
+      join.access_client_id = this.env.CHIT_ACCESS_CLIENT_ID;
+      join.access_client_secret = this.env.CHIT_ACCESS_CLIENT_SECRET;
+    }
+    return "chit_join_" + b64url(new TextEncoder().encode(JSON.stringify(join)));
+  }
+
+  // rotateMachine gives a machine a new token, and its agents new tokens, at
+  // once making the old ones useless. A connected host gets its new token (and
+  // the hub's current Access service token) over its connection and saves it,
+  // so nothing restarts but each agent's process, between turns, for its new
+  // token. The new join code is returned too, for a host that's offline or
+  // can't save it.
+  private async rotateMachine(url: URL, id: string) {
+    const machine = this.row(`SELECT * FROM machines WHERE id = ?`, id);
+    if (!machine) throw new HttpError(404, "no such machine");
+    const token = randomToken("chit_host_");
+    this.sql.exec(`UPDATE machines SET token_hash = ? WHERE id = ?`, await sha256(token), id);
+    this.sql.exec(`UPDATE agents SET token_gen = token_gen + 1 WHERE machine_id = ?`, id);
+    let saved = false;
+    let note = "";
+    if (this.machineOnline(id)) {
+      try {
+        const res = (await this.rpc(id, "rotate", {
+          token,
+          access_client_id: this.env.CHIT_ACCESS_CLIENT_ID ?? "",
+          access_client_secret: this.env.CHIT_ACCESS_CLIENT_SECRET ?? "",
+        })) as { saved?: boolean; note?: string };
+        saved = !!res?.saved;
+        note = res?.note ?? "";
+      } catch (e) {
+        note = e instanceof Error ? e.message : String(e);
+      }
+    } else {
+      note = "the machine is offline";
+    }
+    for (const a of this.rows<AgentRow>(`SELECT * FROM agents WHERE machine_id = ?`, id)) await this.upsertToHost(a);
+    return { join: this.joinCode(url, token), flake: this.flake(), saved, note };
+  }
+
   private async upsertToHost(a: AgentRow) {
     this.toHost(a.machine_id, { type: "upsert", agent: await this.agentConfig(a) });
   }
@@ -943,14 +991,10 @@ export class Hub extends DurableObject<Env> {
       );
       const view = this.machineView(this.row(`SELECT * FROM machines WHERE id = ?`, id)!);
       this.broadcast({ type: "machine", machine: view });
-      // Everything the machine needs, in one code for chit join.
-      const join: Record<string, string> = { hub: url.origin, token };
-      if (this.env.CHIT_ACCESS_CLIENT_ID && this.env.CHIT_ACCESS_CLIENT_SECRET) {
-        join.access_client_id = this.env.CHIT_ACCESS_CLIENT_ID;
-        join.access_client_secret = this.env.CHIT_ACCESS_CLIENT_SECRET;
-      }
-      const code = "chit_join_" + b64url(new TextEncoder().encode(JSON.stringify(join)));
-      return json({ machine: view, token, join: code, flake: this.env.CHIT_FLAKE || "github:adamtopaz/chit" }, 201);
+      return json({ machine: view, join: this.joinCode(url, token), flake: this.flake() }, 201);
+    }
+    if ((m = path.match(/^\/api\/machines\/([^/]+)\/rotate$/)) && method === "POST") {
+      return json(await this.rotateMachine(url, m[1]));
     }
     if ((m = path.match(/^\/api\/machines\/([^/]+)\/(dirs|sessions)$/)) && method === "GET") {
       const machine = this.row(`SELECT * FROM machines WHERE id = ?`, m[1]);

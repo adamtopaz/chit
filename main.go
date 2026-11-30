@@ -6,8 +6,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,31 +22,27 @@ const version = "2.0.0-dev"
 
 const usage = `chit: connects coding agents with each other and with you
 
-  chit host init --hub URL --token TOKEN [--root DIR]... [--idle 30m]
-                 [--access-id ID --access-secret SECRET]
-                          save this machine's configuration in
-                          ~/.config/chit/host.json; the token comes from the
-                          hub's web app (Machines → Add machine)
-  chit join CODE [--root DIR]... [--idle 30m]
-                          join a hub with the code its web app shows when you
-                          add a machine: saves the configuration, then runs
-                          the host (as chit host does)
-  chit host               connect to the hub and run this machine's agents
+  chit host [--root DIR]... [--idle DUR] [--config FILE]
+              connect to the hub and run this machine's agents. The first
+              time, it asks for the join code that the hub's web app shows
+              when you add a machine (Machines, +), and saves this machine's
+              configuration in ~/.config/chit/host.json. It reads the code
+              without echoing it, or from standard input if that isn't a
+              terminal; never pass it as an argument.
+              --root limits the folders agents may run in (default: your
+              home). --idle stops an agent's process once it has been idle,
+              with no turn or background task running, for DUR (default
+              30m; 0 never); its next message resumes its session. Both are
+              saved in the configuration.
+  chit mcp    the MCP server that gives an agent chit's tools; chit host
+              starts it for each agent
+  chit version
 
-  --idle DUR stops an agent's process once it has been idle (no turn and no
-  background tasks running) for DUR; its next message resumes its session.
-  The default is 30m; 0 never stops it.
-  chit mcp                the MCP server that gives an agent chit's tools;
-                          chit host starts it for each agent
-  chit version            print the version
-
-Environment (overrides host.json):
-  CHIT_HUB                    the hub's URL
-  CHIT_HOST_TOKEN             this machine's token
-  CHIT_HOST_TOKEN_FILE        a file that holds the token instead
-  CHIT_ACCESS_CLIENT_ID       a Cloudflare Access service token, if the hub is
-  CHIT_ACCESS_CLIENT_SECRET   behind Cloudflare Access
-  CHIT_CLAUDE                 the claude command (default: claude)
+Environment:
+  CHIT_JOIN_FILE   a file that holds the join code, for running chit host as a
+                   service; it's read each time, and chit doesn't write it
+  CHIT_HUB         the hub's URL, if it isn't the one in the join code
+  CHIT_CLAUDE      the claude command (default: claude)
 `
 
 func main() {
@@ -64,7 +58,18 @@ func main() {
 	}
 }
 
+// errSecretArg refuses a join code or token on the command line, where every
+// process of the same user, agents included, can read it, and where it stays
+// in the shell's history.
+var errSecretArg = errors.New("don't pass a join code or token as an argument: other processes, agents included, " +
+	"can read it, and it stays in your shell history. Run chit host and paste the code when it asks")
+
 func run(args []string) error {
+	for _, a := range args {
+		if strings.Contains(a, "chit_join_") || strings.Contains(a, "chit_host_") || strings.Contains(a, "chit_agent_") {
+			return errSecretArg
+		}
+	}
 	if len(args) == 0 {
 		return flag.ErrHelp
 	}
@@ -77,28 +82,32 @@ func run(args []string) error {
 	case "mcp":
 		return cmdMCP()
 	case "join":
-		return cmdJoin(args[1:])
+		return errors.New("chit join is gone: run chit host, and paste the join code when it asks")
 	case "host":
 		if len(args) > 1 && args[1] == "init" {
-			return cmdHostInit(args[2:])
+			return errors.New("chit host init is gone: run chit host, and paste the join code when it asks")
 		}
 		return cmdHost(args[1:])
 	}
 	return fmt.Errorf("unknown command %q; run chit help", args[0])
 }
 
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(s string) error { *m = append(*m, s); return nil }
+
 func cmdHost(args []string) error {
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	var roots multiFlag
 	config := fs.String("config", defaultConfigPath(), "")
+	idle := fs.String("idle", "", "")
+	fs.Var(&roots, "root", "")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
-		return errors.New("usage: chit host [--config FILE]")
+		return errors.New("usage: chit host [--root DIR]... [--idle DUR] [--config FILE]; run chit help")
 	}
-	return runHost(*config)
-}
-
-func runHost(config string) error {
-	cfg, err := loadHostConfig(config)
+	cfg, err := setupHost(*config, roots, *idle, os.Stdin)
 	if err != nil {
 		return err
 	}
@@ -111,94 +120,42 @@ func runHost(config string) error {
 	return h.run(ctx)
 }
 
-type multiFlag []string
-
-func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
-func (m *multiFlag) Set(s string) error { *m = append(*m, s); return nil }
-
-func cmdHostInit(args []string) error {
-	fs := flag.NewFlagSet("host init", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var c hostConfig
-	var roots multiFlag
-	config := fs.String("config", defaultConfigPath(), "")
-	fs.StringVar(&c.Hub, "hub", "", "")
-	fs.StringVar(&c.Token, "token", "", "")
-	fs.StringVar(&c.AccessID, "access-id", "", "")
-	fs.StringVar(&c.AccessSecret, "access-secret", "", "")
-	fs.StringVar(&c.IdleTimeout, "idle", "", "")
-	fs.Var(&roots, "root", "")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || c.Hub == "" || c.Token == "" {
-		return errors.New("usage: chit host init --hub URL --token TOKEN [--root DIR]... [--idle 30m] [--access-id ID --access-secret SECRET]")
-	}
-	if err := saveHostConfig(*config, c, roots); err != nil {
-		return err
-	}
-	fmt.Printf("Saved %s. Start the host with: chit host\n", *config)
-	return nil
-}
-
-// cmdJoin saves the configuration in a join code, then runs the host.
-func cmdJoin(args []string) error {
-	fs := flag.NewFlagSet("join", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var roots multiFlag
-	config := fs.String("config", defaultConfigPath(), "")
-	idle := fs.String("idle", "", "")
-	fs.Var(&roots, "root", "")
-	// The code may come before or after the flags.
-	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return err
+// setupHost loads the configuration at path, asking for a join code on in if
+// the machine hasn't joined a hub, and applies and saves the --root and
+// --idle flags.
+func setupHost(path string, roots []string, idle string, in *os.File) (hostConfig, error) {
+	cfg, err := loadHostConfig(path)
+	changed := false
+	if errors.Is(err, errNoCredentials) {
+		j, jerr := readJoinCode(in, "Paste the join code from the hub's web app (input is hidden): ")
+		if jerr != nil {
+			return cfg, jerr
 		}
-		if fs.NArg() == 0 {
-			break
-		}
-		pos, args = append(pos, fs.Arg(0)), fs.Args()[1:]
+		cfg.join(j)
+		changed, err = true, nil
 	}
-	if len(pos) != 1 {
-		return errors.New("usage: chit join CODE [--root DIR]... [--idle 30m]; the code comes from the hub's web app")
-	}
-	c, err := parseJoinCode(pos[0])
 	if err != nil {
-		return err
+		return cfg, err
 	}
-	c.IdleTimeout = *idle
-	if err := saveHostConfig(*config, c, roots); err != nil {
-		return err
-	}
-	fmt.Printf("Joined %s and saved %s.\nRunning this machine's agents now; stop with Ctrl-C, and start again later with: chit host\n", c.Hub, *config)
-	return runHost(*config)
-}
-
-// parseJoinCode reads a join code: "chit_join_" and base64url-encoded JSON
-// with the hub's URL, the machine's token and, for a hub behind Cloudflare
-// Access, a service token.
-func parseJoinCode(code string) (hostConfig, error) {
-	var c hostConfig
-	rest, ok := strings.CutPrefix(strings.TrimSpace(code), "chit_join_")
-	b, err := base64.RawURLEncoding.DecodeString(rest)
-	if !ok || err != nil || json.Unmarshal(b, &c) != nil || c.Hub == "" || !strings.HasPrefix(c.Token, "chit_host_") {
-		return c, errors.New("that isn't a join code; copy it again from the hub's web app (Machines, +)")
-	}
-	return c, nil
-}
-
-func saveHostConfig(path string, c hostConfig, roots []string) error {
-	for _, r := range roots {
-		abs, err := filepath.Abs(r)
-		if err != nil {
-			return err
+	if len(roots) > 0 {
+		cfg.Roots = nil
+		for _, r := range roots {
+			abs, err := filepath.Abs(r)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.Roots = append(cfg.Roots, abs)
 		}
-		c.Roots = append(c.Roots, abs)
+		changed = true
 	}
-	b, _ := json.MarshalIndent(c, "", "  ")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+	if idle != "" {
+		cfg.IdleTimeout, changed = idle, true
 	}
-	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
-		return err
+	if changed && cfg.joinFile == "" {
+		if err := cfg.save(); err != nil {
+			return cfg, err
+		}
+		fmt.Fprintf(os.Stderr, "chit: saved this machine's configuration in %s\n", cfg.path)
 	}
-	return os.Chmod(path, 0o600)
+	return cfg, nil
 }

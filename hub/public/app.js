@@ -756,6 +756,30 @@ function renderMachine(main) {
         el("p", {}, agents.length ? agents.map((a) => a.name).join(", ") : "None yet."),
         el("p", { class: "sub" }, `Last connected ${ago(m.last_seen)}.`)),
       el("div", { class: "card" },
+        el("h3", {}, "Credentials"),
+        el("p", { class: "sub" }, "Rotating gives this machine a new token, and its agents new ones, so the old tokens stop working at once. " +
+          "If the machine is online, it saves its new token by itself, and its agents restart between turns."),
+        el("button", {
+          onclick: async () => {
+            if (!confirm(`Rotate ${m.name}'s tokens? The old ones stop working at once.`)) return;
+            try {
+              const r = await api("POST", `/api/machines/${m.id}/rotate`);
+              dialog(
+                el("h2", {}, `${m.name}'s tokens rotated`),
+                r.saved
+                  ? el("p", {}, `${m.name} was online and saved its new token. Its agents pick up their new tokens when their current turn ends. Nothing else to do.`)
+                  : el("p", {}, `${m.name} didn't save its new token (${r.note || "unknown reason"}). Restart chit host there, and paste the new join code when it asks.`),
+                r.saved
+                  ? el("details", {}, el("summary", {}, "Its new join code, should you set it up again"), ...joinSteps(r.join, r.flake))
+                  : joinSteps(r.join, r.flake),
+                el("div", { class: "buttons" }, el("button", { class: "primary", onclick: closeDialog }, "Done")),
+              );
+            } catch (ex) {
+              alert(ex.message);
+            }
+          },
+        }, "Rotate tokens")),
+      el("div", { class: "card" },
         el("h3", {}, "Remove this machine"),
         el("p", { class: "sub" }, "This deletes its agents from chit and revokes its token. Their sessions stay on the machine."),
         el("button", {
@@ -802,16 +826,10 @@ function newMachineDialog() {
       e.preventDefault();
       try {
         const { machine, join, flake } = await api("POST", "/api/machines", { name: name.value.trim() });
-        const cmd = `nix run ${flake} -- join ${join}`;
-        const copy = el("button", { onclick: async () => { await navigator.clipboard?.writeText(cmd); copy.textContent = "Copied"; } }, "Copy");
         dialog(
           el("h2", {}, `Machine ${machine.name} added`),
-          el("p", {}, "Run this on the machine, in a terminal you leave open (in tmux, say). It connects the machine and runs its agents."),
-          el("div", { class: "secret" }, cmd),
-          el("p", { class: "sub" }, `If chit is already installed there: chit join ${join.slice(0, 18)}…. Add --root DIR to limit the folders agents may use (default: your home). Later, chit host starts it again.`),
-          el("p", { class: "sub" }, "The command holds the machine's credentials and is shown only now; treat it like a password."),
+          ...joinSteps(join, flake),
           el("div", { class: "buttons" },
-            copy,
             el("button", { class: "primary", onclick: () => { closeDialog(); go({ type: "machine", id: machine.id }); } }, "Done")),
         );
       } catch (ex) {
@@ -825,6 +843,27 @@ function newMachineDialog() {
     el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, "Add")));
   dialog(form);
   name.focus();
+}
+
+function copyButton(label, text) {
+  const b = el("button", { type: "button", onclick: async () => { await navigator.clipboard?.writeText(text); b.textContent = "Copied"; } }, label);
+  return b;
+}
+
+// joinSteps explains how to connect a machine with a join code. The code never
+// goes on a command line, where the machine's other processes could read it:
+// chit host asks for it.
+function joinSteps(join, flake) {
+  const cmd = `nix run ${flake} -- host`;
+  return [
+    el("p", {}, "1. On the machine, in a terminal you leave open (tmux, say), run:"),
+    el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, cmd), copyButton("Copy", cmd)),
+    el("p", { class: "sub" }, "If chit is installed there, chit host does the same. Add --root DIR to limit the folders agents may use (default: your home)."),
+    el("p", {}, "2. When it asks, paste this join code. It doesn't show as you paste."),
+    el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, join), copyButton("Copy code", join)),
+    el("p", { class: "sub" }, "The code holds the machine's credentials and is shown only now; treat it like a password. " +
+      "To run chit host as a service, save the code in a file only you can read and point CHIT_JOIN_FILE at it."),
+  ];
 }
 
 function newBoardDialog() {

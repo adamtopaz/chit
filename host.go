@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -16,9 +19,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/term"
 )
 
-// hostConfig is this machine's configuration, saved by chit host init.
+// hostConfig is this machine's configuration, which chit host saves the first
+// time it runs, from the join code it asks for.
 type hostConfig struct {
 	Hub          string   `json:"hub"`
 	Token        string   `json:"token"`
@@ -26,7 +31,13 @@ type hostConfig struct {
 	AccessSecret string   `json:"access_client_secret,omitempty"`
 	Roots        []string `json:"roots,omitempty"`        // folders agents may run in; default: home
 	IdleTimeout  string   `json:"idle_timeout,omitempty"` // stop an idle agent's process after this; default 30m, 0 never
+
+	path     string // the file it was read from, and is saved to
+	joinFile string // set if the credentials come from a join code file (CHIT_JOIN_FILE), which chit doesn't write
 }
+
+// errNoCredentials means the machine hasn't joined a hub yet.
+var errNoCredentials = errors.New("this machine hasn't joined a hub")
 
 func defaultConfigPath() string {
 	dir, err := os.UserConfigDir()
@@ -36,9 +47,13 @@ func defaultConfigPath() string {
 	return filepath.Join(dir, "chit", "host.json")
 }
 
-// loadHostConfig reads path, if it exists, and applies the environment over it.
+// loadHostConfig reads path, if it exists. Secrets never come from the
+// command line or the environment, which other processes of the same user can
+// read; a service can name a file that holds the join code in CHIT_JOIN_FILE.
+// It returns errNoCredentials, with the rest of the configuration, if the
+// machine hasn't joined a hub.
 func loadHostConfig(path string) (hostConfig, error) {
-	var c hostConfig
+	c := hostConfig{path: path}
 	if b, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(b, &c); err != nil {
 			return c, fmt.Errorf("%s: %w", path, err)
@@ -46,26 +61,85 @@ func loadHostConfig(path string) (hostConfig, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return c, err
 	}
-	c.Hub = cmp.Or(os.Getenv("CHIT_HUB"), c.Hub)
-	c.Token = cmp.Or(os.Getenv("CHIT_HOST_TOKEN"), c.Token)
-	if f := os.Getenv("CHIT_HOST_TOKEN_FILE"); f != "" {
+	if f := os.Getenv("CHIT_JOIN_FILE"); f != "" {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			return c, err
 		}
-		c.Token = strings.TrimSpace(string(b))
+		j, err := parseJoinCode(string(b))
+		if err != nil {
+			return c, fmt.Errorf("%s: %w", f, err)
+		}
+		c.Hub, c.Token, c.AccessID, c.AccessSecret, c.joinFile = j.Hub, j.Token, j.AccessID, j.AccessSecret, f
 	}
-	c.AccessID = cmp.Or(os.Getenv("CHIT_ACCESS_CLIENT_ID"), c.AccessID)
-	c.AccessSecret = cmp.Or(os.Getenv("CHIT_ACCESS_CLIENT_SECRET"), c.AccessSecret)
+	c.Hub = cmp.Or(os.Getenv("CHIT_HUB"), c.Hub)
 	if len(c.Roots) == 0 {
 		if home, err := os.UserHomeDir(); err == nil {
 			c.Roots = []string{home}
 		}
 	}
 	if c.Hub == "" || c.Token == "" {
-		return c, errors.New("no hub or token: run chit host init --hub URL --token TOKEN, or set CHIT_HUB and CHIT_HOST_TOKEN")
+		return c, errNoCredentials
 	}
 	return c, nil
+}
+
+// parseJoinCode reads a join code: "chit_join_" and base64url-encoded JSON
+// with the hub's URL, the machine's token and, for a hub behind Cloudflare
+// Access, a service token.
+func parseJoinCode(code string) (hostConfig, error) {
+	var c hostConfig
+	rest, ok := strings.CutPrefix(strings.TrimSpace(code), "chit_join_")
+	b, err := base64.RawURLEncoding.DecodeString(rest)
+	if !ok || err != nil || json.Unmarshal(b, &c) != nil || c.Hub == "" || !strings.HasPrefix(c.Token, "chit_host_") {
+		return c, errors.New("that isn't a join code; copy it again from the hub's web app")
+	}
+	return c, nil
+}
+
+// join sets the hub and credentials from a join code.
+func (c *hostConfig) join(j hostConfig) {
+	c.Hub, c.Token, c.AccessID, c.AccessSecret = j.Hub, j.Token, j.AccessID, j.AccessSecret
+}
+
+// save writes the configuration to its file, readable only by this user.
+func (c hostConfig) save() error {
+	if c.joinFile != "" {
+		return fmt.Errorf("this machine's credentials come from %s (CHIT_JOIN_FILE), which chit doesn't write", c.joinFile)
+	}
+	b, _ := json.MarshalIndent(c, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(c.path, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(c.path, 0o600)
+}
+
+// readJoinCode asks for a join code: without echo if in is a terminal, so it
+// stays out of the screen and scrollback, or else as the first line of in.
+func readJoinCode(in *os.File, prompt string) (hostConfig, error) {
+	var line string
+	if term.IsTerminal(int(in.Fd())) {
+		fmt.Fprint(os.Stderr, prompt)
+		b, err := term.ReadPassword(int(in.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return hostConfig{}, err
+		}
+		line = string(b)
+	} else {
+		var err error
+		line, err = bufio.NewReader(io.LimitReader(in, 64<<10)).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return hostConfig{}, err
+		}
+	}
+	if strings.TrimSpace(line) == "" {
+		return hostConfig{}, errors.New("no join code given; copy it from the hub's web app (Machines, +)")
+	}
+	return parseJoinCode(line)
 }
 
 // accessHeaders authenticates to Cloudflare Access, if the hub is behind it.
@@ -78,10 +152,11 @@ func accessHeaders(h http.Header, id, secret string) {
 
 // host runs this machine's agents for the hub.
 type host struct {
-	cfg  hostConfig
-	idle time.Duration
-	chit string // this executable, which agents run as their MCP server
-	out  chan []byte
+	cfgMu sync.Mutex // guards cfg, whose credentials rotation changes
+	cfg   hostConfig
+	idle  time.Duration
+	chit  string // this executable, which agents run as their MCP server
+	out   chan []byte
 
 	mu     sync.Mutex
 	agents map[string]*agent
@@ -128,6 +203,20 @@ func (h *host) run(ctx context.Context) error {
 		if time.Since(start) > time.Minute {
 			backoff = time.Second
 		}
+		if errors.Is(err, errRejected) && h.config().joinFile == "" && term.IsTerminal(int(os.Stdin.Fd())) {
+			j, jerr := readJoinCode(os.Stdin, "The hub rejected this machine's token; it may have been rotated.\n"+
+				"Paste the machine's new join code from the hub's web app (input is hidden): ")
+			if jerr == nil {
+				jerr = h.rejoin(j)
+			}
+			if jerr == nil {
+				continue
+			}
+			log.Print(jerr)
+		}
+		if errors.Is(err, errRejected) {
+			backoff = 5 * time.Minute // it won't work again until someone acts
+		}
 		log.Printf("disconnected from the hub: %v; reconnecting in %v", err, backoff)
 		select {
 		case <-ctx.Done():
@@ -139,8 +228,24 @@ func (h *host) run(ctx context.Context) error {
 	}
 }
 
+// config returns a copy of the host's configuration.
+func (h *host) config() hostConfig {
+	h.cfgMu.Lock()
+	defer h.cfgMu.Unlock()
+	return h.cfg
+}
+
+// rejoin replaces the host's credentials with those in a join code, and saves
+// them if the configuration lives in a file chit writes.
+func (h *host) rejoin(j hostConfig) error {
+	h.cfgMu.Lock()
+	defer h.cfgMu.Unlock()
+	h.cfg.join(j)
+	return h.cfg.save()
+}
+
 func (h *host) hubURL(path string) string {
-	u := strings.TrimRight(h.cfg.Hub, "/") + path
+	u := strings.TrimRight(h.config().Hub, "/") + path
 	if rest, ok := strings.CutPrefix(u, "https://"); ok {
 		return "wss://" + rest
 	}
@@ -150,14 +255,19 @@ func (h *host) hubURL(path string) string {
 	return u
 }
 
+// errRejected means the hub refused this machine's token: it was rotated, or
+// the machine was removed.
+var errRejected = errors.New("the hub rejected this machine's token")
+
 func (h *host) connect(ctx context.Context) error {
+	cfg := h.config()
 	hdr := http.Header{}
-	hdr.Set("Authorization", "Bearer "+h.cfg.Token)
-	accessHeaders(hdr, h.cfg.AccessID, h.cfg.AccessSecret)
+	hdr.Set("Authorization", "Bearer "+cfg.Token)
+	accessHeaders(hdr, cfg.AccessID, cfg.AccessSecret)
 	c, resp, err := websocket.Dial(ctx, h.hubURL("/api/host"), &websocket.DialOptions{HTTPHeader: hdr})
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-			return fmt.Errorf("the hub rejected this machine's token: %w", err)
+			return errRejected
 		}
 		return err
 	}
@@ -169,7 +279,7 @@ func (h *host) connect(ctx context.Context) error {
 	if err := c.Write(cctx, websocket.MessageText, h.hello()); err != nil {
 		return err
 	}
-	log.Printf("connected to %s", h.cfg.Hub)
+	log.Printf("connected to %s", cfg.Hub)
 	werr := make(chan error, 1)
 	go func() {
 		ping := time.NewTicker(25 * time.Second)
@@ -373,6 +483,19 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 	}
 	json.Unmarshal(params, &p)
 	switch method {
+	case "rotate":
+		// New credentials from the hub, after the human rotated them.
+		var j hostConfig
+		if err := json.Unmarshal(params, &j); err != nil || !strings.HasPrefix(j.Token, "chit_host_") {
+			return nil, errors.New("bad credentials")
+		}
+		j.Hub = h.config().Hub
+		if err := h.rejoin(j); err != nil {
+			// It still uses them until it stops; tell the human to update the file.
+			return map[string]any{"saved": false, "note": err.Error()}, nil
+		}
+		log.Printf("the hub rotated this machine's credentials; saved them in %s", h.config().path)
+		return map[string]any{"saved": true}, nil
 	case "list_dir":
 		return h.listDir(p.Path)
 	case "list_sessions":
@@ -466,10 +589,11 @@ func (h *host) writeMCPConfig(cfg agentConfig) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	env := map[string]string{"CHIT_HUB": h.cfg.Hub, "CHIT_AGENT_TOKEN": cfg.Token}
-	if h.cfg.AccessID != "" {
-		env["CHIT_ACCESS_CLIENT_ID"] = h.cfg.AccessID
-		env["CHIT_ACCESS_CLIENT_SECRET"] = h.cfg.AccessSecret
+	hc := h.config()
+	env := map[string]string{"CHIT_HUB": hc.Hub, "CHIT_AGENT_TOKEN": cfg.Token}
+	if hc.AccessID != "" {
+		env["CHIT_ACCESS_CLIENT_ID"] = hc.AccessID
+		env["CHIT_ACCESS_CLIENT_SECRET"] = hc.AccessSecret
 	}
 	b, _ := json.MarshalIndent(map[string]any{
 		"mcpServers": map[string]any{"chit": map[string]any{"type": "stdio", "command": h.chit, "args": []string{"mcp"}, "env": env}},
