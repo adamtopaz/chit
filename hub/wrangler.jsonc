@@ -7,6 +7,10 @@
   "name": "chit-hub",
   "main": "src/index.ts",
   "compatibility_date": "2026-06-01",
+  // Serve the hub only on the custom domain you deploy it to (--domain), which
+  // Cloudflare Access can protect: not on workers.dev or preview URLs.
+  "workers_dev": false,
+  "preview_urls": false,
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

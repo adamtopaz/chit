@@ -1,0 +1,11 @@
+# Security headers for the web app's files (Cloudflare Workers static assets).
+# The app may not be framed by other sites (no clickjacking of, say, an
+# approval's Allow button), and loads nothing from anywhere but the hub:
+# images in messages from other sites don't load. KaTeX needs inline styles.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Cross-Origin-Opener-Policy: same-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()

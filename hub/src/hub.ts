@@ -131,8 +131,21 @@ class HttpError extends Error {
 function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...headers },
+    headers: { "Content-Type": "application/json", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", ...headers },
   });
+}
+
+// sameOrigin reports whether a browser request comes from the hub's own pages.
+// The human's requests carry cookies (Cloudflare Access's, or a session) that
+// the browser also attaches to requests other sites start, so without this
+// check another site could post as the human, or open the event stream and
+// read every message. Browsers always send Origin with cross-site POSTs and
+// WebSocket handshakes, and Sec-Fetch-Site with every request.
+function sameOrigin(req: Request, url: URL): boolean {
+  const origin = req.headers.get("Origin");
+  if (origin && origin !== url.origin) return false;
+  const site = req.headers.get("Sec-Fetch-Site");
+  return !site || site === "same-origin" || site === "none";
 }
 
 function dmConv(a: string, b: string): string {
@@ -337,12 +350,15 @@ export class Hub extends DurableObject<Env> {
   private async auth(req: Request): Promise<Role | null> {
     const h = req.headers.get("Authorization") ?? "";
     const bearer = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
-    // Machines and agents say who they are with their tokens; the human, with
-    // Cloudflare Access or, without it, the admin token.
+    // Machines and agents say who they are with their tokens. The human logs in
+    // through Cloudflare Access when the hub uses it, and only that way: then
+    // sessions, passkeys and the admin token count for nothing.
+    const access = !!this.accessBase();
     if (!bearer && (await this.accessUser(req))) return { kind: "human" };
-    const tok = bearer || cookie(req, COOKIE);
+    const tok = bearer || (access ? "" : cookie(req, COOKIE));
     if (!tok) return null;
     if (tok.startsWith("chit_session_")) {
+      if (access) return null;
       const hash = await sha256(tok);
       const s = this.row<{ last_used: number }>(`SELECT last_used FROM sessions WHERE hash = ?`, hash);
       if (!s || Date.now() - s.last_used > SESSION_IDLE) return null;
@@ -360,7 +376,7 @@ export class Hub extends DurableObject<Env> {
       return { kind: "agent", agent: a.id };
     }
     const admin = this.env.ADMIN_TOKEN ?? "";
-    if (admin.length >= 16) {
+    if (!access && admin.length >= 16) {
       const [x, y] = await Promise.all([sha256(tok), sha256(admin)]);
       const enc = new TextEncoder();
       if (crypto.subtle.timingSafeEqual(enc.encode(x), enc.encode(y))) return { kind: "human" };
@@ -785,6 +801,9 @@ export class Hub extends DurableObject<Env> {
     try {
       return await this.handle(req);
     } catch (e) {
+      // Read any body the request still has before answering: a request
+      // refused before its body was read otherwise breaks the object.
+      if (req.body && !req.bodyUsed) await req.arrayBuffer().catch(() => {});
       if (e instanceof HttpError) return json({ error: e.message }, e.status);
       console.error(e);
       return json({ error: "internal error" }, 500);
@@ -796,13 +815,18 @@ export class Hub extends DurableObject<Env> {
     const path = url.pathname;
     const method = req.method;
 
+    const access = !!this.accessBase();
     if (path === "/api/auth" && method === "GET") {
       // How the web app should log in; needs no login itself.
       return json({
-        access: !!this.accessBase(),
-        token: (this.env.ADMIN_TOKEN ?? "").length >= 16,
-        passkeys: !!this.row(`SELECT 1 FROM passkeys LIMIT 1`),
+        access,
+        token: !access && (this.env.ADMIN_TOKEN ?? "").length >= 16,
+        passkeys: !access && !!this.row(`SELECT 1 FROM passkeys LIMIT 1`),
       });
+    }
+    if (["/api/login", "/api/logout", "/api/passkeys/login-options", "/api/passkeys/login"].includes(path)) {
+      if (!sameOrigin(req, url)) throw new HttpError(403, "cross-site request refused");
+      if (access && path !== "/api/logout") throw new HttpError(403, "this hub logs in through Cloudflare Access");
     }
     if (path === "/api/login" && method === "POST") {
       const { token } = (await req.json().catch(() => ({}))) as { token?: string };
@@ -838,6 +862,7 @@ export class Hub extends DurableObject<Env> {
       return this.agentApi(req, role.agent, path.slice("/api/agent/".length), url);
     }
     if (role.kind !== "human") throw new HttpError(403, "this needs the human's token");
+    if (!sameOrigin(req, url)) throw new HttpError(403, "cross-site request refused");
     return this.humanApi(req, path, url);
   }
 

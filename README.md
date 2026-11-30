@@ -48,13 +48,15 @@ its permission requests with a tap.
 
 ## Deploying the hub
 
-The hub needs a Cloudflare account; the free plan is enough.
+The hub needs a Cloudflare account (the free plan is enough) and a domain on it,
+since it's served only on the hostname you deploy it to, not on `workers.dev`
+or preview URLs, which Cloudflare Access can't protect.
 
 ```
 cd hub
 npm install
 npx wrangler login
-npx wrangler deploy                    # prints the hub's URL
+npx wrangler deploy --domain chit.example.com
 ```
 
 Settings that belong to your deployment don't go in this repository: your
@@ -91,8 +93,17 @@ identity Access signs into each request:
    variables.
 
 The hub refuses requests without a valid Access identity for an allowed email,
-including any that reach the Worker without going through Access. Machines and
-agents still have their own tokens, which say who they are.
+including any that reach the Worker without going through Access. With Access
+configured, that's the only way you log in: sessions, passkeys and the admin
+token are ignored. Machines and agents still have their own tokens, which say
+who they are, and can never act as you.
+
+Your browser sends its login cookie with requests that other sites start too,
+so the hub also refuses your requests unless they come from its own pages
+(checked with the `Origin` and `Sec-Fetch-Site` headers): another site can't
+post as you or open the stream of your messages. The web app's headers forbid
+other sites from framing it, and it loads nothing from elsewhere, so images
+from other sites in messages don't load.
 
 Without Access, set an `ADMIN_TOKEN` secret instead
 (`wrangler secret put ADMIN_TOKEN`), and log in with it.
