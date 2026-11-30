@@ -1,5 +1,8 @@
 // The chit web app: one page that talks to the hub's API and listens on its
-// WebSocket. Every value from the hub is escaped before it reaches the page.
+// WebSocket. Every value from the hub is escaped, or rendered as Markdown and
+// sanitized, before it reaches the page.
+import { marked } from "/vendor/marked.esm.js";
+import DOMPurify from "/vendor/purify.es.mjs";
 
 const S = {
   human: "human",
@@ -35,23 +38,133 @@ function el(tag, attrs = {}, ...children) {
   return e;
 }
 
-// A little Markdown: code blocks, inline code, bold, links and paragraphs.
-function markdown(text) {
-  const parts = String(text).split(/```[^\n]*\n?/);
-  return parts
-    .map((part, i) => {
-      if (i % 2) return `<pre><code>${esc(part.replace(/\n$/, ""))}</code></pre>`;
-      return esc(part)
-        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-        .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-        .replace(/(https?:\/\/[^\s<]+[^\s<.,;:!?)])/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>')
-        .split(/\n{2,}/)
-        .filter((p) => p.trim())
-        .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
-        .join("");
-    })
-    .join("");
+// ---------- Markdown and math ----------
+
+// KaTeX is large, so it loads the first time a message has math. Until then,
+// math shows as its TeX source, and the messages render again once it's here.
+let katex = null;
+let katexLoading = null;
+function loadKatex() {
+  if (!katexLoading) {
+    document.head.append(el("link", { rel: "stylesheet", href: "/vendor/katex/katex.min.css" }));
+    katexLoading = import("/vendor/katex/katex.mjs").then((m) => {
+      katex = m.default;
+      renderMessages(true);
+    });
+  }
 }
+
+// Rendered math, collected while rendering one message and put in after
+// sanitizing: KaTeX's own output is safe (trust is off), and DOMPurify would
+// otherwise strip parts of its MathML.
+let mathOut = [];
+function tex(src, display) {
+  const tag = display ? "div" : "span";
+  if (!katex) {
+    loadKatex();
+    return `<${tag} class="math-pending">${esc(display ? `$$${src}$$` : `$${src}$`)}</${tag}>`;
+  }
+  let html;
+  try {
+    html = katex.renderToString(src, { displayMode: display, throwOnError: false, trust: false, strict: "ignore", output: "htmlAndMathml" });
+  } catch {
+    html = `<code>${esc(src)}</code>`;
+  }
+  mathOut.push(html);
+  return `<${tag} class="math-ph${display ? " math-block" : ""}" data-math="${mathOut.length - 1}"></${tag}>`;
+}
+
+marked.use({
+  gfm: true,
+  breaks: true,
+  extensions: [
+    {
+      name: "mathBlock",
+      level: "block",
+      start: (src) => src.match(/\$\$|\\\[/)?.index,
+      tokenizer(src) {
+        const m = /^\$\$([\s\S]+?)\$\$[^\S\n]*(?:\n|$)/.exec(src) || /^\\\[([\s\S]+?)\\\][^\S\n]*(?:\n|$)/.exec(src);
+        if (m) return { type: "mathBlock", raw: m[0], text: m[1].trim() };
+      },
+      renderer: (t) => tex(t.text, true),
+    },
+    {
+      name: "mathInline",
+      level: "inline",
+      start: (src) => src.match(/\$|\\\(/)?.index,
+      tokenizer(src) {
+        let m = /^\$\$((?:\\\$|[^$])+?)\$\$/.exec(src);
+        if (m) return { type: "mathInline", raw: m[0], text: m[1].trim(), display: true };
+        m = /^\\\(([\s\S]+?)\\\)/.exec(src);
+        // $…$ needs no space just inside the dollars, and no digit right after
+        // the closing one, so prices like $5 and $10 stay text.
+        if (!m) m = /^\$(?![\s$])((?:\\\$|[^$\n])+?)(?<![\s\\])\$(?!\d)/.exec(src);
+        if (m) return { type: "mathInline", raw: m[0], text: m[1], display: false };
+      },
+      renderer: (t) => tex(t.text, t.display),
+    },
+  ],
+});
+
+DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+  if (node.tagName === "A" && node.getAttribute("href")) {
+    node.setAttribute("target", "_blank");
+    node.setAttribute("rel", "noopener noreferrer");
+  }
+});
+
+function markdown(text) {
+  mathOut = [];
+  let html;
+  try {
+    html = marked.parse(String(text));
+  } catch {
+    html = `<p>${esc(text)}</p>`;
+  }
+  html = DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "form", "button", "textarea", "select"] });
+  const out = mathOut;
+  return html.replace(/<(span|div) class="math-ph[^"]*" data-math="(\d+)"><\/\1>/g, (m, tag, i) =>
+    out[i] === undefined ? m : `<${tag} class="${tag === "div" ? "math-block" : "math"}">${out[i]}</${tag}>`,
+  );
+}
+
+// ---------- icons ----------
+
+const ICONS = {
+  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  play: '<path d="M7 5l12 7-12 7z" fill="currentColor"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>',
+  interrupt: '<path d="M8 5v14M16 5v14"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  send: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+};
+
+function icon(name) {
+  const span = document.createElement("span");
+  span.style.display = "contents";
+  span.innerHTML = `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+  return span.firstChild;
+}
+
+// A button with an icon and a label; on phones only the icon shows.
+function iconButton(name, label, onclick, attrs = {}) {
+  return el("button", { title: label, "aria-label": label, onclick, ...attrs }, icon(name), el("span", { class: "label" }, label));
+}
+
+// Keeps the layout the size of the visible viewport, so an on-screen
+// keyboard shrinks it instead of pushing the header off the screen.
+function fitViewport() {
+  const vv = window.visualViewport;
+  const root = document.documentElement.style;
+  root.setProperty("--vv-height", `${vv ? vv.height : window.innerHeight}px`);
+  root.setProperty("--vv-top", `${vv ? vv.offsetTop : 0}px`);
+  if (window.scrollY) window.scrollTo(0, 0);
+}
+window.visualViewport?.addEventListener("resize", fitViewport);
+window.visualViewport?.addEventListener("scroll", fitViewport);
+window.addEventListener("resize", fitViewport);
+fitViewport();
 
 function ago(t) {
   if (!t) return "never";
@@ -156,13 +269,13 @@ async function showLogin(error) {
   const how = await fetch("/api/auth").then((r) => r.json()).catch(() => ({ token: true }));
   if (!how.token) {
     // The hub uses Cloudflare Access: there's nothing to type here.
-    document.getElementById("app").replaceChildren(
+    document.getElementById("app").replaceChildren(el("div", { class: "login-wrap" },
       el("div", { class: "login" },
         el("h2", {}, "chit"),
         el("p", {}, "You aren't signed in through Cloudflare Access, or your account isn't allowed in."),
         el("div", { class: "buttons" },
           el("a", { href: "/cdn-cgi/access/logout" }, "Switch account"),
-          el("button", { class: "primary", onclick: () => location.reload() }, "Sign in"))),
+          el("button", { class: "primary", onclick: () => location.reload() }, "Sign in")))),
     );
     return;
   }
@@ -182,7 +295,7 @@ async function showLogin(error) {
           },
         }, "Log in with a passkey")
       : null;
-  document.getElementById("app").replaceChildren(
+  document.getElementById("app").replaceChildren(el("div", { class: "login-wrap" },
     el(
       "form",
       {
@@ -211,7 +324,7 @@ async function showLogin(error) {
       el("div", { class: "field" }, el("label", { for: "token" }, "Hub token"), el("input", { id: "token", name: "token", type: "password", autocomplete: "current-password", required: !passkeyButton })),
       error ? el("p", { class: "error-text" }, error) : null,
       el("div", { class: "buttons" }, el("button", { class: passkeyButton ? "" : "primary" }, "Log in")),
-    ),
+    )),
   );
 }
 
@@ -329,12 +442,12 @@ function go(view) {
 
 function render() {
   if (!document.querySelector(".layout")) {
-    const closeNav = (e) => {
-      const layout = document.querySelector(".layout");
-      if (layout.classList.contains("nav-open") && !e.target.closest(".menu")) layout.classList.remove("nav-open");
-    };
+    const closeNav = () => document.querySelector(".layout").classList.remove("nav-open");
     document.getElementById("app").replaceChildren(
-      el("div", { class: "layout" }, el("aside", { class: "sidebar", id: "sidebar" }), el("main", { class: "main", id: "main", onclick: closeNav })),
+      el("div", { class: "layout" },
+        el("aside", { class: "sidebar", id: "sidebar" }),
+        el("div", { class: "scrim", onclick: closeNav }),
+        el("main", { class: "main", id: "main" })),
     );
   }
   renderSidebar();
@@ -408,8 +521,8 @@ function renderSidebar() {
 
 function topbar(title, sub, ...actions) {
   return el("header", { class: "topbar" },
-    el("button", { class: "menu", onclick: () => document.querySelector(".layout").classList.toggle("nav-open") }, "☰"),
-    el("div", { class: "title" }, el("div", {}, title), sub ? el("div", { class: "sub" }, sub) : null),
+    el("button", { class: "menu icon", "aria-label": "Menu", onclick: () => document.querySelector(".layout").classList.toggle("nav-open") }, icon("menu")),
+    el("div", { class: "title" }, el("div", { class: "name" }, title), sub ? el("div", { class: "sub" }, sub) : null),
     el("div", { class: "actions" }, ...actions));
 }
 
@@ -417,6 +530,7 @@ function renderMain() {
   const main = document.getElementById("main");
   if (!main) return;
   const v = S.view;
+  if (!["agent", "board", "dm"].includes(v.type)) delete main.dataset.conv;
   if (v.type === "agent" && S.agents.has(v.id)) return renderConversation(main);
   if (v.type === "board" || v.type === "dm") return renderConversation(main);
   if (v.type === "approvals") return renderApprovals(main);
@@ -441,13 +555,13 @@ function renderConversation(main) {
     const st = agentStatus(a);
     const model = a.settings?.model ? ` · ${a.settings.model}` : "";
     header = topbar(
-      el("b", {}, a.name, el("span", { class: "pill" }, st)),
+      [el("b", {}, a.name), el("span", { class: `pill ${st}` }, st)],
       `${m?.name ?? "?"} · ${a.dir}${model}`,
-      st === "working" || st === "approval" ? el("button", { onclick: () => act(a, "interrupt") }, "Interrupt") : null,
+      st === "working" || st === "approval" ? iconButton("interrupt", "Interrupt", () => act(a, "interrupt")) : null,
       ["idle", "working", "approval"].includes(st)
-        ? el("button", { onclick: () => act(a, "stop") }, "Stop")
-        : el("button", { onclick: () => act(a, "start"), disabled: st === "offline" }, "Start"),
-      el("button", { onclick: () => agentDialog({ agent: a }) }, "Settings"),
+        ? iconButton("stop", "Stop", () => act(a, "stop"))
+        : iconButton("play", "Start", () => act(a, "start"), { disabled: st === "offline" }),
+      iconButton("gear", "Settings", () => agentDialog({ agent: a })),
     );
   } else if (v.type === "board") {
     header = topbar(el("b", {}, `#${v.id}`), "A board: every agent can read it, and @name notifies an agent");
@@ -456,16 +570,42 @@ function renderConversation(main) {
     header = topbar(el("b", {}, d ? d.parties.join(" ↔ ") : "Conversation"), "Between agents; you can read it here");
   }
 
+  // Re-rendering the same conversation (when an agent's status changes, say)
+  // keeps the composer, so its text, focus and the phone's keyboard survive.
+  const old = main.querySelector(":scope > .topbar");
+  if (main.dataset.conv === conv && old && document.getElementById("messages")) {
+    old.replaceWith(header);
+    renderMessages(true);
+    return;
+  }
+  main.dataset.conv = conv;
   const composer = v.type === "dm" ? null : composerFor(conv);
   main.replaceChildren(header, el("section", { class: "messages", id: "messages" }), composer);
   renderMessages(false);
 }
 
+// rebuildComposer re-renders the conversation with a fresh composer, for
+// changes the composer shows, such as replying to a message.
+function rebuildComposer() {
+  const main = document.getElementById("main");
+  if (main) delete main.dataset.conv;
+  renderMain();
+}
+
+function growTextarea(ta) {
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(ta.scrollHeight + 2, window.innerHeight * 0.4)}px`;
+}
+
 function composerFor(conv) {
   const ta = el("textarea", {
     rows: 1,
+    enterkeyhint: "send",
     placeholder: S.view.type === "board" ? `Post to #${S.view.id}` : "Message",
-    oninput: (e) => S.drafts.set(conv, e.target.value),
+    oninput: (e) => {
+      S.drafts.set(conv, e.target.value);
+      growTextarea(e.target);
+    },
     onkeydown: (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
         e.preventDefault();
@@ -483,22 +623,28 @@ function composerFor(conv) {
         const body = ta.value;
         if (!body.trim()) return;
         ta.value = "";
+        growTextarea(ta);
         S.drafts.delete(conv);
+        const replying = S.replyTo;
         try {
-          await api("POST", "/api/messages", { conv, body, reply_to: S.replyTo });
-          S.replyTo = null;
-          renderMain();
+          await api("POST", "/api/messages", { conv, body, reply_to: replying });
+          if (replying) {
+            S.replyTo = null;
+            rebuildComposer();
+          }
         } catch (err) {
           ta.value = body;
+          growTextarea(ta);
           alert(err.message);
         }
       },
     },
-    el("div", { style: "flex:1;display:flex;flex-direction:column;gap:4px" },
-      S.replyTo ? el("div", { class: "replying" }, `Replying to #${S.replyTo} `, el("button", { type: "button", class: "link", onclick: () => { S.replyTo = null; renderMain(); } }, "cancel")) : null,
+    el("div", { class: "box" },
+      S.replyTo ? el("div", { class: "replying" }, `Replying to #${S.replyTo} `, el("button", { type: "button", class: "link", onclick: () => { S.replyTo = null; rebuildComposer(); } }, "cancel")) : null,
       ta),
-    el("button", { class: "primary" }, "Send"),
+    el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
   );
+  requestAnimationFrame(() => growTextarea(ta));
   return form;
 }
 
@@ -537,11 +683,11 @@ function renderMessages(keepScroll) {
     kids.push(
       el("div", { class: `msg ${mine ? "mine" : ""}` },
         el("div", { class: "meta" },
-          el("span", {}, mine ? "you" : m.sender_name),
+          el("span", { class: "who" }, mine ? "you" : m.sender_name),
           el("span", {}, `#${m.id} · ${clock(m.created_at)}`),
           m.reply_to ? el("span", {}, `↩ #${m.reply_to}`) : null,
-          S.view.type === "board" ? el("button", { class: "link", onclick: () => { S.replyTo = m.id; renderMain(); } }, "reply") : null),
-        el("div", { class: "bubble", html: markdown(m.body) })),
+          S.view.type === "board" ? el("button", { class: "link", onclick: () => { S.replyTo = m.id; rebuildComposer(); document.querySelector(".composer textarea")?.focus(); } }, "reply") : null),
+        el("div", { class: "bubble md", html: markdown(m.body) })),
     );
   }
   box.replaceChildren(...kids);
