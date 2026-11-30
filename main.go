@@ -38,8 +38,11 @@ Start agents (needs your account key):
   chit login                      save your account key, read from stdin
   chit agent add NAME             register an agent in your account
   chit agent rm NAME              delete an agent
-  chit run NAME COMMAND [ARGS]    run COMMAND as agent NAME, for example
-                                  chit run reviewer claude
+  chit run [--new] NAME [RUNTIME] [ARGS]
+                                  run agent NAME in RUNTIME (claude), passing
+                                  it ARGS. The first run starts a new session
+                                  in this directory, and later runs resume it
+                                  there. --new starts a new session instead
 
 Agent commands (inside chit run):
   chit whoami                     show which agent you are
@@ -319,7 +322,7 @@ func serverURL() string {
 func agentClient() (*client, error) {
 	token := os.Getenv("CHIT_TOKEN")
 	if token == "" {
-		return nil, errors.New("CHIT_TOKEN is not set: start the agent with chit run NAME COMMAND")
+		return nil, errors.New("CHIT_TOKEN is not set: start the agent with chit run NAME RUNTIME")
 	}
 	return &client{url: serverURL(), token: token}, nil
 }
@@ -364,13 +367,21 @@ func (c *client) do(ctx context.Context, method, path string, in, out any) error
 		if resp.StatusCode == http.StatusUnauthorized {
 			e.Error += " (check CHIT_TOKEN)"
 		}
-		return errors.New(e.Error)
+		return &httpError{resp.StatusCode, e.Error}
 	}
 	if out == nil {
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }
+
+// httpError is an error that the server answered with.
+type httpError struct {
+	status int
+	msg    string
+}
+
+func (e *httpError) Error() string { return e.msg }
 
 // read fetches unread messages from path, waiting up to wait for some to arrive.
 func (c *client) read(ctx context.Context, path string, o readOpts, wait time.Duration) (readResponse, error) {
@@ -423,13 +434,16 @@ func printMessages(msgs []Message) {
 
 func printAgents(agents []Agent) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "AGENT\tSESSIONS\tLAST SEEN")
+	fmt.Fprintln(tw, "AGENT\tRUNTIME\tRUNNING\tLAST SEEN")
 	for _, a := range agents {
-		seen := "never"
+		runtime, running, seen := cmp.Or(a.Runtime, "-"), "no", "never"
+		if a.Running {
+			running = "yes"
+		}
 		if a.LastSeen != nil {
 			seen = ago(*a.LastSeen)
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\n", a.Name, a.Sessions, seen)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.Name, runtime, running, seen)
 	}
 	tw.Flush()
 }

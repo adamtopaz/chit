@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ type testEnv struct {
 	t     *testing.T
 	url   string
 	store *store
+	runs  int // runs started, to make up session IDs
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -23,7 +25,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	ts := httptest.NewServer((&server{store: st}).handler())
 	t.Cleanup(func() { ts.Close(); st.Close() })
-	return &testEnv{t, ts.URL, st}
+	return &testEnv{t: t, url: ts.URL, store: st}
 }
 
 // account creates an account and returns a client that uses its key.
@@ -44,12 +46,33 @@ func (e *testEnv) agent(acct *client, name string) *client {
 	return e.session(acct, name)
 }
 
+// session starts a run of agent name, binding it to a claude session if it has
+// none, and returns a client with the run's token.
 func (e *testEnv) session(acct *client, name string) *client {
-	var s struct{ Token string }
-	if err := acct.do(context.Background(), "POST", "/v1/sessions", map[string]string{"agent": name}, &s); err != nil {
+	r, err := e.run(acct, map[string]any{"agent": name, "runtime": "claude"})
+	if err != nil {
 		e.t.Fatal(err)
 	}
-	return &client{url: e.url, token: s.Token}
+	return &client{url: e.url, token: r.Token}
+}
+
+type runResponse struct {
+	Agent, Token string
+	Binding
+}
+
+// run starts a run with req, which defaults to a new claude session on host
+// "laptop" in /work.
+func (e *testEnv) run(acct *client, req map[string]any) (runResponse, error) {
+	for k, v := range map[string]any{"session_id": "s" + strconv.Itoa(e.runs), "host": "laptop", "dir": "/work"} {
+		if _, ok := req[k]; !ok {
+			req[k] = v
+		}
+	}
+	e.runs++
+	var r runResponse
+	err := acct.do(context.Background(), "POST", "/v1/sessions", req, &r)
+	return r, err
 }
 
 func send(t *testing.T, c *client, to, topic, body string) {
@@ -159,17 +182,123 @@ func TestAccounts(t *testing.T) {
 	} {
 		var in any
 		if try.body != "" {
-			in = map[string]string{"name": try.body, "agent": try.body}
+			in = map[string]string{"name": try.body, "agent": try.body, "runtime": "claude",
+				"session_id": "s", "host": "laptop", "dir": "/work"}
 		}
-		if err := eve.do(ctx, try.method, try.path, in, nil); err == nil {
-			t.Errorf("eve's key could %s %s %s", try.method, try.path, try.body)
+		if err := eve.do(ctx, try.method, try.path, in, nil); status(err) < 400 {
+			t.Errorf("eve's key could %s %s %s: %v", try.method, try.path, try.body, err)
 		}
 	}
-	if err := acme.do(ctx, "POST", "/v1/sessions", map[string]string{"agent": "nobody"}, nil); err == nil {
-		t.Error("started a session for an agent that doesn't exist")
+	if _, err := e.run(acme, map[string]any{"agent": "nobody", "runtime": "claude"}); status(err) != 404 {
+		t.Errorf("starting a run of an agent that doesn't exist: %v", err)
 	}
 	if err := acme.do(ctx, "POST", "/v1/agents", map[string]string{"name": "team.codex"}, nil); err != nil {
 		t.Errorf("adding a dotted agent name: %v", err)
+	}
+}
+
+// status returns the HTTP status of an error from client.do, or 0 for none.
+func status(err error) int {
+	var he *httpError
+	if errors.As(err, &he) {
+		return he.status
+	}
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+func TestRuns(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	acme := e.account("acme")
+	if err := acme.do(ctx, "POST", "/v1/agents", map[string]string{"name": "alice"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	running := func() (string, bool) {
+		t.Helper()
+		var agents []Agent
+		if err := acme.do(ctx, "GET", "/v1/agents", nil, &agents); err != nil {
+			t.Fatal(err)
+		}
+		return agents[0].Runtime, agents[0].Running
+	}
+	end := func(r runResponse) {
+		t.Helper()
+		if err := (&client{url: e.url, token: r.Token}).do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The first run needs a runtime, and binds the agent to its session.
+	if _, err := e.run(acme, map[string]any{"agent": "alice"}); status(err) != 400 {
+		t.Errorf("first run without a runtime: %v", err)
+	}
+	if _, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "claude", "session_id": "../x"}); status(err) != 400 {
+		t.Errorf("run with a bad session ID: %v", err)
+	}
+	first, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "claude", "session_id": "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Binding{"claude", "one", "laptop", "/work"}); first.Binding != want {
+		t.Errorf("first run's binding = %+v, want %+v", first.Binding, want)
+	}
+	if rt, live := running(); rt != "claude" || !live {
+		t.Errorf("agents list says %q, running %v", rt, live)
+	}
+
+	// Only one run at a time.
+	if _, err := e.run(acme, map[string]any{"agent": "alice"}); status(err) != 409 {
+		t.Errorf("second run while the first is live: %v", err)
+	}
+	if err := (&client{url: e.url, token: first.Token}).do(ctx, "POST", "/v1/session/heartbeat", nil, nil); err != nil {
+		t.Errorf("heartbeat: %v", err)
+	}
+	end(first)
+	if _, live := running(); live {
+		t.Error("agent still running after its run ended")
+	}
+
+	// Later runs resume the session where it started, whatever they propose.
+	next, err := e.run(acme, map[string]any{"agent": "alice", "session_id": "two", "dir": "/elsewhere"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.SessionID != "one" || next.Dir != "/work" {
+		t.Errorf("resumed binding = %+v, want session one in /work", next.Binding)
+	}
+
+	// A run that stops heartbeating is replaced, and its token revoked.
+	if _, err := e.store.db.Exec(`UPDATE tokens SET last_used = ?`, time.Now().Add(-2*runLease).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, live := running(); live {
+		t.Error("a quiet run still counts as running")
+	}
+	if _, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "pi"}); status(err) != 409 {
+		t.Errorf("run with another runtime: %v", err)
+	}
+	if _, err := e.run(acme, map[string]any{"agent": "alice", "host": "desktop"}); status(err) != 409 {
+		t.Errorf("run on another host: %v", err)
+	}
+	third, err := e.run(acme, map[string]any{"agent": "alice", "runtime": "claude"})
+	if err != nil {
+		t.Fatalf("run after the last one went quiet: %v", err)
+	}
+	if _, err := whoami(&client{url: e.url, token: next.Token}); err == nil {
+		t.Error("the quiet run's token still works")
+	}
+	end(third)
+
+	// --new starts over, keeping the runtime if it names none.
+	fresh, err := e.run(acme, map[string]any{"agent": "alice", "new": true, "session_id": "three", "host": "desktop", "dir": "/new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Binding{"claude", "three", "desktop", "/new"}); fresh.Binding != want {
+		t.Errorf("new binding = %+v, want %+v", fresh.Binding, want)
 	}
 }
 
@@ -197,17 +326,14 @@ func TestAuth(t *testing.T) {
 		}
 	}
 
-	// Ending a session revokes only that token.
-	second := e.session(acme, "alice")
+	// Ending a session revokes its token.
 	if err := alice.do(ctx, "DELETE", "/v1/session", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := whoami(alice); err == nil {
 		t.Error("token works after its session ended")
 	}
-	if _, err := whoami(second); err != nil {
-		t.Errorf("other session stopped working: %v", err)
-	}
+	second := e.session(acme, "alice")
 
 	// Resetting the account revokes its key and its agents' tokens.
 	if _, err := e.store.resetAccount(ctx, "acme"); err != nil {
@@ -421,11 +547,30 @@ func TestOldSchema(t *testing.T) {
 	if st, err = openStore(path); err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
-	if _, err := st.addAccount(context.Background(), "acme"); err != nil {
+	ctx := context.Background()
+	if _, err := st.addAccount(ctx, "acme"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.addAgent(context.Background(), "acme", "host.old"); err != nil {
+	if err := st.addAgent(ctx, "acme", "host.old"); err != nil {
 		t.Errorf("adding an agent after migrating: %v", err)
+	}
+
+	// Recreate the agents table from before agents had bindings.
+	for _, q := range []string{
+		`DROP TABLE agents`,
+		`CREATE TABLE agents (name TEXT PRIMARY KEY, account TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER)`,
+		`INSERT INTO agents VALUES ('host.old', 'acme', 0, NULL)`,
+	} {
+		if _, err := st.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+	if st, err = openStore(path); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, b, err := st.startSession(ctx, "acme", "host.old", Binding{"claude", "s", "laptop", "/work"}, false); err != nil || b.SessionID != "s" {
+		t.Errorf("starting a run after adding bindings = %+v, %v", b, err)
 	}
 }

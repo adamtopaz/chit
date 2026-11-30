@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -86,6 +87,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/agents/{agent}", s.accountOnly(s.handleRemoveAgent))
 	mux.HandleFunc("POST /v1/sessions", s.accountOnly(s.handleStartSession))
 	mux.HandleFunc("DELETE /v1/session", s.agentOnly(s.handleEndSession))
+	mux.HandleFunc("POST /v1/session/heartbeat", s.agentOnly(s.handleHeartbeat))
 	mux.HandleFunc("POST /v1/messages", s.agentOnly(s.handleSend))
 	mux.HandleFunc("GET /v1/inbox", s.agentOnly(s.handleInbox))
 	mux.HandleFunc("GET /v1/topics", s.agentOnly(s.handleTopics))
@@ -203,8 +205,15 @@ func (s *server) handleRemoveAgent(w http.ResponseWriter, r *http.Request, accou
 	writeJSON(w, http.StatusOK, map[string]string{"name": agent})
 }
 
+// handleStartSession starts a run of an agent. The request carries the binding
+// to give the agent if it has none yet, or if new is set: chit run makes up a
+// session ID for it every time, and uses the one that comes back.
 func (s *server) handleStartSession(w http.ResponseWriter, r *http.Request, account string) {
-	var req struct{ Agent string }
+	var req struct {
+		Agent string `json:"agent"`
+		Binding
+		New bool `json:"new"`
+	}
 	if !decode(w, r, &req) {
 		return
 	}
@@ -212,16 +221,45 @@ func (s *server) handleStartSession(w http.ResponseWriter, r *http.Request, acco
 	if !ok {
 		return
 	}
-	token, err := s.store.startSession(r.Context(), account, agent)
-	if errors.Is(err, errNoSuchAgent) {
+	if req.Runtime != "" && !nameRE.MatchString(req.Runtime) {
+		writeError(w, http.StatusBadRequest, "invalid runtime "+strconv.Quote(req.Runtime))
+		return
+	}
+	if !sessionIDRE.MatchString(req.SessionID) || req.Host == "" || len(req.Host) > 255 ||
+		!strings.HasPrefix(req.Dir, "/") || len(req.Dir) > 4096 {
+		writeError(w, http.StatusBadRequest, "give a session_id, a host and an absolute dir")
+		return
+	}
+
+	token, b, err := s.store.startSession(r.Context(), account, agent, req.Binding, req.New)
+	switch {
+	case errors.Is(err, errNoSuchAgent):
 		writeError(w, http.StatusNotFound, "your account has no agent named "+agent+"; create it with chit agent add")
-		return
-	}
-	if err != nil {
+	case errors.Is(err, errRunning):
+		writeError(w, http.StatusConflict, agent+" is already running on "+b.Host)
+	case errors.Is(err, errUnbound):
+		writeError(w, http.StatusBadRequest, agent+" has no session yet; start one with chit run "+agent+" RUNTIME")
+	case errors.Is(err, errWrongRuntime):
+		writeError(w, http.StatusConflict, fmt.Sprintf("%s runs %s, not %s; chit run --new %s %s starts a new session",
+			agent, b.Runtime, req.Runtime, agent, req.Runtime))
+	case errors.Is(err, errWrongHost):
+		writeError(w, http.StatusConflict, fmt.Sprintf("%s's %s session is on %s; run it there, or start a new session here with chit run --new %s",
+			agent, b.Runtime, b.Host, agent))
+	case err != nil:
 		internalError(w, err)
-		return
+	default:
+		writeJSON(w, http.StatusCreated, struct {
+			Agent string `json:"agent"`
+			Token string `json:"token"`
+			Binding
+		}{agent, token, b})
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"agent": agent, "token": token})
+}
+
+// handleHeartbeat does nothing: chit run calls it to keep its run live, and
+// authenticating the request is what records that.
+func (s *server) handleHeartbeat(w http.ResponseWriter, r *http.Request, c caller) {
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleEndSession(w http.ResponseWriter, r *http.Request, c caller) {

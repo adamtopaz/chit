@@ -27,9 +27,15 @@ CREATE TABLE IF NOT EXISTS agents (
 	name       TEXT PRIMARY KEY,
 	account    TEXT NOT NULL,
 	created_at INTEGER NOT NULL,
-	last_seen  INTEGER
+	last_seen  INTEGER,
+	-- The runtime session that every chit run of the agent resumes; see Binding.
+	runtime    TEXT,
+	session_id TEXT,
+	host       TEXT,
+	dir        TEXT
 );
--- One token per chit run, deleted when its command exits.
+-- One token per chit run, deleted when its command exits. A run is live while
+-- it keeps using its token; see runLease.
 CREATE TABLE IF NOT EXISTS tokens (
 	hash       TEXT PRIMARY KEY,
 	agent      TEXT NOT NULL,
@@ -65,16 +71,25 @@ const (
 	// tokenIdle is how long an unused agent token lasts. Tokens are normally
 	// deleted when chit run's command exits; this catches runs that were killed.
 	tokenIdle = 30 * 24 * time.Hour
+	// runLease is how long a run counts as live after it last used its token.
+	// chit run sends a heartbeat more often than this, so a run that was killed
+	// stops blocking new runs of its agent within runLease.
+	runLease = 90 * time.Second
 )
 
 var (
-	nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	nameRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	sessionIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 	errBadToken      = errors.New("invalid token")
 	errAccountExists = errors.New("account already exists")
 	errNoSuchAccount = errors.New("no such account")
 	errAgentExists   = errors.New("agent already exists")
 	errNoSuchAgent   = errors.New("no such agent")
+	errRunning       = errors.New("agent is already running")
+	errUnbound       = errors.New("agent has no session yet")
+	errWrongRuntime  = errors.New("agent runs another runtime")
+	errWrongHost     = errors.New("agent's session is on another host")
 )
 
 // normName lowercases an account, agent or topic name and checks that it is valid.
@@ -104,8 +119,19 @@ type Account struct {
 
 type Agent struct {
 	Name     string     `json:"name"`
-	Sessions int        `json:"sessions"` // live tokens, roughly the running chit runs
+	Runtime  string     `json:"runtime,omitempty"` // empty until its first run
+	Running  bool       `json:"running"`
 	LastSeen *time.Time `json:"last_seen,omitempty"`
+}
+
+// A Binding ties an agent to one session of a coding agent runtime, such as
+// Claude Code. The agent's first run starts the session, and every later run
+// resumes it, on the same host and in the same directory.
+type Binding struct {
+	Runtime   string `json:"runtime"`
+	SessionID string `json:"session_id"` // the runtime's own ID for the session
+	Host      string `json:"host"`
+	Dir       string `json:"dir"`
 }
 
 type Topic struct {
@@ -160,6 +186,18 @@ func openStore(path string) (*store, error) {
 	}
 	if err == nil {
 		_, err = db.Exec(schema)
+	}
+	// Agents had no bindings before chit run resumed sessions.
+	var bound int
+	if err == nil {
+		err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'runtime'`).Scan(&bound)
+	}
+	if err == nil && bound == 0 {
+		for _, col := range []string{"runtime", "session_id", "host", "dir"} {
+			if _, err = db.Exec(`ALTER TABLE agents ADD COLUMN ` + col + ` TEXT`); err != nil {
+				break
+			}
+		}
 	}
 	if err != nil {
 		db.Close()
@@ -288,8 +326,9 @@ func (s *store) removeAgent(ctx context.Context, account, agent string) error {
 }
 
 func (s *store) listAgents(ctx context.Context) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, last_seen,
-		(SELECT COUNT(*) FROM tokens WHERE agent = agents.name) FROM agents ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, COALESCE(runtime, ''), last_seen,
+		EXISTS (SELECT 1 FROM tokens WHERE agent = agents.name AND last_used >= ?)
+		FROM agents ORDER BY name`, time.Now().Add(-runLease).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +337,7 @@ func (s *store) listAgents(ctx context.Context) ([]Agent, error) {
 	for rows.Next() {
 		var a Agent
 		var seen sql.NullInt64
-		if err := rows.Scan(&a.Name, &seen, &a.Sessions); err != nil {
+		if err := rows.Scan(&a.Name, &a.Runtime, &seen, &a.Running); err != nil {
 			return nil, err
 		}
 		if seen.Valid {
@@ -316,29 +355,73 @@ func (s *store) agentExists(ctx context.Context, agent string) (bool, error) {
 	return n > 0, err
 }
 
-// startSession issues a new token for an agent of account.
-func (s *store) startSession(ctx context.Context, account, agent string) (string, error) {
+// startSession starts a run of an agent of account and issues its token, unless
+// the agent already has a live run. It returns the agent's binding, which is want
+// if the agent had none or fresh is set. Otherwise want must name the same
+// runtime, or none, and the same host; the binding comes back with the error if
+// not, and with errRunning.
+func (s *store) startSession(ctx context.Context, account, agent string, want Binding, fresh bool) (string, Binding, error) {
 	token, hash := newSecret(agentTokenPrefix)
+	var b Binding
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		var n int
-		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM agents WHERE name = ? AND account = ?`,
-			agent, account).Scan(&n)
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(runtime, ''), COALESCE(session_id, ''),
+			COALESCE(host, ''), COALESCE(dir, '') FROM agents WHERE name = ? AND account = ?`,
+			agent, account).Scan(&b.Runtime, &b.SessionID, &b.Host, &b.Dir)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errNoSuchAgent
+		}
 		if err != nil {
 			return err
 		}
-		if n == 0 {
-			return errNoSuchAgent
-		}
+
 		now := time.Now()
-		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE last_used < ?`,
-			now.Add(-tokenIdle).UnixMilli()); err != nil {
+		var live bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tokens WHERE agent = ? AND last_used >= ?)`,
+			agent, now.Add(-runLease).UnixMilli()).Scan(&live)
+		if err != nil {
+			return err
+		}
+		if live {
+			return errRunning
+		}
+
+		switch {
+		case b.Runtime == "" || fresh:
+			if want.Runtime == "" {
+				want.Runtime = b.Runtime // --new without a runtime keeps the old one
+			}
+			if want.Runtime == "" {
+				return errUnbound
+			}
+			b = want
+			_, err = tx.ExecContext(ctx, `UPDATE agents SET runtime = ?, session_id = ?, host = ?, dir = ? WHERE name = ?`,
+				b.Runtime, b.SessionID, b.Host, b.Dir, agent)
+			if err != nil {
+				return err
+			}
+		case want.Runtime != "" && want.Runtime != b.Runtime:
+			return errWrongRuntime
+		case want.Host != b.Host:
+			return errWrongHost
+		}
+
+		// The agent's other tokens belong to runs that ended without saying so.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE agent = ? OR last_used < ?`,
+			agent, now.Add(-tokenIdle).UnixMilli()); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO tokens (hash, agent, created_at, last_used) VALUES (?, ?, ?, ?)`,
 			hash, agent, now.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE agents SET last_seen = ? WHERE name = ?`, now.UnixMilli(), agent)
 		return err
 	})
-	return token, err
+	if err != nil {
+		return "", b, err
+	}
+	return token, b, nil
 }
 
 func (s *store) endSession(ctx context.Context, token string) error {

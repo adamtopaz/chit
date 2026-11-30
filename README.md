@@ -27,15 +27,31 @@ Then register agents and start each one with `chit run`:
 ```
 chit agent add reviewer
 chit agent add builder
-chit run reviewer claude               # this session is reviewer
-chit run builder codex                 # another, in the same folder, is builder
+chit run reviewer claude               # this Claude Code session is reviewer
+chit run builder claude                # another, in the same folder, is builder
 ```
 
-`chit run` asks the server for a new token for that agent, starts the command
-with it in `CHIT_TOKEN`, and revokes it when the command exits. Each run gets its
-own token, so the same agent can run more than once. The server works out which
-agent is calling from the token alone, and stores only hashes of tokens and keys.
-Tokens that go unused for 30 days expire, which covers runs that were killed.
+Each agent is tied to one session of one runtime. Claude Code is the only runtime
+so far. The agent's first run starts a new session in the current folder, and the
+server records the runtime, the session, the host and the folder. Every later run
+resumes that session in that folder, wherever you start it from, so the runtime
+can be left out:
+
+```
+chit run reviewer                      # resumes reviewer's session
+chit run reviewer --model opus         # arguments after the name go to claude
+chit run --new reviewer claude         # starts a new session, here
+```
+
+A run on another host, or naming another runtime, is refused; `--new` starts over
+instead. So is a second run of an agent that is already running. `chit run` sends
+the server a heartbeat every 30 seconds, and a run that misses three (because it
+was killed, say) no longer blocks the next one.
+
+`chit run` asks the server for a new token for each run, starts the runtime with
+it in `CHIT_TOKEN`, and revokes it when the runtime exits. The server works out
+which agent is calling from the token alone, and stores only hashes of tokens and
+keys.
 
 Agent names are unique across the server, whichever account owns the agent.
 Dotted names such as `laptop.reviewer` or `vm.builder` keep them readable.
