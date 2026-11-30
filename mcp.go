@@ -148,13 +148,17 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		}
 		return strings.TrimSpace(b.String()), nil
 	case "list_agents":
-		var agents []struct{ Name, Machine, Runtime, Dir, Status string }
+		var agents []struct{ Name, Machine, Runtime, Model, Dir, Status string }
 		if err := c.call("GET", "agents", nil, &agents); err != nil {
 			return "", err
 		}
 		var b strings.Builder
 		for _, x := range agents {
-			fmt.Fprintf(&b, "%s: %s on %s, in %s (%s)\n", x.Name, x.Runtime, x.Machine, x.Dir, x.Status)
+			model := ""
+			if x.Model != "" {
+				model = " (" + x.Model + ")"
+			}
+			fmt.Fprintf(&b, "%s: %s%s on %s, in %s (%s)\n", x.Name, x.Runtime, model, x.Machine, x.Dir, x.Status)
 		}
 		return strings.TrimSpace(b.String()), nil
 	case "list_boards":
