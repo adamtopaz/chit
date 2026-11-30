@@ -1256,13 +1256,17 @@ export class Hub extends DurableObject<Env> {
         if (!a) return;
         const status = String(msg.status ?? "stopped");
         const session = typeof msg.session_id === "string" ? msg.session_id : undefined;
-        // A throttled agent stays held until a human message or a start.
-        const next = a.status === "throttled" && (status === "idle" || status === "stopped") ? "throttled" : status;
+        // "background": between turns, with background tasks still running.
+        // It takes messages, and a background subagent may still be waiting
+        // on an approval. A throttled agent stays held until a human message
+        // or a start.
+        const resting = status === "idle" || status === "stopped" || status === "background";
+        const next = a.status === "throttled" && resting ? "throttled" : status;
         this.setStatus(a, next, session);
         if (status === "idle" || status === "stopped") {
           this.sql.exec(`UPDATE approvals SET status = 'expired' WHERE agent_id = ? AND status = 'pending'`, a.id);
-          if (next !== "throttled") this.dispatch(a.id);
         }
+        if (resting && next !== "throttled") this.dispatch(a.id);
         if (typeof msg.error === "string" && msg.error) {
           this.post({ conv: dmConv(a.id, "human"), sender: a.id, kind: "event", body: msg.error });
         }

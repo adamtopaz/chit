@@ -157,6 +157,8 @@ type claudeProcess struct {
 	waiting   map[string]chan string     // our control requests, awaiting an answer ("" or an error)
 	seq       int
 	interrupt bool // the current turn was interrupted
+	inTurn    bool // between a turn's init and its result
+	tasks     int  // background tasks (shell commands, subagents) still running
 }
 
 func (p *claudeProcess) Done() <-chan struct{} { return p.done }
@@ -247,8 +249,26 @@ func (p *claudeProcess) Answer(id string, allow bool, note string) error {
 	if err := p.write(controlResponse(id, decision, "")); err != nil {
 		return err
 	}
-	p.ev.Status("working", session)
+	p.mu.Lock()
+	status := p.restingStatus()
+	p.mu.Unlock()
+	p.ev.Status(status, session)
 	return nil
+}
+
+// restingStatus is the agent's status when nothing is waiting for the human:
+// working during a turn; between turns, background while background tasks
+// (shell commands, subagents) still run, and idle once they're done. Claude
+// Code starts a turn by itself when a background task finishes. Call it with
+// p.mu held.
+func (p *claudeProcess) restingStatus() string {
+	switch {
+	case p.inTurn:
+		return "working"
+	case p.tasks > 0:
+		return "background"
+	}
+	return "idle"
 }
 
 func controlResponse(id string, response any, errText string) map[string]any {
@@ -287,7 +307,8 @@ type claudeEvent struct {
 			Input json.RawMessage `json:"input"`
 		} `json:"content"`
 	} `json:"message"`
-	RequestID string `json:"request_id"`
+	Tasks     []json.RawMessage `json:"tasks"` // in background_tasks_changed
+	RequestID string            `json:"request_id"`
 	Request   struct {
 		Subtype  string          `json:"subtype"`
 		ToolName string          `json:"tool_name"`
@@ -327,8 +348,20 @@ func (p *claudeProcess) handle(line []byte) {
 
 	switch e.Type {
 	case "system":
-		if e.Subtype == "init" {
+		switch e.Subtype {
+		case "init":
+			p.mu.Lock()
+			p.inTurn = true
+			p.mu.Unlock()
 			p.ev.Status("working", session)
+		case "background_tasks_changed":
+			p.mu.Lock()
+			p.tasks = len(e.Tasks)
+			status := p.restingStatus()
+			p.mu.Unlock()
+			if status != "working" {
+				p.ev.Status(status, session)
+			}
 		}
 	case "assistant":
 		for _, b := range e.Message.Content {
@@ -373,7 +406,11 @@ func (p *claudeProcess) handle(line []byte) {
 		case e.IsError || e.Subtype != "success":
 			p.ev.Output("error", cmp.Or(e.Result, strings.ReplaceAll(e.Subtype, "_", " ")))
 		}
-		p.ev.Status("idle", session)
+		p.mu.Lock()
+		p.inTurn = false
+		status := p.restingStatus()
+		p.mu.Unlock()
+		p.ev.Status(status, session)
 	}
 }
 

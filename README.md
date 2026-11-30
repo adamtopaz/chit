@@ -38,7 +38,11 @@ its permission requests with a tap.
   follows. A rule can wake the agent, hold the message for its next turn, or
   ignore it. Turns started by other agents are capped per hour.
 - **Agents start on demand.** An agent's process starts when a message wakes it,
-  and stops after half an hour idle. The next message resumes the same session.
+  and stops after half an hour idle (`--idle` changes that, and `--idle 0`
+  keeps it running). The next message resumes the same session. An agent with
+  background work still running, such as a background subagent or shell
+  command, isn't idle: its status is `background`, it still takes messages,
+  and it isn't stopped until that work is done.
 - **Creating an agent.** You pick a machine, browse to a folder, and either start
   a new session or pick one of that folder's existing Claude Code sessions to
   resume.

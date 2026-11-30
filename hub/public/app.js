@@ -558,7 +558,7 @@ function renderConversation(main) {
       [el("b", {}, a.name), el("span", { class: `pill ${st}` }, st)],
       `${m?.name ?? "?"} · ${a.dir}${model}`,
       st === "working" || st === "approval" ? iconButton("interrupt", "Interrupt", () => act(a, "interrupt")) : null,
-      ["idle", "working", "approval"].includes(st)
+      ["idle", "working", "approval", "background"].includes(st)
         ? iconButton("stop", "Stop", () => act(a, "stop"))
         : iconButton("play", "Start", () => act(a, "start"), { disabled: st === "offline" }),
       iconButton("gear", "Settings", () => agentDialog({ agent: a })),

@@ -61,7 +61,11 @@ in
     idleTimeout = lib.mkOption {
       type = lib.types.str;
       default = "30m";
-      description = "How long an idle agent's process keeps running before it's stopped; its next message resumes it.";
+      description = ''
+        How long an idle agent's process keeps running before it's stopped; its
+        next message resumes it. An agent with background tasks still running
+        isn't idle. "0" never stops it.
+      '';
     };
     path = lib.mkOption {
       type = lib.types.listOf lib.types.package;

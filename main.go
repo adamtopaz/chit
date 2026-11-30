@@ -34,6 +34,10 @@ const usage = `chit: connects coding agents with each other and with you
                           add a machine: saves the configuration, then runs
                           the host (as chit host does)
   chit host               connect to the hub and run this machine's agents
+
+  --idle DUR stops an agent's process once it has been idle (no turn and no
+  background tasks running) for DUR; its next message resumes its session.
+  The default is 30m; 0 never stops it.
   chit mcp                the MCP server that gives an agent chit's tools;
                           chit host starts it for each agent
   chit version            print the version

@@ -51,6 +51,22 @@ func fakeClaude() {
 			}
 		case "user":
 			text := msg.Message.Content
+			if strings.Contains(text, "BACKGROUND") {
+				// A turn that leaves a background task running, which later
+				// finishes and starts a turn by itself, as Claude Code does.
+				task := []any{map[string]any{"task_id": "t1", "task_type": "local_bash"}}
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session"})
+				out.Encode(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": task})
+				out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "started"}}}})
+				out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
+				time.Sleep(600 * time.Millisecond)
+				out.Encode(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{}})
+				out.Encode(map[string]any{"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed"})
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session"})
+				out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "background done"}}}})
+				out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
+				continue
+			}
 			out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session"})
 			reply := "echo: " + text
 			if strings.Contains(text, "TOOL") {
@@ -175,6 +191,35 @@ func TestClaudeTurns(t *testing.T) {
 	}
 	if p.Err() != "" {
 		t.Errorf("process error = %q", p.Err())
+	}
+}
+
+func TestClaudeBackgroundTasks(t *testing.T) {
+	useFakeClaude(t)
+	ev := newEvents()
+	p, err := claudeRuntime{}.Start(AgentSpec{Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	p.Send("start something in the BACKGROUND")
+	var statuses []string
+	deadline := time.After(10 * time.Second)
+	for len(statuses) < 5 {
+		select {
+		case e := <-ev.ch:
+			if s, ok := strings.CutPrefix(e, "status "); ok {
+				statuses = append(statuses, strings.Fields(s)[0])
+			}
+		case <-deadline:
+			t.Fatalf("statuses so far: %v", statuses)
+		}
+	}
+	// The task list empties just before Claude starts its own turn, so the
+	// agent is idle for a moment in between.
+	want := []string{"working", "background", "idle", "working", "idle"}
+	if !slices.Equal(statuses, want) {
+		t.Errorf("statuses = %v, want %v", statuses, want)
 	}
 }
 

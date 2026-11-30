@@ -15,7 +15,12 @@ import (
 
 func testHost(t *testing.T, roots ...string) *host {
 	t.Helper()
-	h, err := newHost(hostConfig{Hub: "https://hub.example", Token: "chit_host_x", Roots: roots, IdleTimeout: "1h"})
+	return testHostIdle(t, "1h", roots...)
+}
+
+func testHostIdle(t *testing.T, idle string, roots ...string) *host {
+	t.Helper()
+	h, err := newHost(hostConfig{Hub: "https://hub.example", Token: "chit_host_x", Roots: roots, IdleTimeout: idle})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +130,69 @@ func TestAgentLifecycle(t *testing.T) {
 	if _, err := os.Stat(mcpConfigPath("a1")); !os.IsNotExist(err) {
 		t.Error("removing the agent left its MCP config")
 	}
+}
+
+// An agent with background tasks running isn't stopped for being idle; once
+// they're done, it is.
+func TestIdleWithBackgroundTasks(t *testing.T) {
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHostIdle(t, "200ms", root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "a1", Name: "x", Runtime: "claude", Dir: root}}})
+	raw, _ := json.Marshal("a1")
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "work in the BACKGROUND"})
+	var seen []string
+	start := time.Now()
+	for {
+		s := next(t, h, "status")["status"].(string)
+		if len(seen) == 0 && s == "stopped" {
+			continue // reports from before the delivery
+		}
+		if len(seen) == 0 || seen[len(seen)-1] != s {
+			seen = append(seen, s)
+		}
+		if s == "stopped" {
+			break
+		}
+	}
+	// working, then background for 600ms (longer than the 200ms idle
+	// timeout), idle for a moment, the turn the finished task starts, idle,
+	// and stopped.
+	if want := []string{"working", "background", "idle", "working", "idle", "stopped"}; !slices.Equal(seen, want) {
+		t.Errorf("statuses = %v, want %v", seen, want)
+	}
+	if d := time.Since(start); d < 700*time.Millisecond {
+		t.Errorf("stopped after %v, before the background task finished", d)
+	}
+}
+
+func TestIdleTimeoutSetting(t *testing.T) {
+	if h, err := newHost(hostConfig{Hub: "h", Token: "t", IdleTimeout: "0"}); err != nil || h.idle != 0 {
+		t.Errorf("idle 0: %v, %v", h, err)
+	}
+	if _, err := newHost(hostConfig{Hub: "h", Token: "t", IdleTimeout: "-5m"}); err == nil {
+		t.Error("a negative idle timeout was accepted")
+	}
+	// With 0, an idle agent keeps running.
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHostIdle(t, "0", root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "a1", Name: "x", Runtime: "claude", Dir: root}}})
+	raw, _ := json.Marshal("a1")
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "hi"})
+	for next(t, h, "status")["status"] != "idle" {
+	}
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case b := <-h.out:
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		if m["status"] == "stopped" {
+			t.Error("idle 0 stopped the agent")
+		}
+	default:
+	}
+	h.stopAll()
 }
 
 func TestAgentResumeFails(t *testing.T) {

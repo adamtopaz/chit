@@ -25,7 +25,7 @@ type hostConfig struct {
 	AccessID     string   `json:"access_client_id,omitempty"`
 	AccessSecret string   `json:"access_client_secret,omitempty"`
 	Roots        []string `json:"roots,omitempty"`        // folders agents may run in; default: home
-	IdleTimeout  string   `json:"idle_timeout,omitempty"` // stop an idle agent's process after this; default 30m
+	IdleTimeout  string   `json:"idle_timeout,omitempty"` // stop an idle agent's process after this; default 30m, 0 never
 }
 
 func defaultConfigPath() string {
@@ -89,6 +89,9 @@ type host struct {
 
 func newHost(cfg hostConfig) (*host, error) {
 	idle, err := time.ParseDuration(cmp.Or(cfg.IdleTimeout, "30m"))
+	if err == nil && idle < 0 {
+		err = errors.New("it's negative")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("idle_timeout: %w", err)
 	}
@@ -556,13 +559,21 @@ func (a *agent) Status(status, sessionID string) {
 	}
 	a.status = status
 	stopNow := false
+	// The process is stopped once it has been idle for a while. An agent
+	// with background tasks still running isn't idle: stopping it would end
+	// them. The idle timer starts again when they're done.
+	if a.idleTimer != nil && status != "idle" {
+		a.idleTimer.Stop()
+	}
 	if status == "idle" {
 		a.approvals = map[string]map[string]any{}
 		stopNow = a.restart
 		if a.idleTimer != nil {
 			a.idleTimer.Stop()
 		}
-		a.idleTimer = time.AfterFunc(a.h.idle, func() { a.do(a.stopIfIdle) })
+		if a.h.idle > 0 {
+			a.idleTimer = time.AfterFunc(a.h.idle, func() { a.do(a.stopIfIdle) })
+		}
 	}
 	a.mu.Unlock()
 	a.report()
