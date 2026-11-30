@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,7 +23,14 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// fakeModel is the model the fake claude reports.
+var fakeModel = "claude-fake-1-0"
+
 func fakeClaude() {
+	if slices.Contains(os.Args[1:], "--version") {
+		fmt.Println("9.9.9 (Fake Claude)")
+		return
+	}
 	if f := os.Getenv("FAKE_CLAUDE_ARGS"); f != "" {
 		os.WriteFile(f, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
 	}
@@ -37,14 +45,17 @@ func fakeClaude() {
 		var msg struct {
 			Type      string
 			RequestID string `json:"request_id"`
-			Request   struct{ Subtype string }
+			Request   struct{ Subtype, Model string }
 			Message   struct{ Content string }
 		}
 		json.Unmarshal(in.Bytes(), &msg)
 		switch msg.Type {
 		case "control_request":
 			switch msg.Request.Subtype {
-			case "set_model", "set_permission_mode", "interrupt":
+			case "set_model":
+				fakeModel = "claude-" + cmp.Or(msg.Request.Model, "default") + "-9-9"
+				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{"model": fakeModel}}})
+			case "set_permission_mode", "interrupt":
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{}}})
 			default:
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": msg.RequestID, "error": "unsupported"}})
@@ -55,19 +66,19 @@ func fakeClaude() {
 				// A turn that leaves a background task running, which later
 				// finishes and starts a turn by itself, as Claude Code does.
 				task := []any{map[string]any{"task_id": "t1", "task_type": "local_bash"}}
-				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session"})
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
 				out.Encode(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": task})
 				out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "started"}}}})
 				out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
 				time.Sleep(600 * time.Millisecond)
 				out.Encode(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": []any{}})
 				out.Encode(map[string]any{"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed"})
-				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session"})
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
 				out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "background done"}}}})
 				out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
 				continue
 			}
-			out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session"})
+			out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
 			reply := "echo: " + text
 			if strings.Contains(text, "TOOL") {
 				out.Encode(map[string]any{"type": "control_request", "request_id": "req-1", "request": map[string]any{
@@ -105,6 +116,7 @@ type events struct{ ch chan string }
 func newEvents() *events { return &events{ch: make(chan string, 100)} }
 
 func (e *events) Status(s, session string) { e.ch <- "status " + s + " " + session }
+func (e *events) Model(name string)        { e.ch <- "model " + name }
 func (e *events) Output(kind, text string) { e.ch <- "output " + kind + " " + text }
 func (e *events) Approval(id, tool string, in json.RawMessage) {
 	e.ch <- "approval " + id + " " + tool + " " + string(in)
@@ -137,6 +149,9 @@ func TestClaudeTurns(t *testing.T) {
 
 	if err := p.Send("hello"); err != nil {
 		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "model"); got != "model claude-fake-1-0" {
+		t.Errorf("model = %q", got)
 	}
 	if got := ev.waitFor(t, "status working"); got != "status working fake-session" {
 		t.Errorf("first status = %q", got)
@@ -172,6 +187,9 @@ func TestClaudeTurns(t *testing.T) {
 	// Live settings, and others that need a restart.
 	if err := p.SetLive("model", "sonnet"); err != nil {
 		t.Errorf("set model: %v", err)
+	}
+	if got := ev.waitFor(t, "model"); got != "model claude-sonnet-9-9" {
+		t.Errorf("model after switching = %q", got)
 	}
 	if err := p.SetLive("permission_mode", "acceptEdits"); err != nil {
 		t.Errorf("set permission mode: %v", err)

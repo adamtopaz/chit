@@ -79,6 +79,9 @@ type Events interface {
 	Output(kind, text string)
 	// Approval asks the human whether the agent may use a tool.
 	Approval(id, tool string, input json.RawMessage)
+	// Model reports the model the agent runs, by its full name, such as
+	// claude-opus-5-5, which settings may name by an alias, such as opus.
+	Model(name string)
 }
 
 // A Process is a running agent.

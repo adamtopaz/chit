@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS agents (
   settings TEXT NOT NULL DEFAULT '{}',
   wake TEXT NOT NULL DEFAULT '{}',
   session_id TEXT,
+  model TEXT,                        -- the full name of the model it runs, as its host last reported
   status TEXT NOT NULL DEFAULT 'stopped',
   token_gen INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
@@ -105,6 +106,7 @@ interface AgentRow {
   settings: string;
   wake: string;
   session_id: string | null;
+  model: string | null;
   status: string;
   token_gen: number;
   created_at: number;
@@ -250,6 +252,10 @@ export class Hub extends DurableObject<Env> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec(SCHEMA);
+    // Columns added since the first release.
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'model'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN model TEXT`);
+    }
     // Keep-alive pings from hosts and browsers are answered without waking us.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.secret = this.loadSecret();
@@ -519,6 +525,7 @@ export class Hub extends DurableObject<Env> {
       settings: JSON.parse(a.settings),
       wake: parseWake(JSON.parse(a.wake)),
       session_id: a.session_id,
+      model: a.model,
       status: a.status,
       created_at: a.created_at,
       last_active: a.last_active,
@@ -824,6 +831,15 @@ export class Hub extends DurableObject<Env> {
     });
     const n = msgs.length;
     return `[chit] ${n === 1 ? "A new message" : `${n} new messages`}:\n\n${parts.join("\n\n")}`;
+  }
+
+  // setModel records the full name of the model an agent runs.
+  private setModel(a: AgentRow, model: unknown) {
+    if (typeof model !== "string" || !model || model.length > 200 || model === a.model) return;
+    this.sql.exec(`UPDATE agents SET model = ? WHERE id = ?`, model, a.id);
+    a.model = model;
+    const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id);
+    if (fresh) this.broadcast({ type: "agent", agent: this.agentView(fresh) });
   }
 
   private setStatus(a: AgentRow, status: string, sessionId?: string | null) {
@@ -1174,6 +1190,7 @@ export class Hub extends DurableObject<Env> {
           machine: machineName(a.machine_id),
           runtime: a.runtime,
           dir: a.dir,
+          model: a.model ?? (JSON.parse(a.settings).model || ""),
           status: this.machineOnline(a.machine_id) ? a.status : "offline",
         })),
       );
@@ -1295,9 +1312,15 @@ export class Hub extends DurableObject<Env> {
         this.toHost(machine, { type: "sync", agents: await Promise.all(agents.map((a) => this.agentConfig(a))) });
         return;
       }
+      case "model": {
+        const a = agentOf(msg.agent);
+        if (a) this.setModel(a, msg.model);
+        return;
+      }
       case "status": {
         const a = agentOf(msg.agent);
         if (!a) return;
+        if (msg.model) this.setModel(a, msg.model);
         const status = String(msg.status ?? "stopped");
         const session = typeof msg.session_id === "string" ? msg.session_id : undefined;
         // "background": between turns, with background tasks still running.

@@ -156,9 +156,10 @@ type claudeProcess struct {
 	approvals map[string]json.RawMessage // pending permission requests, with the tool input
 	waiting   map[string]chan string     // our control requests, awaiting an answer ("" or an error)
 	seq       int
-	interrupt bool // the current turn was interrupted
-	inTurn    bool // between a turn's init and its result
-	tasks     int  // background tasks (shell commands, subagents) still running
+	interrupt bool   // the current turn was interrupted
+	model     string // the model's full name, as last reported
+	inTurn    bool   // between a turn's init and its result
+	tasks     int    // background tasks (shell commands, subagents) still running
 }
 
 func (p *claudeProcess) Done() <-chan struct{} { return p.done }
@@ -296,6 +297,7 @@ func (p *claudeProcess) Stop() {
 type claudeEvent struct {
 	Type      string `json:"type"`
 	Subtype   string `json:"subtype"`
+	Model     string `json:"model"` // in system init: the full name of the model
 	SessionID string `json:"session_id"`
 	IsError   bool   `json:"is_error"`
 	Result    string `json:"result"`
@@ -318,6 +320,9 @@ type claudeEvent struct {
 		Subtype   string `json:"subtype"`
 		RequestID string `json:"request_id"`
 		Error     string `json:"error"`
+		Response  struct {
+			Model string `json:"model"` // in the answer to set_model
+		} `json:"response"`
 	} `json:"response"`
 }
 
@@ -338,6 +343,24 @@ func (p *claudeProcess) handle(line []byte) {
 	var e claudeEvent
 	if json.Unmarshal(line, &e) != nil {
 		return
+	}
+	// The model's full name comes at the start of each turn, and in the answer
+	// to a live switch; not from replies, which may be a subagent's.
+	model := ""
+	switch {
+	case e.Type == "system" && e.Subtype == "init":
+		model = e.Model
+	case e.Type == "control_response":
+		model = e.Response.Response.Model
+	}
+	if model != "" {
+		p.mu.Lock()
+		changed := model != p.model
+		p.model = model
+		p.mu.Unlock()
+		if changed {
+			p.ev.Model(model)
+		}
 	}
 	p.mu.Lock()
 	if e.SessionID != "" {

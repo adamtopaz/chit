@@ -622,6 +622,7 @@ type agent struct {
 	idleTimer *time.Timer
 	approvals map[string]map[string]any // outstanding, to send again after reconnecting
 	lastText  string                    // the last message sent, to send again if resuming fails
+	model     string                    // the model's full name, as the runtime last reported it
 }
 
 func newAgent(h *host, cfg agentConfig) *agent {
@@ -648,7 +649,7 @@ func (a *agent) do(op func()) {
 
 func (a *agent) report() {
 	a.mu.Lock()
-	msg := map[string]any{"type": "status", "agent": a.cfg.ID, "status": a.status, "session_id": a.session}
+	msg := map[string]any{"type": "status", "agent": a.cfg.ID, "status": a.status, "session_id": a.session, "model": a.model}
 	a.mu.Unlock()
 	a.h.send(msg)
 }
@@ -708,6 +709,13 @@ func (a *agent) Status(status, sessionID string) {
 
 func (a *agent) Output(kind, text string) {
 	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": kind, "text": text})
+}
+
+func (a *agent) Model(name string) {
+	a.mu.Lock()
+	a.model = name
+	a.mu.Unlock()
+	a.h.send(map[string]any{"type": "model", "agent": a.cfg.ID, "model": name})
 }
 
 func (a *agent) Approval(id, tool string, input json.RawMessage) {

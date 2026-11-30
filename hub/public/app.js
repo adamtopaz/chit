@@ -567,7 +567,10 @@ function renderConversation(main) {
     const a = S.agents.get(v.id);
     const m = S.machines.get(a.machine_id);
     const st = agentStatus(a);
-    const model = a.settings?.model ? ` · ${a.settings.model}` : "";
+    // The model's full name, as the agent's host reports it; until it has run,
+    // whatever the settings name, which may be an alias such as opus.
+    const modelName = a.model || a.settings?.model;
+    const model = modelName ? ` · ${modelName}` : "";
     header = topbar(
       [el("b", {}, a.name), el("span", { class: `pill ${st}` }, st)],
       `${m?.name ?? "?"} · ${a.dir}${model}`,
@@ -1011,6 +1014,7 @@ async function agentDialog({ machine, agent }) {
     const rt = runtimes.find((r) => r.name === runtime.value);
     settingInputs.clear();
     const fields = (rt?.settings ?? []).map((s) => {
+      const help = s.key === "model" && agent?.model ? `${s.help ? s.help + " " : ""}Running now: ${agent.model}.` : s.help;
       const value = agent?.settings?.[s.key] ?? "";
       let input;
       if (s.type === "select") {
@@ -1021,7 +1025,7 @@ async function agentDialog({ machine, agent }) {
           const custom = el("input", { placeholder: "or type another value", value: "" });
           const wrap = el("div", { class: "row" }, input, custom);
           settingInputs.set(s.key, () => custom.value.trim() || input.value);
-          return field(s.label + (s.live ? "" : " (restarts the agent)"), wrap, s.help);
+          return field(s.label + (s.live ? "" : " (restarts the agent)"), wrap, help);
         }
       } else if (s.type === "textarea") {
         input = el("textarea", { rows: 3 });
@@ -1030,7 +1034,7 @@ async function agentDialog({ machine, agent }) {
         input = el("input", { value });
       }
       settingInputs.set(s.key, () => input.value);
-      return field(s.label + (s.live || !editing ? "" : " (restarts the agent)"), input, s.help);
+      return field(s.label + (s.live || !editing ? "" : " (restarts the agent)"), input, help);
     });
     settingsBox.replaceChildren(...fields);
   };
