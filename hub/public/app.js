@@ -263,7 +263,21 @@ function convOf(view) {
 
 // ---------- login and loading ----------
 
+// showLogin shows the login screen. A failed request and the start-up code can
+// both ask for it at once; it renders once, so typing into it isn't wiped,
+// unless there's an error to show.
+let loginPending = false;
 async function showLogin(error) {
+  if (!error && (loginPending || document.querySelector(".login"))) return;
+  loginPending = true;
+  try {
+    await renderLogin(error);
+  } finally {
+    loginPending = false;
+  }
+}
+
+async function renderLogin(error) {
   if (ws) ws.close();
   ws = null;
   const how = await fetch("/api/auth").then((r) => r.json()).catch(() => ({ token: true }));
@@ -580,7 +594,9 @@ function renderConversation(main) {
   }
   main.dataset.conv = conv;
   const composer = v.type === "dm" ? null : composerFor(conv);
-  main.replaceChildren(header, el("section", { class: "messages", id: "messages" }), composer);
+  // The agent-to-agent view has no composer; replaceChildren would show a
+  // null as the text "null", so leave it out.
+  main.replaceChildren(...[header, el("section", { class: "messages", id: "messages" }), composer].filter(Boolean));
   renderMessages(false);
 }
 
