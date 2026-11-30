@@ -1,0 +1,19 @@
+// Generic configuration for the chit hub. Deployment-specific settings (the
+// account, a custom domain or routes, vars such as HUMAN_NAME) and secrets
+// (ADMIN_TOKEN) don't belong in this public repository: keep them in your own
+// deployment repository, and set secrets with `wrangler secret put ADMIN_TOKEN`.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "chit-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "HUB", "class_name": "Hub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }]
+}

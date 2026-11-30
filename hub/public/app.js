@@ -1,0 +1,908 @@
+// The chit web app: one page that talks to the hub's API and listens on its
+// WebSocket. Every value from the hub is escaped before it reaches the page.
+
+const S = {
+  human: "human",
+  access: false, // logged in through Cloudflare Access
+  machines: new Map(),
+  agents: new Map(),
+  boards: [],
+  agentDms: [],
+  approvals: new Map(),
+  view: { type: "home" }, // home, agent, board, dm, approvals, machine
+  messages: new Map(), // conv -> loaded messages
+  unread: new Map(), // conv -> count since the page loaded
+  drafts: new Map(),
+  replyTo: null,
+};
+let ws = null;
+
+// ---------- helpers ----------
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "html") e.innerHTML = v;
+    else if (v === true) e.setAttribute(k, "");
+    else e.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+// A little Markdown: code blocks, inline code, bold, links and paragraphs.
+function markdown(text) {
+  const parts = String(text).split(/```[^\n]*\n?/);
+  return parts
+    .map((part, i) => {
+      if (i % 2) return `<pre><code>${esc(part.replace(/\n$/, ""))}</code></pre>`;
+      return esc(part)
+        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+        .replace(/(https?:\/\/[^\s<]+[^\s<.,;:!?)])/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>')
+        .split(/\n{2,}/)
+        .filter((p) => p.trim())
+        .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
+        .join("");
+    })
+    .join("");
+}
+
+function ago(t) {
+  if (!t) return "never";
+  const d = (Date.now() - new Date(t).getTime()) / 1000;
+  if (d < 60) return "just now";
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return new Date(t).toLocaleDateString();
+}
+
+const clock = (t) => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+// base64url, as WebAuthn data travels to and from the hub.
+const b64u = {
+  enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+  dec: (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(s.length / 4) * 4, "=")), (c) => c.charCodeAt(0)),
+};
+const canPasskey = () => !!window.PublicKeyCredential;
+
+async function passkeyLogin() {
+  const o = await fetch("/api/passkeys/login-options", { method: "POST" }).then((r) => r.json());
+  const cred = await navigator.credentials.get({
+    publicKey: { challenge: b64u.dec(o.challenge), rpId: o.rpId, userVerification: o.userVerification, timeout: o.timeout },
+  });
+  const r = cred.response;
+  const res = await fetch("/api/passkeys/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: cred.id,
+      clientDataJSON: b64u.enc(r.clientDataJSON),
+      authenticatorData: b64u.enc(r.authenticatorData),
+      signature: b64u.enc(r.signature),
+    }),
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+}
+
+async function addPasskey(name) {
+  const o = await api("POST", "/api/passkeys/register-options");
+  const cred = await navigator.credentials.create({
+    publicKey: {
+      ...o,
+      challenge: b64u.dec(o.challenge),
+      user: { ...o.user, id: b64u.dec(o.user.id) },
+      excludeCredentials: o.excludeCredentials.map((c) => ({ ...c, id: b64u.dec(c.id) })),
+    },
+  });
+  const r = cred.response;
+  const publicKey = r.getPublicKey?.();
+  if (!publicKey) throw new Error("This browser can't register passkeys here; try a newer one.");
+  await api("POST", "/api/passkeys", {
+    id: cred.id,
+    name,
+    clientDataJSON: b64u.enc(r.clientDataJSON),
+    authenticatorData: b64u.enc(r.getAuthenticatorData()),
+    publicKey: b64u.enc(publicKey),
+    publicKeyAlgorithm: r.getPublicKeyAlgorithm(),
+  });
+}
+
+function deviceName() {
+  const ua = navigator.userAgent;
+  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "device";
+  const browser = /Firefox\//.test(ua) ? "Firefox" : /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "";
+  return browser ? `${browser} on ${os}` : os;
+}
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401) {
+    showLogin();
+    throw new Error("Please log in.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function agentStatus(a) {
+  const m = S.machines.get(a.machine_id);
+  return m && m.online ? a.status : "offline";
+}
+
+function convOf(view) {
+  if (view.type === "agent") return `agent:${view.id}`;
+  if (view.type === "board") return `board:${view.id}`;
+  if (view.type === "dm") return view.id;
+  return null;
+}
+
+// ---------- login and loading ----------
+
+async function showLogin(error) {
+  if (ws) ws.close();
+  ws = null;
+  const how = await fetch("/api/auth").then((r) => r.json()).catch(() => ({ token: true }));
+  if (!how.token) {
+    // The hub uses Cloudflare Access: there's nothing to type here.
+    document.getElementById("app").replaceChildren(
+      el("div", { class: "login" },
+        el("h2", {}, "chit"),
+        el("p", {}, "You aren't signed in through Cloudflare Access, or your account isn't allowed in."),
+        el("div", { class: "buttons" },
+          el("a", { href: "/cdn-cgi/access/logout" }, "Switch account"),
+          el("button", { class: "primary", onclick: () => location.reload() }, "Sign in"))),
+    );
+    return;
+  }
+  const passkeyButton =
+    how.passkeys && canPasskey()
+      ? el("button", {
+          type: "button",
+          class: "primary",
+          style: "width:100%",
+          onclick: async () => {
+            try {
+              await passkeyLogin();
+              await load();
+            } catch (err) {
+              if (err.name !== "NotAllowedError") showLogin(err.message);
+            }
+          },
+        }, "Log in with a passkey")
+      : null;
+  document.getElementById("app").replaceChildren(
+    el(
+      "form",
+      {
+        class: "login",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          const token = e.target.token.value.trim();
+          try {
+            const res = await fetch("/api/login", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ token }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.error || res.statusText);
+            await load();
+            if (canPasskey() && !how.passkeys) offerPasskey();
+          } catch (err) {
+            showLogin(err.message);
+          }
+        },
+      },
+      el("h2", {}, "chit"),
+      passkeyButton,
+      passkeyButton ? el("p", { class: "sub", style: "text-align:center;margin:14px 0 6px" }, "or use your token") : null,
+      el("div", { class: "field" }, el("label", { for: "token" }, "Hub token"), el("input", { id: "token", name: "token", type: "password", autocomplete: "current-password", required: !passkeyButton })),
+      error ? el("p", { class: "error-text" }, error) : null,
+      el("div", { class: "buttons" }, el("button", { class: passkeyButton ? "" : "primary" }, "Log in")),
+    ),
+  );
+}
+
+async function load() {
+  const st = await api("GET", "/api/state");
+  S.human = st.human;
+  S.access = st.access;
+  S.machines = new Map(st.machines.map((m) => [m.id, m]));
+  S.agents = new Map(st.agents.map((a) => [a.id, a]));
+  S.boards = st.boards;
+  S.agentDms = st.agent_dms;
+  S.approvals = new Map(st.approvals.map((a) => [a.id, a]));
+  connect();
+  const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
+  if (saved && ((saved.type === "agent" && S.agents.has(saved.id)) || saved.type === "board" || saved.type === "machine")) {
+    S.view = saved;
+  }
+  render();
+  if (convOf(S.view)) loadMessages(convOf(S.view));
+}
+
+function connect() {
+  if (ws) return;
+  const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`);
+  ws = sock;
+  let ping;
+  sock.onopen = () => (ping = setInterval(() => sock.readyState === 1 && sock.send("ping"), 25000));
+  sock.onmessage = (e) => {
+    if (e.data === "pong") return;
+    try {
+      apply(JSON.parse(e.data));
+    } catch (err) {
+      console.error(err);
+    }
+  };
+  sock.onclose = () => {
+    clearInterval(ping);
+    if (ws !== sock) return;
+    ws = null;
+    setTimeout(() => api("GET", "/api/state").then(load).catch(() => {}), 2000);
+  };
+}
+
+function apply(ev) {
+  switch (ev.type) {
+    case "message": {
+      const m = ev.message;
+      const list = S.messages.get(m.conv);
+      if (list && !list.some((x) => x.id === m.id)) list.push(m);
+      const open = convOf(S.view) === m.conv && !document.hidden;
+      if (!open && m.sender !== "human" && m.kind === "message") S.unread.set(m.conv, (S.unread.get(m.conv) || 0) + 1);
+      if (m.conv.startsWith("dm:") && !S.agentDms.some((d) => d.conv === m.conv)) {
+        S.agentDms.unshift({ conv: m.conv, parties: m.conv.slice(3).split(":").map((id) => S.agents.get(id)?.name ?? "?") });
+      }
+      if (open) renderMessages(true);
+      renderSidebar();
+      return;
+    }
+    case "agent":
+      S.agents.set(ev.agent.id, ev.agent);
+      break;
+    case "agent_removed":
+      S.agents.delete(ev.id);
+      if (S.view.type === "agent" && S.view.id === ev.id) S.view = { type: "home" };
+      break;
+    case "machine":
+      S.machines.set(ev.machine.id, ev.machine);
+      break;
+    case "machine_removed":
+      S.machines.delete(ev.id);
+      break;
+    case "board":
+      if (!S.boards.includes(ev.name)) S.boards = [...S.boards, ev.name].sort();
+      break;
+    case "approval":
+      if (ev.approval.status === "pending") {
+        S.approvals.set(ev.approval.id, ev.approval);
+        notify(`${ev.approval.agent_name} asks to use ${ev.approval.tool}`);
+      } else S.approvals.delete(ev.approval.id);
+      break;
+  }
+  render();
+}
+
+function notify(text) {
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+    new Notification("chit", { body: text, icon: "/icon.svg" });
+  }
+}
+
+async function loadMessages(conv) {
+  try {
+    S.messages.set(conv, await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}`));
+  } catch (err) {
+    S.messages.set(conv, []);
+    console.error(err);
+  }
+  if (convOf(S.view) === conv) renderMessages(false);
+}
+
+function go(view) {
+  S.view = view;
+  S.replyTo = null;
+  sessionStorage.setItem("chit-view", JSON.stringify(view));
+  const conv = convOf(view);
+  if (conv) {
+    S.unread.delete(conv);
+    if (!S.messages.has(conv)) loadMessages(conv);
+  }
+  document.querySelector(".layout")?.classList.remove("nav-open");
+  render();
+}
+
+// ---------- rendering ----------
+
+function render() {
+  if (!document.querySelector(".layout")) {
+    const closeNav = (e) => {
+      const layout = document.querySelector(".layout");
+      if (layout.classList.contains("nav-open") && !e.target.closest(".menu")) layout.classList.remove("nav-open");
+    };
+    document.getElementById("app").replaceChildren(
+      el("div", { class: "layout" }, el("aside", { class: "sidebar", id: "sidebar" }), el("main", { class: "main", id: "main", onclick: closeNav })),
+    );
+  }
+  renderSidebar();
+  renderMain();
+}
+
+function renderSidebar() {
+  const side = document.getElementById("sidebar");
+  if (!side) return;
+  const v = S.view;
+  const item = (cls, active, onclick, ...kids) => el("div", { class: `item ${cls} ${active ? "active" : ""}`, onclick }, ...kids);
+  const badge = (conv) => (S.unread.get(conv) ? el("span", { class: "badge" }, S.unread.get(conv)) : null);
+  const kids = [el("h1", {}, "chit")];
+
+  if (S.approvals.size) {
+    kids.push(item("attention", v.type === "approvals", () => go({ type: "approvals" }), el("span", { class: "dot approval" }), el("span", { class: "name" }, "Waiting for approval"), el("span", { class: "badge" }, S.approvals.size)));
+  }
+
+  kids.push(el("h2", {}, "Machines", el("button", { class: "link", title: "Add a machine", onclick: newMachineDialog }, "+")));
+  if (!S.machines.size) kids.push(el("div", { class: "item sub" }, "Add a machine to run agents on."));
+  for (const m of S.machines.values()) {
+    kids.push(
+      item("", v.type === "machine" && v.id === m.id, () => go({ type: "machine", id: m.id }),
+        el("span", { class: `dot ${m.online ? "online" : "offline"}` }),
+        el("span", { class: "name" }, m.name),
+        el("button", { class: "link", title: "New agent", onclick: (e) => { e.stopPropagation(); agentDialog({ machine: m }); } }, "+")),
+    );
+    for (const a of [...S.agents.values()].filter((a) => a.machine_id === m.id)) {
+      const st = agentStatus(a);
+      kids.push(
+        item("agent", v.type === "agent" && v.id === a.id, () => go({ type: "agent", id: a.id }),
+          el("span", { class: `dot ${st}` }), el("span", { class: "name" }, a.name),
+          badge(`agent:${a.id}`) || el("span", { class: "sub" }, st === "idle" ? "" : st)),
+      );
+    }
+  }
+
+  kids.push(el("h2", {}, "Boards", el("button", { class: "link", title: "New board", onclick: newBoardDialog }, "+")));
+  for (const b of S.boards) {
+    kids.push(item("", v.type === "board" && v.id === b, () => go({ type: "board", id: b }), el("span", { class: "name" }, `#${b}`), badge(`board:${b}`)));
+  }
+
+  if (S.agentDms.length) {
+    kids.push(el("h2", {}, "Between agents"));
+    for (const d of S.agentDms) {
+      kids.push(item("", v.type === "dm" && v.id === d.conv, () => go({ type: "dm", id: d.conv }), el("span", { class: "name" }, d.parties.join(" ↔ ")), badge(d.conv)));
+    }
+  }
+
+  kids.push(el("div", { class: "spacer" }));
+  kids.push(
+    el("div", { class: "footer" }, el("span", {}, S.human),
+      el("span", {},
+        S.access ? null : el("button", { class: "link", onclick: passkeysDialog }, "Passkeys"),
+        "Notification" in window && Notification.permission === "default"
+          ? el("button", { class: "link", onclick: () => Notification.requestPermission().then(renderSidebar) }, "Notifications")
+          : null,
+        el("button", {
+          class: "link",
+          onclick: async () => {
+            if (S.access) location.href = "/cdn-cgi/access/logout";
+            else {
+              await api("POST", "/api/logout");
+              showLogin();
+            }
+          },
+        }, "Log out"))),
+  );
+  side.replaceChildren(...kids);
+}
+
+function topbar(title, sub, ...actions) {
+  return el("header", { class: "topbar" },
+    el("button", { class: "menu", onclick: () => document.querySelector(".layout").classList.toggle("nav-open") }, "☰"),
+    el("div", { class: "title" }, el("div", {}, title), sub ? el("div", { class: "sub" }, sub) : null),
+    el("div", { class: "actions" }, ...actions));
+}
+
+function renderMain() {
+  const main = document.getElementById("main");
+  if (!main) return;
+  const v = S.view;
+  if (v.type === "agent" && S.agents.has(v.id)) return renderConversation(main);
+  if (v.type === "board" || v.type === "dm") return renderConversation(main);
+  if (v.type === "approvals") return renderApprovals(main);
+  if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
+  main.replaceChildren(
+    topbar(el("b", {}, "chit")),
+    el("div", { class: "messages" },
+      el("div", { class: "empty" },
+        S.machines.size
+          ? "Choose an agent or a board, or add an agent with + next to a machine."
+          : "Start by adding a machine with + next to Machines, then run chit host on it.")),
+  );
+}
+
+function renderConversation(main) {
+  const v = S.view;
+  const conv = convOf(v);
+  let header;
+  if (v.type === "agent") {
+    const a = S.agents.get(v.id);
+    const m = S.machines.get(a.machine_id);
+    const st = agentStatus(a);
+    const model = a.settings?.model ? ` · ${a.settings.model}` : "";
+    header = topbar(
+      el("b", {}, a.name, el("span", { class: "pill" }, st)),
+      `${m?.name ?? "?"} · ${a.dir}${model}`,
+      st === "working" || st === "approval" ? el("button", { onclick: () => act(a, "interrupt") }, "Interrupt") : null,
+      ["idle", "working", "approval"].includes(st)
+        ? el("button", { onclick: () => act(a, "stop") }, "Stop")
+        : el("button", { onclick: () => act(a, "start"), disabled: st === "offline" }, "Start"),
+      el("button", { onclick: () => agentDialog({ agent: a }) }, "Settings"),
+    );
+  } else if (v.type === "board") {
+    header = topbar(el("b", {}, `#${v.id}`), "A board: every agent can read it, and @name notifies an agent");
+  } else {
+    const d = S.agentDms.find((x) => x.conv === v.id);
+    header = topbar(el("b", {}, d ? d.parties.join(" ↔ ") : "Conversation"), "Between agents; you can read it here");
+  }
+
+  const composer = v.type === "dm" ? null : composerFor(conv);
+  main.replaceChildren(header, el("section", { class: "messages", id: "messages" }), composer);
+  renderMessages(false);
+}
+
+function composerFor(conv) {
+  const ta = el("textarea", {
+    rows: 1,
+    placeholder: S.view.type === "board" ? `Post to #${S.view.id}` : "Message",
+    oninput: (e) => S.drafts.set(conv, e.target.value),
+    onkeydown: (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
+        e.preventDefault();
+        e.target.form.requestSubmit();
+      }
+    },
+  });
+  ta.value = S.drafts.get(conv) || "";
+  const form = el(
+    "form",
+    {
+      class: "composer",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const body = ta.value;
+        if (!body.trim()) return;
+        ta.value = "";
+        S.drafts.delete(conv);
+        try {
+          await api("POST", "/api/messages", { conv, body, reply_to: S.replyTo });
+          S.replyTo = null;
+          renderMain();
+        } catch (err) {
+          ta.value = body;
+          alert(err.message);
+        }
+      },
+    },
+    el("div", { style: "flex:1;display:flex;flex-direction:column;gap:4px" },
+      S.replyTo ? el("div", { class: "replying" }, `Replying to #${S.replyTo} `, el("button", { type: "button", class: "link", onclick: () => { S.replyTo = null; renderMain(); } }, "cancel")) : null,
+      ta),
+    el("button", { class: "primary" }, "Send"),
+  );
+  return form;
+}
+
+function renderMessages(keepScroll) {
+  const box = document.getElementById("messages");
+  if (!box) return;
+  const conv = convOf(S.view);
+  const list = S.messages.get(conv);
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  if (!list) {
+    box.replaceChildren(el("div", { class: "empty" }, "Loading…"));
+    return;
+  }
+  if (!list.length) {
+    box.replaceChildren(el("div", { class: "empty" }, S.view.type === "agent" ? "No messages yet. Say hello: the agent starts when you send one." : "No messages yet."));
+    return;
+  }
+  const kids = [];
+  let activity = null;
+  for (const m of list) {
+    if (m.kind === "activity") {
+      if (!activity) {
+        activity = el("details", { class: "activity" }, el("summary", {}));
+        kids.push(activity);
+      }
+      activity.append(el("div", {}, m.body));
+      activity.firstChild.textContent = `${activity.childElementCount - 1} tool ${activity.childElementCount - 1 === 1 ? "call" : "calls"}`;
+      continue;
+    }
+    activity = null;
+    if (m.kind === "event") {
+      kids.push(el("div", { class: `event ${/fail|error|ended|denied|wasn't/i.test(m.body) ? "error" : ""}` }, m.body));
+      continue;
+    }
+    const mine = m.sender === "human";
+    kids.push(
+      el("div", { class: `msg ${mine ? "mine" : ""}` },
+        el("div", { class: "meta" },
+          el("span", {}, mine ? "you" : m.sender_name),
+          el("span", {}, `#${m.id} · ${clock(m.created_at)}`),
+          m.reply_to ? el("span", {}, `↩ #${m.reply_to}`) : null,
+          S.view.type === "board" ? el("button", { class: "link", onclick: () => { S.replyTo = m.id; renderMain(); } }, "reply") : null),
+        el("div", { class: "bubble", html: markdown(m.body) })),
+    );
+  }
+  box.replaceChildren(...kids);
+  if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function act(agent, action) {
+  try {
+    await api("POST", `/api/agents/${agent.id}/action`, { action });
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+function renderApprovals(main) {
+  const cards = [...S.approvals.values()].map((ap) => {
+    const note = el("input", { placeholder: "Note for the agent (optional, sent when denying)" });
+    const answer = async (allow) => {
+      try {
+        await api("POST", `/api/approvals/${ap.id}`, { allow, note: note.value });
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+    return el("div", { class: "card" },
+      el("h3", {}, `${ap.agent_name} wants to use ${ap.tool}`),
+      el("div", { class: "sub" }, clock(ap.created_at)),
+      el("pre", {}, JSON.stringify(ap.input, null, 2)),
+      el("div", { class: "row" }, note),
+      el("div", { class: "buttons" }, el("button", { class: "danger", onclick: () => answer(false) }, "Deny"), el("button", { class: "primary", onclick: () => answer(true) }, "Allow")));
+  });
+  main.replaceChildren(topbar(el("b", {}, "Waiting for approval")),
+    el("div", { class: "cards" }, cards.length ? cards : el("div", { class: "empty" }, "Nothing is waiting for you.")));
+}
+
+function renderMachine(main) {
+  const m = S.machines.get(S.view.id);
+  const rts = m.info?.runtimes ?? [];
+  const agents = [...S.agents.values()].filter((a) => a.machine_id === m.id);
+  main.replaceChildren(
+    topbar(el("b", {}, m.name, el("span", { class: "pill" }, m.online ? "online" : "offline")), m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}` : "never connected",
+      el("button", { class: "primary", onclick: () => agentDialog({ machine: m }), disabled: !m.online }, "New agent")),
+    el("div", { class: "cards" },
+      el("div", { class: "card" },
+        el("h3", {}, "Runtimes"),
+        rts.length ? el("ul", {}, rts.map((r) => el("li", {}, `${r.title} (${r.version})`))) : el("p", { class: "sub" }, m.online ? "None installed." : "Connect the machine to see them."),
+        el("h3", {}, "Folders agents may use"),
+        el("p", { class: "path" }, (m.info?.roots ?? []).join(", ") || "—"),
+        el("h3", {}, "Agents"),
+        el("p", {}, agents.length ? agents.map((a) => a.name).join(", ") : "None yet."),
+        el("p", { class: "sub" }, `Last connected ${ago(m.last_seen)}.`)),
+      el("div", { class: "card" },
+        el("h3", {}, "Remove this machine"),
+        el("p", { class: "sub" }, "This deletes its agents from chit and revokes its token. Their sessions stay on the machine."),
+        el("button", {
+          class: "danger",
+          onclick: async () => {
+            if (!confirm(`Remove ${m.name} and its ${agents.length} agents?`)) return;
+            await api("DELETE", `/api/machines/${m.id}`);
+            go({ type: "home" });
+          },
+        }, "Remove machine"))),
+  );
+}
+
+// ---------- dialogs ----------
+
+function dialog(...kids) {
+  const modal = document.getElementById("modal");
+  const box = el("div", { class: "dialog" }, ...kids);
+  modal.replaceChildren(box);
+  modal.hidden = false;
+  // Clicking the backdrop closes the dialog. (Don't return false here: that
+  // would cancel the default action of every click inside, such as submitting.)
+  modal.onclick = (e) => {
+    if (e.target === modal) closeDialog();
+  };
+  return box;
+}
+
+function closeDialog() {
+  const modal = document.getElementById("modal");
+  modal.hidden = true;
+  modal.replaceChildren();
+}
+
+function field(label, input, help) {
+  return el("div", { class: "field" }, el("label", {}, label), input, help ? el("div", { class: "help" }, help) : null);
+}
+
+function newMachineDialog() {
+  const name = el("input", { placeholder: "laptop", required: true, autocapitalize: "none", autocomplete: "off" });
+  const err = el("p", { class: "error-text" });
+  const form = el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        const { machine, join, flake } = await api("POST", "/api/machines", { name: name.value.trim() });
+        const cmd = `nix run ${flake} -- join ${join}`;
+        const copy = el("button", { onclick: async () => { await navigator.clipboard?.writeText(cmd); copy.textContent = "Copied"; } }, "Copy");
+        dialog(
+          el("h2", {}, `Machine ${machine.name} added`),
+          el("p", {}, "Run this on the machine, in a terminal you leave open (in tmux, say). It connects the machine and runs its agents."),
+          el("div", { class: "secret" }, cmd),
+          el("p", { class: "sub" }, `If chit is already installed there: chit join ${join.slice(0, 18)}…. Add --root DIR to limit the folders agents may use (default: your home). Later, chit host starts it again.`),
+          el("p", { class: "sub" }, "The command holds the machine's credentials and is shown only now; treat it like a password."),
+          el("div", { class: "buttons" },
+            copy,
+            el("button", { class: "primary", onclick: () => { closeDialog(); go({ type: "machine", id: machine.id }); } }, "Done")),
+        );
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    },
+  },
+    el("h2", {}, "Add a machine"),
+    field("Name", name, "Lowercase letters, digits, dots, dashes and underscores."),
+    err,
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, "Add")));
+  dialog(form);
+  name.focus();
+}
+
+function newBoardDialog() {
+  const name = el("input", { placeholder: "builds", required: true });
+  const err = el("p", { class: "error-text" });
+  dialog(el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        const b = await api("POST", "/api/boards", { name: name.value.trim().replace(/^#/, "") });
+        closeDialog();
+        go({ type: "board", id: b.name });
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    },
+  }, el("h2", {}, "New board"), field("Name", name), err,
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, "Create"))));
+  name.focus();
+}
+
+function offerPasskey() {
+  dialog(
+    el("h2", {}, "Add a passkey?"),
+    el("p", {}, "With a passkey you log in with your fingerprint, face or phone, and don't need the token on this device again."),
+    el("div", { class: "buttons" },
+      el("button", { onclick: closeDialog }, "Not now"),
+      el("button", { class: "primary", onclick: () => passkeysDialog(true) }, "Add a passkey")),
+  );
+}
+
+async function passkeysDialog(addNow) {
+  const err = el("p", { class: "error-text" });
+  const list = el("div", { class: "browser" });
+  const name = el("input", { value: deviceName() });
+  const refresh = async () => {
+    const keys = await api("GET", "/api/passkeys");
+    list.replaceChildren(
+      ...(keys.length
+        ? keys.map((k) =>
+            el("div", { class: "session" },
+              el("div", { style: "flex:1" }, el("b", {}, k.name), el("div", { class: "recent" }, `added ${ago(k.created_at)} · last used ${ago(k.last_used)}`)),
+              el("button", {
+                class: "danger",
+                onclick: async () => {
+                  if (!confirm(`Remove the passkey "${k.name}"?`)) return;
+                  await api("DELETE", `/api/passkeys/${encodeURIComponent(k.id)}`);
+                  refresh();
+                },
+              }, "Remove")))
+        : [el("div", { class: "entry sub" }, "No passkeys yet.")]),
+    );
+  };
+  const add = async () => {
+    err.textContent = "";
+    try {
+      await addPasskey(name.value.trim() || deviceName());
+      await refresh();
+    } catch (ex) {
+      if (ex.name !== "NotAllowedError") err.textContent = ex.message;
+    }
+  };
+  dialog(
+    el("h2", {}, "Passkeys"),
+    el("p", { class: "sub" }, "Passkeys log you in without the token. Add one on each device you use, or use your phone's from another device."),
+    list,
+    canPasskey()
+      ? el("div", { class: "field", style: "margin-top:14px" }, el("label", {}, "Name for a new passkey on this device"), el("div", { class: "row" }, name, el("button", { class: "primary", onclick: add }, "Add")))
+      : el("p", { class: "error-text" }, "This browser doesn't support passkeys."),
+    err,
+    el("div", { class: "buttons" }, el("button", { onclick: closeDialog }, "Close")),
+  );
+  await refresh();
+  if (addNow === true) add();
+}
+
+const RULES = [["wake", "Wake it"], ["inbox", "Hold for its next turn"], ["off", "Ignore"]];
+
+function ruleSelect(value, withOff = true) {
+  const s = el("select", {}, RULES.filter(([v]) => withOff || v !== "off").map(([v, label]) => el("option", { value: v, selected: v === value }, label)));
+  return s;
+}
+
+// The form for a new agent ({machine}) or an existing one ({agent}).
+async function agentDialog({ machine, agent }) {
+  const editing = !!agent;
+  machine = machine ?? S.machines.get(agent.machine_id);
+  const runtimes = machine.info?.runtimes ?? [];
+  if (!editing && !machine.online) return alert(`${machine.name} is offline; start chit host on it first.`);
+  if (!editing && !runtimes.length) return alert(`${machine.name} has no agent runtimes installed.`);
+
+  const name = el("input", { value: agent?.name ?? "", required: true, placeholder: "reviewer" });
+  const runtime = el("select", { disabled: editing }, runtimes.map((r) => el("option", { value: r.name, selected: r.name === agent?.runtime }, r.title)));
+  if (editing && !runtimes.some((r) => r.name === agent.runtime)) runtime.append(el("option", { value: agent.runtime, selected: true }, agent.runtime));
+  const err = el("p", { class: "error-text" });
+
+  // Folder and session.
+  let dir = agent?.dir ?? "";
+  let session = agent?.session_id ?? "";
+  const pathEl = el("div", { class: "path" });
+  const browser = el("div", { class: "browser" });
+  const sessionsEl = el("div", { class: "browser" });
+  const browse = async (path) => {
+    browser.replaceChildren(el("div", { class: "entry sub" }, "Loading…"));
+    try {
+      const l = await api("GET", `/api/machines/${machine.id}/dirs?path=${encodeURIComponent(path)}`);
+      dir = l.path;
+      pathEl.textContent = l.path;
+      const entries = [];
+      if (l.parent) entries.push(el("div", { class: "entry", onclick: () => browse(l.parent) }, "⬑ .."));
+      for (const r of l.roots) if (r !== l.path) entries.push(el("div", { class: "entry sub", onclick: () => browse(r) }, `⌂ ${r}`));
+      for (const d of l.dirs) entries.push(el("div", { class: "entry", onclick: () => browse(`${l.path}/${d}`) }, `📁 ${d}`));
+      browser.replaceChildren(...entries);
+      if (!editing) loadSessions();
+    } catch (ex) {
+      browser.replaceChildren(el("div", { class: "entry error-text" }, ex.message));
+    }
+  };
+  const loadSessions = async () => {
+    session = "";
+    sessionsEl.replaceChildren(el("div", { class: "entry sub" }, "Loading sessions…"));
+    try {
+      const list = await api("GET", `/api/machines/${machine.id}/sessions?runtime=${encodeURIComponent(runtime.value)}&path=${encodeURIComponent(dir)}`);
+      const radio = (value, checked, disabled) =>
+        el("input", { type: "radio", name: "session", value, checked, disabled, onchange: () => (session = value) });
+      const rows = [el("label", { class: "session" }, radio("", true, false), el("div", {}, el("b", {}, "New session")))];
+      for (const s of list) {
+        rows.push(
+          el("label", { class: `session ${s.agent ? "taken" : ""}` }, radio(s.id, false, !!s.agent),
+            el("div", {},
+              el("div", {}, el("b", {}, s.title || "(untitled)"), " ", el("span", { class: "sub" }, `${ago(s.modified)} · ${s.id.slice(0, 8)}${s.agent ? ` · agent ${s.agent}` : ""}`)),
+              s.recent.map((r) => el("div", { class: "recent" }, r)))),
+        );
+      }
+      sessionsEl.replaceChildren(...rows);
+    } catch (ex) {
+      sessionsEl.replaceChildren(el("div", { class: "entry error-text" }, ex.message));
+    }
+  };
+
+  // Settings, from what the runtime declares.
+  const settingsBox = el("div");
+  const settingInputs = new Map();
+  const renderSettings = () => {
+    const rt = runtimes.find((r) => r.name === runtime.value);
+    settingInputs.clear();
+    const fields = (rt?.settings ?? []).map((s) => {
+      const value = agent?.settings?.[s.key] ?? "";
+      let input;
+      if (s.type === "select") {
+        const options = [...s.options];
+        if (value && !options.includes(value)) options.push(value);
+        input = el("select", {}, options.map((o) => el("option", { value: o, selected: o === value }, o || "(default)")));
+        if (s.custom) {
+          const custom = el("input", { placeholder: "or type another value", value: "" });
+          const wrap = el("div", { class: "row" }, input, custom);
+          settingInputs.set(s.key, () => custom.value.trim() || input.value);
+          return field(s.label + (s.live ? "" : " (restarts the agent)"), wrap, s.help);
+        }
+      } else if (s.type === "textarea") {
+        input = el("textarea", { rows: 3 });
+        input.value = value;
+      } else {
+        input = el("input", { value });
+      }
+      settingInputs.set(s.key, () => input.value);
+      return field(s.label + (s.live || !editing ? "" : " (restarts the agent)"), input, s.help);
+    });
+    settingsBox.replaceChildren(...fields);
+  };
+  runtime.onchange = () => {
+    renderSettings();
+    if (!editing && dir) loadSessions();
+  };
+  renderSettings();
+
+  // Wake rules.
+  const w = agent?.wake ?? { dm_human: "wake", dm_agents: "wake", mentions: "wake", boards: {} };
+  const wDmHuman = ruleSelect(w.dm_human);
+  const wDmAgents = ruleSelect(w.dm_agents);
+  const wMentions = ruleSelect(w.mentions);
+  const boardRules = new Map(S.boards.map((b) => [b, ruleSelect(w.boards?.[b] ?? "off")]));
+
+  const save = async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    const settings = {};
+    for (const [k, get] of settingInputs) settings[k] = get();
+    const wake = { dm_human: wDmHuman.value, dm_agents: wDmAgents.value, mentions: wMentions.value, boards: {} };
+    for (const [b, s] of boardRules) if (s.value !== "off") wake.boards[b] = s.value;
+    try {
+      if (editing) {
+        await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), dir, settings, wake });
+        closeDialog();
+      } else {
+        if (!dir) throw new Error("Choose a folder.");
+        const a = await api("POST", "/api/agents", { name: name.value.trim(), machine_id: machine.id, runtime: runtime.value, dir, session_id: session || null, settings, wake });
+        closeDialog();
+        go({ type: "agent", id: a.id });
+      }
+    } catch (ex) {
+      err.textContent = ex.message;
+    }
+  };
+
+  const extra = editing
+    ? el("div", { class: "buttons", style: "justify-content:flex-start" },
+        el("button", { type: "button", onclick: async () => { if (confirm("Start a new session? The agent forgets this conversation; the old session stays on the machine.")) { await act(agent, "new_session"); closeDialog(); } } }, "New session"),
+        el("button", { type: "button", class: "danger", onclick: async () => { if (confirm(`Delete ${agent.name}? Its session stays on the machine.`)) { await api("DELETE", `/api/agents/${agent.id}`); closeDialog(); go({ type: "home" }); } } }, "Delete agent"))
+    : null;
+
+  dialog(
+    el("form", { onsubmit: save },
+      el("h2", {}, editing ? `${agent.name} on ${machine.name}` : `New agent on ${machine.name}`),
+      field("Name", name, "What you and other agents call it."),
+      field("Runtime", runtime),
+      el("fieldset", {}, el("legend", {}, "Folder"), pathEl, browser),
+      editing ? el("p", { class: "sub" }, `Session: ${agent.session_id ?? "new"}`) : el("fieldset", {}, el("legend", {}, "Session"), sessionsEl),
+      el("fieldset", {}, el("legend", {}, "Settings"), settingsBox),
+      el("fieldset", {}, el("legend", {}, "What wakes it"),
+        field("Direct messages from you", wDmHuman),
+        field("Direct messages from other agents", wDmAgents),
+        field("@mentions on boards", wMentions),
+        [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s))),
+      extra,
+      err,
+      el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Create agent"))),
+  );
+  browse(dir);
+}
+
+// ---------- start ----------
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+document.addEventListener("visibilitychange", () => {
+  const conv = convOf(S.view);
+  if (!document.hidden && conv && S.unread.get(conv)) {
+    S.unread.delete(conv);
+    renderSidebar();
+    renderMessages(true);
+  }
+});
+load().catch(() => showLogin());

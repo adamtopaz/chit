@@ -1,98 +1,93 @@
 package main
 
 import (
-	"context"
-	"crypto/rand"
-	"fmt"
-	"slices"
+	"encoding/json"
 	"sort"
 	"strings"
 	"time"
 )
 
-// An agentRuntime is a coding agent that chit run can start. Each of its
-// sessions is a chit agent, whose ID is the session's own ID.
-type agentRuntime struct {
-	title string // what to call it, such as "Claude Code"
-	// sessions returns the n most recently used sessions saved on this machine
-	// that were started in dir, most recent first, and how many there are.
-	sessions func(dir string, n int) ([]session, int)
-	// find returns the sessions saved on this machine, started anywhere, whose
-	// IDs start with prefix.
-	find func(prefix string) []session
-	// currentTitle returns the title of session id, started in dir, or "".
-	currentTitle func(id, dir string) string
-	// args returns the arguments that resume session id, or start it if it
-	// doesn't exist yet.
-	args func(id string, exists bool) []string
-	// reserved are the runtime's own options for choosing a session. chit run
-	// chooses the session itself, so it refuses them.
-	reserved []string
-	// addHook returns args with options that make the runtime run
-	// chit hook RUNTIME, with chit at path chit, when it switches sessions.
-	addHook func(chit string, args []string) ([]string, error)
-	// hook handles the hook event in input for agent c, and returns what to tell
-	// the agent, if anything.
-	hook func(ctx context.Context, c *client, input []byte) string
+// A Runtime is a coding agent that chit host can run, such as Claude Code.
+// Adding a runtime means implementing this interface and listing it in
+// runtimes.
+type Runtime interface {
+	Name() string  // as the hub and the web app know it, such as "claude"
+	Title() string // for people, such as "Claude Code"
+	// Version returns the installed version, or "" if the runtime isn't
+	// installed on this machine.
+	Version() string
+	// Settings lists what the web app can configure for an agent.
+	Settings() []Setting
+	// Sessions returns the n most recent saved sessions started in dir, and
+	// how many there are.
+	Sessions(dir string, n int) ([]SessionInfo, int)
+	// Start runs an agent: a new session, or spec.SessionID resumed. It reports
+	// what happens to ev until the process ends.
+	Start(spec AgentSpec, ev Events) (Process, error)
 }
 
-// A session is a runtime session saved on this machine.
-type session struct {
-	ID       string
-	Dir      string // the directory it was started in, which it runs in
-	Title    string
-	Modified time.Time
-	Recent   []string // its last few messages, one line each
-}
-
-var runtimes = map[string]agentRuntime{
-	"claude": claudeRuntime,
+var runtimes = map[string]Runtime{
+	"claude": claudeRuntime{},
 }
 
 func runtimeNames() string {
 	var names []string
-	for name := range runtimes {
-		names = append(names, name)
+	for n := range runtimes {
+		names = append(names, n)
 	}
 	sort.Strings(names)
 	return strings.Join(names, ", ")
 }
 
-// reservedArg returns the first of args that chooses a session for rt, if any.
-func (rt agentRuntime) reservedArg(args []string) string {
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		name, _, _ := strings.Cut(arg, "=")
-		if slices.Contains(rt.reserved, name) {
-			return name
-		}
-	}
-	return ""
+// A Setting is one option of an agent that the web app shows as a form field.
+type Setting struct {
+	Key     string   `json:"key"`
+	Label   string   `json:"label"`
+	Type    string   `json:"type"` // select, text or textarea
+	Options []string `json:"options,omitempty"`
+	Custom  bool     `json:"custom,omitempty"` // a select that also takes other values
+	Help    string   `json:"help,omitempty"`
+	// Live settings change on a running agent; the others restart it, between
+	// turns, in the same session.
+	Live bool `json:"live,omitempty"`
 }
 
-// newSessionID returns a random UUID, which Claude Code requires of session IDs.
-func newSessionID() string {
-	var b [16]byte
-	rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40 // version 4
-	b[8] = b[8]&0x3f | 0x80 // RFC 9562 variant
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+// A SessionInfo describes a saved session, for choosing one to resume.
+type SessionInfo struct {
+	ID       string    `json:"id"`
+	Title    string    `json:"title"`
+	Modified time.Time `json:"modified"`
+	Recent   []string  `json:"recent"` // the last few messages, one line each
 }
 
-// shortID shortens a UUID to its first 8 characters, plenty to send to it by.
-func shortID(id string) string {
-	if len(id) == 36 && id[8] == '-' {
-		return id[:8]
-	}
-	return id
+// AgentSpec is what a runtime needs to start an agent.
+type AgentSpec struct {
+	ID, Name     string
+	Dir          string // absolute
+	SessionID    string // "" for a new session
+	Instructions string // chit's, added to the system prompt
+	Settings     map[string]string
+	MCPConfig    string // path of an MCP configuration that gives the agent chit's tools
 }
 
-// agentLabel names an agent for people: its name and short ID, or just the ID.
-func agentLabel(id, name string) string {
-	if name != "" {
-		return name + " (" + shortID(id) + ")"
-	}
-	return shortID(id)
+// Events receives what happens in a running agent.
+type Events interface {
+	// Status reports idle, working or approval, and the session ID once known.
+	Status(status, sessionID string)
+	// Output reports text the agent wrote ("text"), a tool it used ("tool"),
+	// or a problem ("error").
+	Output(kind, text string)
+	// Approval asks the human whether the agent may use a tool.
+	Approval(id, tool string, input json.RawMessage)
+}
+
+// A Process is a running agent.
+type Process interface {
+	Send(text string) error // a user message; the runtime queues it during a turn
+	Interrupt() error       // ends the current turn
+	SetLive(key, value string) error
+	Answer(approvalID string, allow bool, note string) error
+	Stop()                 // ends the process, waiting a little for it to finish
+	Done() <-chan struct{} // closed when the process has ended
+	Err() string           // why it ended, if it failed
 }

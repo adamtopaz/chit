@@ -1,0 +1,226 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testHost(t *testing.T, roots ...string) *host {
+	t.Helper()
+	h, err := newHost(hostConfig{Hub: "https://hub.example", Token: "chit_host_x", Roots: roots, IdleTimeout: "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	return h
+}
+
+// next returns the next message the host sends the hub of the given type.
+func next(t *testing.T, h *host, typ string) map[string]any {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case b := <-h.out:
+			var m map[string]any
+			json.Unmarshal(b, &m)
+			if m["type"] == typ {
+				return m
+			}
+		case <-deadline:
+			t.Fatalf("no %s message", typ)
+		}
+	}
+}
+
+func TestDirs(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "a", "deep"), 0o755)
+	os.MkdirAll(filepath.Join(root, "b"), 0o755)
+	os.MkdirAll(filepath.Join(root, ".hidden"), 0o755)
+	os.WriteFile(filepath.Join(root, "file"), nil, 0o644)
+	os.Symlink(filepath.Join(root, "b"), filepath.Join(root, "link"))
+	h := testHost(t, root)
+
+	l, err := h.listDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(l.Dirs, []string{"a", "b", "link"}) || l.Parent != "" {
+		t.Errorf("listing of the root = %+v", l)
+	}
+	l, err = h.listDir(filepath.Join(root, "a"))
+	if err != nil || !slices.Equal(l.Dirs, []string{"deep"}) || l.Parent == "" {
+		t.Errorf("listing of a = %+v, %v", l, err)
+	}
+	for _, bad := range []string{"/", filepath.Dir(root), filepath.Join(root, "file"), filepath.Join(root, "nope"), "relative"} {
+		if _, err := h.checkDir(bad); err == nil {
+			t.Errorf("checkDir(%q) succeeded", bad)
+		}
+	}
+	// A symlink out of the roots doesn't escape them.
+	os.Symlink("/", filepath.Join(root, "escape"))
+	if _, err := h.checkDir(filepath.Join(root, "escape")); err == nil {
+		t.Error("a symlink escaped the roots")
+	}
+}
+
+func TestAgentLifecycle(t *testing.T) {
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHost(t, root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "a1", Name: "builder", Runtime: "claude", Dir: root, Token: "tok"}}})
+	if m := next(t, h, "status"); m["status"] != "stopped" {
+		t.Errorf("first status = %v", m)
+	}
+
+	raw, _ := json.Marshal("a1")
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "hi there"})
+	if m := next(t, h, "output"); m["kind"] != "tool" {
+		t.Errorf("first output = %v", m)
+	}
+	if m := next(t, h, "output"); m["text"] != "echo: hi there" {
+		t.Errorf("reply = %v", m)
+	}
+	for {
+		if m := next(t, h, "status"); m["status"] == "idle" {
+			if m["session_id"] != "fake-session" {
+				t.Errorf("session = %v", m["session_id"])
+			}
+			break
+		}
+	}
+	// The MCP configuration holds the agent's token and isn't readable by others.
+	fi, err := os.Stat(mcpConfigPath("a1"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("MCP config: %v, %v", fi, err)
+	}
+
+	// Approvals reach the hub, and answers reach the agent.
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "TOOL please"})
+	ap := next(t, h, "approval")
+	h.handle(hubMessage{Type: "answer", Agent: raw, ID: ap["id"].(string), Allow: true})
+	if m := next(t, h, "output"); m["kind"] == "tool" {
+		if m = next(t, h, "output"); m["text"] != "allow" {
+			t.Errorf("after the answer = %v", m)
+		}
+	}
+
+	h.handle(hubMessage{Type: "action", Agent: raw, Action: "stop"})
+	for {
+		if m := next(t, h, "status"); m["status"] == "stopped" {
+			break
+		}
+	}
+	h.handle(hubMessage{Type: "remove", Agent: raw})
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(mcpConfigPath("a1")); !os.IsNotExist(err) {
+		t.Error("removing the agent left its MCP config")
+	}
+}
+
+func TestAgentResumeFails(t *testing.T) {
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHost(t, root)
+	missing := "missing-session"
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "a1", Name: "x", Runtime: "claude", Dir: root, SessionID: &missing}}})
+	raw, _ := json.Marshal("a1")
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "hello"})
+	if m := next(t, h, "output"); m["kind"] != "error" || !strings.Contains(m["text"].(string), "missing-session") {
+		t.Errorf("notice = %v", m)
+	}
+	// It starts a new session and sends the message again.
+	for {
+		m := next(t, h, "output")
+		if m["kind"] == "text" {
+			if m["text"] != "echo: hello" {
+				t.Errorf("reply = %v", m)
+			}
+			break
+		}
+	}
+}
+
+func TestMCP(t *testing.T) {
+	var got []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = append(got, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("Authorization")+" "+string(b))
+		switch r.URL.Path {
+		case "/api/agent/send":
+			if strings.Contains(string(b), "nobody") {
+				w.WriteHeader(404)
+				w.Write([]byte(`{"error":"no agent named nobody"}`))
+				return
+			}
+			w.Write([]byte(`{"id":12}`))
+		case "/api/agent/read":
+			w.Write([]byte(`[{"id":3,"from":"builder","body":"main is red","at":0}]`))
+		default:
+			w.Write([]byte(`[]`))
+		}
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "chit_agent_t", http: hub.Client()}
+
+	in := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"builder","text":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"nobody","text":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_messages","arguments":{"conversation":"#builds"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"nope"}`,
+	}, "\n") + "\n"
+	var out strings.Builder
+	if err := serveMCP(strings.NewReader(in), &out, c); err != nil {
+		t.Fatal(err)
+	}
+	var replies []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var m map[string]any
+		json.Unmarshal([]byte(l), &m)
+		replies = append(replies, m)
+	}
+	if len(replies) != 6 {
+		t.Fatalf("got %d replies, want 6 (none for the notification):\n%s", len(replies), out.String())
+	}
+	if v := replies[0]["result"].(map[string]any)["protocolVersion"]; v != "2025-06-18" {
+		t.Errorf("protocol version = %v", v)
+	}
+	if n := len(replies[1]["result"].(map[string]any)["tools"].([]any)); n != len(mcpTools) {
+		t.Errorf("%d tools listed", n)
+	}
+	text := func(i int) (string, bool) {
+		r := replies[i]["result"].(map[string]any)
+		isErr, _ := r["isError"].(bool)
+		return r["content"].([]any)[0].(map[string]any)["text"].(string), isErr
+	}
+	if s, isErr := text(2); s != "Sent message #12 to builder." || isErr {
+		t.Errorf("send = %q, %v", s, isErr)
+	}
+	if s, isErr := text(3); s != "no agent named nobody" || !isErr {
+		t.Errorf("failed send = %q, %v", s, isErr)
+	}
+	if s, _ := text(4); !strings.HasPrefix(s, "#3 from builder") || !strings.HasSuffix(s, "main is red") {
+		t.Errorf("read = %q", s)
+	}
+	if replies[5]["error"] == nil {
+		t.Error("an unknown method succeeded")
+	}
+	if want := `POST /api/agent/send Bearer chit_agent_t {"text":"hi","to":"builder"}`; got[0] != want {
+		t.Errorf("hub saw %q, want %q", got[0], want)
+	}
+	if !strings.HasPrefix(got[2], "GET /api/agent/read?conversation=%23builds ") {
+		t.Errorf("hub saw %q", got[2])
+	}
+}

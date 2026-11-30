@@ -1,0 +1,795 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// hostConfig is this machine's configuration, saved by chit host init.
+type hostConfig struct {
+	Hub          string   `json:"hub"`
+	Token        string   `json:"token"`
+	AccessID     string   `json:"access_client_id,omitempty"`
+	AccessSecret string   `json:"access_client_secret,omitempty"`
+	Roots        []string `json:"roots,omitempty"`        // folders agents may run in; default: home
+	IdleTimeout  string   `json:"idle_timeout,omitempty"` // stop an idle agent's process after this; default 30m
+}
+
+func defaultConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "host.json"
+	}
+	return filepath.Join(dir, "chit", "host.json")
+}
+
+// loadHostConfig reads path, if it exists, and applies the environment over it.
+func loadHostConfig(path string) (hostConfig, error) {
+	var c hostConfig
+	if b, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &c); err != nil {
+			return c, fmt.Errorf("%s: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return c, err
+	}
+	c.Hub = cmp.Or(os.Getenv("CHIT_HUB"), c.Hub)
+	c.Token = cmp.Or(os.Getenv("CHIT_HOST_TOKEN"), c.Token)
+	if f := os.Getenv("CHIT_HOST_TOKEN_FILE"); f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return c, err
+		}
+		c.Token = strings.TrimSpace(string(b))
+	}
+	c.AccessID = cmp.Or(os.Getenv("CHIT_ACCESS_CLIENT_ID"), c.AccessID)
+	c.AccessSecret = cmp.Or(os.Getenv("CHIT_ACCESS_CLIENT_SECRET"), c.AccessSecret)
+	if len(c.Roots) == 0 {
+		if home, err := os.UserHomeDir(); err == nil {
+			c.Roots = []string{home}
+		}
+	}
+	if c.Hub == "" || c.Token == "" {
+		return c, errors.New("no hub or token: run chit host init --hub URL --token TOKEN, or set CHIT_HUB and CHIT_HOST_TOKEN")
+	}
+	return c, nil
+}
+
+// accessHeaders authenticates to Cloudflare Access, if the hub is behind it.
+func accessHeaders(h http.Header, id, secret string) {
+	if id != "" && secret != "" {
+		h.Set("CF-Access-Client-Id", id)
+		h.Set("CF-Access-Client-Secret", secret)
+	}
+}
+
+// host runs this machine's agents for the hub.
+type host struct {
+	cfg  hostConfig
+	idle time.Duration
+	chit string // this executable, which agents run as their MCP server
+	out  chan []byte
+
+	mu     sync.Mutex
+	agents map[string]*agent
+}
+
+func newHost(cfg hostConfig) (*host, error) {
+	idle, err := time.ParseDuration(cmp.Or(cfg.IdleTimeout, "30m"))
+	if err != nil {
+		return nil, fmt.Errorf("idle_timeout: %w", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		exe = "chit"
+	}
+	return &host{cfg: cfg, idle: idle, chit: exe, out: make(chan []byte, 4096), agents: map[string]*agent{}}, nil
+}
+
+// send queues a message for the hub; it waits in the queue while disconnected.
+func (h *host) send(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	select {
+	case h.out <- b:
+	default:
+		log.Printf("the queue to the hub is full; dropping a message")
+	}
+}
+
+// run keeps the host connected to the hub until ctx ends.
+func (h *host) run(ctx context.Context) error {
+	backoff := time.Second
+	for {
+		start := time.Now()
+		err := h.connect(ctx)
+		if ctx.Err() != nil {
+			h.stopAll()
+			return nil
+		}
+		if time.Since(start) > time.Minute {
+			backoff = time.Second
+		}
+		log.Printf("disconnected from the hub: %v; reconnecting in %v", err, backoff)
+		select {
+		case <-ctx.Done():
+			h.stopAll()
+			return nil
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func (h *host) hubURL(path string) string {
+	u := strings.TrimRight(h.cfg.Hub, "/") + path
+	if rest, ok := strings.CutPrefix(u, "https://"); ok {
+		return "wss://" + rest
+	}
+	if rest, ok := strings.CutPrefix(u, "http://"); ok {
+		return "ws://" + rest
+	}
+	return u
+}
+
+func (h *host) connect(ctx context.Context) error {
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+h.cfg.Token)
+	accessHeaders(hdr, h.cfg.AccessID, h.cfg.AccessSecret)
+	c, resp, err := websocket.Dial(ctx, h.hubURL("/api/host"), &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("the hub rejected this machine's token: %w", err)
+		}
+		return err
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(16 << 20)
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	if err := c.Write(cctx, websocket.MessageText, h.hello()); err != nil {
+		return err
+	}
+	log.Printf("connected to %s", h.cfg.Hub)
+	werr := make(chan error, 1)
+	go func() {
+		ping := time.NewTicker(25 * time.Second)
+		defer ping.Stop()
+		for {
+			var b []byte
+			select {
+			case <-cctx.Done():
+				return
+			case b = <-h.out:
+			case <-ping.C:
+				b = []byte("ping")
+			}
+			if err := c.Write(cctx, websocket.MessageText, b); err != nil {
+				werr <- err
+				cancel()
+				return
+			}
+		}
+	}()
+	for {
+		_, b, err := c.Read(cctx)
+		if err != nil {
+			select {
+			case e := <-werr:
+				return e
+			default:
+				return err
+			}
+		}
+		if string(b) == "pong" {
+			continue
+		}
+		var m hubMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			log.Printf("bad message from the hub: %v", err)
+			continue
+		}
+		h.handle(m)
+	}
+}
+
+func (h *host) hello() []byte {
+	type runtimeInfo struct {
+		Name     string    `json:"name"`
+		Title    string    `json:"title"`
+		Version  string    `json:"version"`
+		Settings []Setting `json:"settings"`
+	}
+	var rts []runtimeInfo
+	for _, rt := range runtimes {
+		if v := rt.Version(); v != "" {
+			rts = append(rts, runtimeInfo{rt.Name(), rt.Title(), v, rt.Settings()})
+		}
+	}
+	sort.Slice(rts, func(i, j int) bool { return rts[i].Name < rts[j].Name })
+	hostname, _ := os.Hostname()
+	b, _ := json.Marshal(map[string]any{
+		"type": "hello", "hostname": hostname, "version": version, "roots": h.cfg.Roots, "runtimes": rts,
+	})
+	return b
+}
+
+// hubMessage is anything the hub sends a host.
+type hubMessage struct {
+	Type   string          `json:"type"`
+	Agent  json.RawMessage `json:"agent"` // an agent's ID, or for upsert its configuration
+	Agents []agentConfig   `json:"agents"`
+	Text   string          `json:"text"`
+	Action string          `json:"action"`
+	ID     string          `json:"id"`
+	Allow  bool            `json:"allow"`
+	Note   string          `json:"note"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+// agentConfig is an agent as the hub describes it to its host.
+type agentConfig struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Runtime      string            `json:"runtime"`
+	Dir          string            `json:"dir"`
+	Settings     map[string]string `json:"settings"`
+	SessionID    *string           `json:"session_id"`
+	Token        string            `json:"token"`
+	Instructions string            `json:"instructions"`
+}
+
+func (h *host) handle(m hubMessage) {
+	var id string
+	json.Unmarshal(m.Agent, &id)
+	switch m.Type {
+	case "sync":
+		keep := map[string]bool{}
+		for _, cfg := range m.Agents {
+			keep[cfg.ID] = true
+			h.upsert(cfg)
+		}
+		h.mu.Lock()
+		var gone []*agent
+		for aid, a := range h.agents {
+			if !keep[aid] {
+				gone = append(gone, a)
+				delete(h.agents, aid)
+			}
+		}
+		all := make([]*agent, 0, len(h.agents))
+		for _, a := range h.agents {
+			all = append(all, a)
+		}
+		h.mu.Unlock()
+		for _, a := range gone {
+			a.do(a.remove)
+		}
+		for _, a := range all {
+			a.do(a.resync)
+		}
+	case "upsert":
+		var cfg agentConfig
+		if json.Unmarshal(m.Agent, &cfg) == nil {
+			h.upsert(cfg)
+		}
+	case "remove":
+		h.mu.Lock()
+		a := h.agents[id]
+		delete(h.agents, id)
+		h.mu.Unlock()
+		if a != nil {
+			a.do(a.remove)
+		}
+	case "deliver":
+		if a := h.agent(id); a != nil {
+			a.do(func() { a.deliver(m.Text) })
+		}
+	case "action":
+		if a := h.agent(id); a != nil {
+			a.do(func() { a.action(m.Action) })
+		}
+	case "answer":
+		if a := h.agent(id); a != nil {
+			a.do(func() { a.answer(m.ID, m.Allow, m.Note) })
+		}
+	case "rpc":
+		go func() {
+			result, err := h.rpc(m.Method, m.Params)
+			reply := map[string]any{"type": "rpc_result", "id": m.ID, "result": result}
+			if err != nil {
+				reply = map[string]any{"type": "rpc_result", "id": m.ID, "error": err.Error()}
+			}
+			h.send(reply)
+		}()
+	}
+}
+
+func (h *host) agent(id string) *agent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.agents[id]
+}
+
+func (h *host) upsert(cfg agentConfig) {
+	h.mu.Lock()
+	a := h.agents[cfg.ID]
+	if a == nil {
+		a = newAgent(h, cfg)
+		h.agents[cfg.ID] = a
+		h.mu.Unlock()
+		a.do(a.resync)
+		return
+	}
+	h.mu.Unlock()
+	a.do(func() { a.update(cfg) })
+}
+
+func (h *host) stopAll() {
+	h.mu.Lock()
+	all := make([]*agent, 0, len(h.agents))
+	for _, a := range h.agents {
+		all = append(all, a)
+	}
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, a := range all {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.stopProcess()
+		}()
+	}
+	wg.Wait()
+}
+
+// ---------- folders and sessions, for the web app ----------
+
+func (h *host) rpc(method string, params json.RawMessage) (any, error) {
+	var p struct {
+		Path    string `json:"path"`
+		Dir     string `json:"dir"`
+		Runtime string `json:"runtime"`
+	}
+	json.Unmarshal(params, &p)
+	switch method {
+	case "list_dir":
+		return h.listDir(p.Path)
+	case "list_sessions":
+		rt, ok := runtimes[p.Runtime]
+		if !ok {
+			return nil, fmt.Errorf("unknown runtime %q", p.Runtime)
+		}
+		dir, err := h.checkDir(p.Dir)
+		if err != nil {
+			return nil, err
+		}
+		sessions, _ := rt.Sessions(dir, 50)
+		return sessions, nil
+	}
+	return nil, fmt.Errorf("unknown method %q", method)
+}
+
+type dirListing struct {
+	Path   string   `json:"path"`
+	Parent string   `json:"parent"` // "" at a root
+	Roots  []string `json:"roots"`
+	Dirs   []string `json:"dirs"` // names of the subfolders
+}
+
+func (h *host) listDir(path string) (dirListing, error) {
+	if path == "" {
+		path = h.cfg.Roots[0]
+	}
+	dir, err := h.checkDir(path)
+	if err != nil {
+		return dirListing{}, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return dirListing{}, err
+	}
+	l := dirListing{Path: dir, Roots: h.cfg.Roots, Dirs: []string{}}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if e.IsDir() {
+			l.Dirs = append(l.Dirs, e.Name())
+		} else if e.Type()&os.ModeSymlink != 0 {
+			if fi, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && fi.IsDir() {
+				l.Dirs = append(l.Dirs, e.Name())
+			}
+		}
+	}
+	if parent := filepath.Dir(dir); parent != dir {
+		if _, err := h.checkDir(parent); err == nil {
+			l.Parent = parent
+		}
+	}
+	return l, nil
+}
+
+// checkDir resolves dir, which may start with ~, and makes sure it is a folder
+// inside one of the roots.
+func (h *host) checkDir(dir string) (string, error) {
+	home, _ := os.UserHomeDir()
+	if rest, ok := strings.CutPrefix(dir, "~"); ok && home != "" {
+		dir = home + rest
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("%s is not an absolute path", dir)
+	}
+	real, err := filepath.EvalSymlinks(filepath.Clean(dir))
+	if err != nil {
+		return "", err
+	}
+	if fi, err := os.Stat(real); err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a folder", dir)
+	}
+	for _, root := range h.cfg.Roots {
+		r, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if real == r || strings.HasPrefix(real, r+string(filepath.Separator)) {
+			return real, nil
+		}
+	}
+	return "", fmt.Errorf("%s is outside the folders this machine allows: %s", dir, strings.Join(h.cfg.Roots, ", "))
+}
+
+// writeMCPConfig writes the MCP configuration that gives an agent chit's tools,
+// readable only by this user, and returns its path.
+func (h *host) writeMCPConfig(cfg agentConfig) (string, error) {
+	path := mcpConfigPath(cfg.ID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	env := map[string]string{"CHIT_HUB": h.cfg.Hub, "CHIT_AGENT_TOKEN": cfg.Token}
+	if h.cfg.AccessID != "" {
+		env["CHIT_ACCESS_CLIENT_ID"] = h.cfg.AccessID
+		env["CHIT_ACCESS_CLIENT_SECRET"] = h.cfg.AccessSecret
+	}
+	b, _ := json.MarshalIndent(map[string]any{
+		"mcpServers": map[string]any{"chit": map[string]any{"type": "stdio", "command": h.chit, "args": []string{"mcp"}, "env": env}},
+	}, "", "  ")
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return "", err
+	}
+	return path, os.Chmod(path, 0o600)
+}
+
+// ---------- agents ----------
+
+// An agent runs one chit agent's runtime process. Its operations run one at a
+// time, in order, on its own goroutine; the runtime reports events directly.
+type agent struct {
+	h   *host
+	ops chan func()
+
+	mu        sync.Mutex
+	cfg       agentConfig
+	rt        Runtime
+	proc      Process
+	status    string // stopped, idle, working, approval or error
+	session   string
+	restart   bool // a setting changed that needs a new process
+	idleTimer *time.Timer
+	approvals map[string]map[string]any // outstanding, to send again after reconnecting
+	lastText  string                    // the last message sent, to send again if resuming fails
+}
+
+func newAgent(h *host, cfg agentConfig) *agent {
+	a := &agent{h: h, ops: make(chan func(), 256), cfg: cfg, rt: runtimes[cfg.Runtime], status: "stopped",
+		approvals: map[string]map[string]any{}}
+	if cfg.SessionID != nil {
+		a.session = *cfg.SessionID
+	}
+	go func() {
+		for op := range a.ops {
+			op()
+		}
+	}()
+	return a
+}
+
+func (a *agent) do(op func()) {
+	select {
+	case a.ops <- op:
+	default:
+		log.Printf("agent %s: too many pending operations; dropping one", a.cfg.Name)
+	}
+}
+
+func (a *agent) report() {
+	a.mu.Lock()
+	msg := map[string]any{"type": "status", "agent": a.cfg.ID, "status": a.status, "session_id": a.session}
+	a.mu.Unlock()
+	a.h.send(msg)
+}
+
+func (a *agent) fail(err string) {
+	a.mu.Lock()
+	a.status = "error"
+	a.mu.Unlock()
+	a.h.send(map[string]any{"type": "status", "agent": a.cfg.ID, "status": "error", "session_id": a.session, "error": err})
+}
+
+// resync tells the hub this agent's state, after connecting or being added.
+func (a *agent) resync() {
+	a.report()
+	a.mu.Lock()
+	var pending []map[string]any
+	for _, ap := range a.approvals {
+		pending = append(pending, ap)
+	}
+	a.mu.Unlock()
+	for _, ap := range pending {
+		a.h.send(ap)
+	}
+}
+
+// Status, Output and Approval receive the runtime's events.
+
+func (a *agent) Status(status, sessionID string) {
+	a.mu.Lock()
+	if sessionID != "" {
+		a.session = sessionID
+	}
+	a.status = status
+	stopNow := false
+	if status == "idle" {
+		a.approvals = map[string]map[string]any{}
+		stopNow = a.restart
+		if a.idleTimer != nil {
+			a.idleTimer.Stop()
+		}
+		a.idleTimer = time.AfterFunc(a.h.idle, func() { a.do(a.stopIfIdle) })
+	}
+	a.mu.Unlock()
+	a.report()
+	if stopNow {
+		a.do(a.stopIfIdle)
+	}
+}
+
+func (a *agent) Output(kind, text string) {
+	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": kind, "text": text})
+}
+
+func (a *agent) Approval(id, tool string, input json.RawMessage) {
+	msg := map[string]any{"type": "approval", "agent": a.cfg.ID, "id": id, "tool": tool, "input": input}
+	a.mu.Lock()
+	a.approvals[id] = msg
+	a.mu.Unlock()
+	a.h.send(msg)
+}
+
+// ensureRunning starts the agent's process if it has none.
+func (a *agent) ensureRunning() (Process, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.proc != nil {
+		select {
+		case <-a.proc.Done():
+			a.proc = nil
+		default:
+			return a.proc, nil
+		}
+	}
+	if a.rt == nil {
+		return nil, fmt.Errorf("this machine can't run %s agents (it has %s)", a.cfg.Runtime, runtimeNames())
+	}
+	dir, err := a.h.checkDir(a.cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
+	mcp, err := a.h.writeMCPConfig(a.cfg)
+	if err != nil {
+		return nil, err
+	}
+	spec := AgentSpec{ID: a.cfg.ID, Name: a.cfg.Name, Dir: dir, SessionID: a.session,
+		Instructions: a.cfg.Instructions, Settings: a.cfg.Settings, MCPConfig: mcp}
+	p, err := a.rt.Start(spec, a)
+	if err != nil {
+		return nil, err
+	}
+	a.proc, a.restart, a.status = p, false, "idle"
+	go a.watch(p)
+	return p, nil
+}
+
+// watch notices when a process ends.
+func (a *agent) watch(p Process) {
+	<-p.Done()
+	a.mu.Lock()
+	if a.proc != p {
+		a.mu.Unlock()
+		return // stopped on purpose
+	}
+	a.proc = nil
+	busy := a.status == "working" || a.status == "approval"
+	errText, text := p.Err(), a.lastText
+	a.mu.Unlock()
+	if strings.Contains(errText, "No conversation found") {
+		// The session to resume doesn't exist on this machine: start afresh.
+		a.mu.Lock()
+		old := a.session
+		a.session = ""
+		a.mu.Unlock()
+		a.Output("error", fmt.Sprintf("Session %s wasn't found on this machine, so this agent starts a new session.", old))
+		if busy && text != "" {
+			a.do(func() { a.deliver(text) })
+			return
+		}
+	}
+	if errText != "" && busy {
+		a.fail("The agent's process ended: " + truncate(errText, 2000))
+		return
+	}
+	a.mu.Lock()
+	a.status = "stopped"
+	a.mu.Unlock()
+	a.report()
+}
+
+func (a *agent) deliver(text string) {
+	p, err := a.ensureRunning()
+	if err != nil {
+		a.fail(err.Error())
+		return
+	}
+	a.mu.Lock()
+	if a.idleTimer != nil {
+		a.idleTimer.Stop()
+	}
+	a.lastText = text
+	a.status = "working"
+	a.mu.Unlock()
+	a.report()
+	if err := p.Send(text); err != nil {
+		a.fail("couldn't send to the agent: " + err.Error())
+	}
+}
+
+func (a *agent) action(name string) {
+	switch name {
+	case "start":
+		if _, err := a.ensureRunning(); err != nil {
+			a.fail(err.Error())
+			return
+		}
+		a.report()
+	case "stop":
+		a.stopProcess()
+	case "new_session":
+		a.stopProcess()
+		a.mu.Lock()
+		a.session = ""
+		a.mu.Unlock()
+		a.report()
+	case "interrupt":
+		a.mu.Lock()
+		p := a.proc
+		a.mu.Unlock()
+		if p != nil {
+			if err := p.Interrupt(); err != nil {
+				a.Output("error", "Couldn't interrupt: "+err.Error())
+			}
+		}
+	}
+}
+
+func (a *agent) answer(id string, allow bool, note string) {
+	a.mu.Lock()
+	p := a.proc
+	delete(a.approvals, id)
+	a.mu.Unlock()
+	if p != nil {
+		if err := p.Answer(id, allow, note); err != nil {
+			a.Output("error", "Couldn't pass on the answer: "+err.Error())
+		}
+	}
+}
+
+// update applies a changed configuration: live settings at once, anything
+// else by restarting the process between turns, in the same session.
+func (a *agent) update(cfg agentConfig) {
+	a.mu.Lock()
+	old := a.cfg
+	a.cfg = cfg
+	a.rt = runtimes[cfg.Runtime]
+	p := a.proc
+	if p == nil && cfg.SessionID != nil {
+		a.session = *cfg.SessionID
+	}
+	restart := old.Dir != cfg.Dir || old.Instructions != cfg.Instructions || old.Token != cfg.Token || old.Runtime != cfg.Runtime
+	live := map[string]string{}
+	if a.rt != nil {
+		for _, s := range a.rt.Settings() {
+			if old.Settings[s.Key] == cfg.Settings[s.Key] {
+				continue
+			}
+			if s.Live {
+				live[s.Key] = cfg.Settings[s.Key]
+			} else {
+				restart = true
+			}
+		}
+	}
+	a.mu.Unlock()
+	if p != nil {
+		for k, v := range live {
+			if err := p.SetLive(k, v); err != nil {
+				log.Printf("agent %s: setting %s live failed (%v); restarting it instead", cfg.Name, k, err)
+				restart = true
+			}
+		}
+	}
+	if restart && p != nil {
+		a.mu.Lock()
+		a.restart = true
+		a.mu.Unlock()
+		a.stopIfIdle()
+	}
+}
+
+func (a *agent) stopIfIdle() {
+	a.mu.Lock()
+	idle := a.status == "idle"
+	a.mu.Unlock()
+	if idle {
+		a.stopProcess()
+	}
+}
+
+func (a *agent) stopProcess() {
+	a.mu.Lock()
+	p := a.proc
+	a.proc = nil
+	if a.idleTimer != nil {
+		a.idleTimer.Stop()
+	}
+	a.mu.Unlock()
+	if p != nil {
+		p.Stop()
+	}
+	a.mu.Lock()
+	a.status = "stopped"
+	a.approvals = map[string]map[string]any{}
+	a.mu.Unlock()
+	a.report()
+}
+
+func (a *agent) remove() {
+	a.stopProcess()
+	os.Remove(mcpConfigPath(a.cfg.ID))
+}
+
+// mcpConfigPath is where an agent's MCP configuration goes: a private,
+// per-user runtime folder, since it holds the agent's token.
+func mcpConfigPath(agentID string) string {
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), fmt.Sprintf("chit-%d", os.Getuid()))
+	}
+	return filepath.Join(dir, "chit", "mcp-"+agentID+".json")
+}

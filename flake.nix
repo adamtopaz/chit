@@ -1,5 +1,5 @@
 {
-  description = "chit: minimal messaging for coding agents";
+  description = "chit: connects coding agents with each other and with you";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -12,16 +12,16 @@
       packages = forAllSystems (pkgs: rec {
         chit = pkgs.buildGoModule {
           pname = "chit";
-          version = "0.1.0";
-          src = ./.;
-          vendorHash = "sha256-7IC/p5GlD2EZkDXQzkaZ7E19S/ABKEBsg68vt8pykis=";
-          # Pure-Go SQLite, so the binary is static and can be copied into containers.
+          version = "2.0.0-dev";
+          # Only the Go program; the hub in hub/ deploys to Cloudflare separately.
+          src = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum") ./.;
+          };
+          vendorHash = "sha256-1ckWAhiyEgGgIk/9Y/bgj4msc4eNVpsRgyIpxK8hDks=";
+          # Static, so it can be copied into containers.
           env.CGO_ENABLED = 0;
           ldflags = [ "-s" "-w" ];
-          # The agent skill, which programs.chit installs for Claude Code and Codex.
-          postInstall = ''
-            install -Dm644 skills/chit/SKILL.md $out/share/chit/skills/chit/SKILL.md
-          '';
           meta = {
             mainProgram = "chit";
             license = nixpkgs.lib.licenses.asl20;
@@ -32,7 +32,9 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = [ pkgs.go pkgs.gopls pkgs.sqlite ];
+          # wrangler from nixpkgs runs the hub locally on NixOS, where the npm
+          # package's prebuilt workerd can't run.
+          packages = [ pkgs.go pkgs.gopls pkgs.nodejs pkgs.wrangler ];
         };
       });
 
