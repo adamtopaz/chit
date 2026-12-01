@@ -20,6 +20,7 @@ const S = {
   unread: new Map(), // conv -> count since the page loaded
   drafts: new Map(),
   replyTo: null,
+  recent: null, // the home page's latest conversations, once loaded
 };
 let ws = null;
 
@@ -373,6 +374,7 @@ async function load() {
   S.approvals = new Map(st.approvals.map((a) => [a.id, a]));
   S.openIssues = st.open_issues ?? 0;
   S.hub = { version: st.version ?? "", protocol: st.protocol ?? 1 };
+  S.recent = null;
   connect();
   // Come back to the page this tab was on, if it still exists.
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
@@ -430,6 +432,10 @@ function apply(ev) {
         S.agentDms.unshift({ conv: m.conv, parties: m.conv.slice(3).split(":").map((id) => S.agents.get(id)?.name ?? "?") });
       }
       if (open) renderMessages(true);
+      if (S.recent && m.kind === "message") {
+        S.recent = [m, ...S.recent.filter((x) => x.conv !== m.conv)].slice(0, RECENT);
+        if (S.view.type === "home") renderMain();
+      }
       renderSidebar();
       return;
     }
@@ -712,7 +718,48 @@ function machineRow(m) {
     el("span", { class: "sub when" }, m.online ? "online" : m.last_seen ? `seen ${ago(m.last_seen)}` : "never connected"));
 }
 
+// ---------- recent conversations ----------
+
+const RECENT = 8;
+
+async function loadRecent() {
+  try {
+    S.recent = await api("GET", `/api/recent?limit=${RECENT}`);
+  } catch (err) {
+    console.error(err);
+    S.recent = [];
+  }
+  if (S.view.type === "home") renderMain();
+}
+
+// convView is the page of a conversation, and convLabel its name.
+function convView(conv) {
+  if (conv.startsWith("agent:")) return { type: "agent", id: conv.slice(6) };
+  if (conv.startsWith("board:")) return { type: "board", id: conv.slice(6) };
+  return { type: "dm", id: conv };
+}
+
+function convLabel(conv) {
+  if (conv.startsWith("agent:")) return S.agents.get(conv.slice(6))?.name ?? "(deleted agent)";
+  if (conv.startsWith("board:")) return `#${conv.slice(6)}`;
+  return conv.slice(3).split(":").map((id) => S.agents.get(id)?.name ?? "?").join(" ↔ ");
+}
+
+function recentRow(m) {
+  const n = S.unread.get(m.conv);
+  // In your conversation with an agent, its own messages need no name.
+  const who = m.sender === "human" ? "You: " : m.conv.startsWith("agent:") ? "" : `${m.sender_name}: `;
+  return el("div", { class: "row-item recent", onclick: () => go(convView(m.conv)) },
+    el("span", { class: "name" }, el("b", {}, convLabel(m.conv)), el("span", { class: "snippet" }, `${who}${snippet(m.body, 140)}`)),
+    n ? el("span", { class: "badge" }, n) : null,
+    el("span", { class: "sub when", title: clock(m.created_at) }, ago(m.created_at)));
+}
+
 function renderHome(main) {
+  if (S.recent === null) {
+    S.recent = [];
+    loadRecent();
+  }
   const agents = [...S.agents.values()].sort((a, b) =>
     (STATUS_RANK[agentStatus(a)] ?? 9) - (STATUS_RANK[agentStatus(b)] ?? 9) || (b.last_active ?? 0) - (a.last_active ?? 0));
   const machines = [...S.machines.values()];
@@ -739,6 +786,12 @@ function renderHome(main) {
           el("span", { class: "dot approval" }),
           el("span", { class: "name" }, el("b", {}, ap.agent_name), ` wants to use ${ap.tool}`),
           el("span", { class: "sub when" }, ago(ap.created_at)))))));
+  }
+  const recent = S.recent.filter((m) => !m.conv.startsWith("agent:") || S.agents.has(m.conv.slice(6)));
+  if (recent.length) {
+    cards.push(el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Recent conversations")),
+      el("div", { class: "rows" }, recent.map(recentRow))));
   }
   if (agents.length) {
     cards.push(el("div", { class: "card" },

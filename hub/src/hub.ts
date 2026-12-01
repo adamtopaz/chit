@@ -1052,6 +1052,21 @@ export class Hub extends DurableObject<Env> {
       );
       return json(rows.map((r) => this.messageView(r)));
     }
+    if (path === "/api/recent" && method === "GET") {
+      // The latest message of each of the most recently active conversations,
+      // for the home page. Only recent messages are looked at, so this stays
+      // cheap however long the history grows.
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit") || 8), 1), 50);
+      const rows = this.rows<MessageRow>(
+        `SELECT m.* FROM messages m JOIN (
+           SELECT MAX(id) AS id FROM messages
+           WHERE kind = 'message' AND id > (SELECT COALESCE(MAX(id), 0) - 2000 FROM messages)
+           GROUP BY conv ORDER BY MAX(id) DESC LIMIT ?
+         ) l ON m.id = l.id ORDER BY m.id DESC`,
+        limit,
+      );
+      return json(rows.map((r) => this.messageView(r)));
+    }
     if (path === "/api/messages" && method === "POST") {
       const i = await input();
       const conv = this.convFromUi(str(i.conv, "conv", 200));

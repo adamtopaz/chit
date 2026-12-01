@@ -223,6 +223,8 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
   .row-item .when { min-width: 0; }
 }
 .row-item .vtag { margin: 0; }
+.row-item.recent .snippet { color: var(--muted); margin-left: 8px; }
+.row-item.recent .badge { flex: none; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 4px 0 0; }
 .kv dt { color: var(--muted); font-size: 13px; padding-top: 1px; }
 .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
