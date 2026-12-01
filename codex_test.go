@@ -65,9 +65,16 @@ func fakeCodex() {
 			respond(m.ID, map[string]any{"userAgent": "fake"})
 		case "model/list":
 			respond(m.ID, map[string]any{"data": []any{
-				map[string]any{"id": "gpt-fake", "hidden": false, "supportedReasoningEfforts": []any{"low", map[string]any{"reasoningEffort": "high"}}},
+				map[string]any{"id": "gpt-fake", "hidden": false, "isDefault": true, "defaultReasoningEffort": "low",
+					"supportedReasoningEfforts": []any{"low", map[string]any{"reasoningEffort": "high"}}},
 				map[string]any{"id": "gpt-hidden", "hidden": true},
 			}})
+		case "config/read":
+			cfg := map[string]any{}
+			if os.Getenv("FAKE_CODEX_NO_CONFIG") == "" {
+				cfg = map[string]any{"model": "gpt-config", "model_reasoning_effort": "xhigh"}
+			}
+			respond(m.ID, map[string]any{"config": cfg})
 		case "thread/list":
 			respond(m.ID, map[string]any{"data": []any{
 				map[string]any{"id": "t-old", "name": "Old work", "preview": "Fix the build\n please", "updatedAt": 1796000000},
@@ -241,6 +248,20 @@ func TestCodexTurns(t *testing.T) {
 	}
 	ev.waitFor(t, "status idle")
 
+	// Clearing the model and effort goes back to Codex's configured defaults,
+	// rather than keeping what the last turn used.
+	p.SetLive("model", "")
+	p.SetLive("effort", "")
+	p.Send("defaults")
+	if got := ev.waitFor(t, "model"); got != "model gpt-config" {
+		t.Errorf("model after clearing = %q", got)
+	}
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text echo: defaults [model=gpt-config effort=xhigh ") {
+		t.Errorf("reply after clearing = %q", got)
+	}
+	ev.waitFor(t, "status idle")
+	p.SetLive("effort", "high")
+
 	// Codex's reviewer can decide approvals instead of the human.
 	p.SetLive("reviewer", "auto_review")
 	p.Send("REVIEW this")
@@ -274,6 +295,23 @@ func TestCodexTurns(t *testing.T) {
 	case <-p.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("codex didn't exit")
+	}
+}
+
+// Without a configured default, an empty setting uses Codex's default model
+// and that model's own effort.
+func TestCodexModelDefaults(t *testing.T) {
+	useFakeCodex(t)
+	t.Setenv("FAKE_CODEX_NO_CONFIG", "1")
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	p.Send("hi")
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text echo: hi [model=gpt-fake effort=low ") {
+		t.Errorf("reply = %q", got)
 	}
 }
 

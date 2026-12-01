@@ -42,9 +42,17 @@ func (codexRuntime) Version() string {
 // codexModels caches what Codex says about its models: their names and the
 // reasoning efforts they support. Asking takes a second, so it's done once.
 var codexModels struct {
-	once    sync.Once
-	names   []string
-	efforts []string
+	once     sync.Once
+	names    []string
+	efforts  []string
+	def      string            // the model Codex marks as its default
+	defaults map[string]string // each model's own default effort
+}
+
+// codexDefaultEffort returns model's own default reasoning effort, if known.
+func codexDefaultEffort(model string) string {
+	loadCodexModels()
+	return codexModels.defaults[model]
 }
 
 func loadCodexModels() {
@@ -60,6 +68,8 @@ func loadCodexModels() {
 			Data []struct {
 				ID                        string
 				Hidden                    bool
+				IsDefault                 bool
+				DefaultReasoningEffort    string
 				SupportedReasoningEfforts []json.RawMessage
 			}
 		}
@@ -67,7 +77,12 @@ func loadCodexModels() {
 			return
 		}
 		seen := map[string]bool{}
+		codexModels.defaults = map[string]string{}
 		for _, m := range r.Data {
+			codexModels.defaults[m.ID] = m.DefaultReasoningEffort
+			if m.IsDefault {
+				codexModels.def = m.ID
+			}
 			if m.Hidden {
 				continue
 			}
@@ -97,9 +112,9 @@ func (codexRuntime) Settings() []Setting {
 	}
 	return []Setting{
 		{Key: "model", Label: "Model", Type: "select", Options: append([]string{""}, codexModels.names...),
-			Custom: true, Live: true, Help: "Empty uses Codex's default."},
+			Custom: true, Live: true, Help: "Empty uses Codex's default: the model in your ~/.codex/config.toml, if it sets one."},
 		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: append([]string{""}, efforts...), Live: true,
-			Help: "Not every model supports every effort. Empty uses the model's default."},
+			Help: "Not every model supports every effort. Empty uses Codex's default: model_reasoning_effort in your ~/.codex/config.toml, or else the model's own."},
 		{Key: "approval_policy", Label: "Approval policy", Type: "select", Options: []string{"on-request", "untrusted", "never"}, Live: true,
 			Help: "on-request: Codex asks you when it wants to go beyond the sandbox. untrusted: it asks before any command that isn't known to be safe. never: it never asks."},
 		{Key: "reviewer", Label: "Approvals reviewed by", Type: "select", Options: []string{"user", "auto_review"}, Live: true,
@@ -338,6 +353,9 @@ type codexProcess struct {
 	ev       Events
 	thread   string
 	settings map[string]string // as now, including live changes
+	// Codex's configured defaults, which a turn gets when a setting is empty:
+	// leaving the field out would keep whatever the thread last used.
+	defModel, defEffort string
 
 	mu        sync.Mutex
 	turn      string   // the turn in progress, if any
@@ -367,6 +385,15 @@ func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		return nil, err
 	}
 	p.c = c
+	var cr struct {
+		Config struct {
+			Model  string `json:"model"`
+			Effort string `json:"model_reasoning_effort"`
+		}
+	}
+	if c.call(ctx, "config/read", map[string]any{"cwd": spec.Dir}, &cr) == nil {
+		p.defModel, p.defEffort = cr.Config.Model, cr.Config.Effort
+	}
 
 	params := map[string]any{"cwd": spec.Dir}
 	if m := strings.TrimSpace(spec.Settings["model"]); m != "" {
@@ -470,12 +497,26 @@ func (p *codexProcess) startTurn(text string) error {
 		"approvalsReviewer": cmp.Or(p.settings["reviewer"], "user"),
 		"sandboxPolicy":     codexSandboxPolicy(p.settings),
 	}
-	model := strings.TrimSpace(p.settings["model"])
+	// Every turn names its model and effort: a turn without them keeps what
+	// the thread last used, so clearing a setting wouldn't go back to the
+	// default.
+	model := cmp.Or(strings.TrimSpace(p.settings["model"]), p.defModel)
+	if model == "" {
+		loadCodexModels()
+		model = codexModels.def
+	}
 	if model != "" {
 		params["model"] = model
 	}
-	if e := strings.TrimSpace(p.settings["effort"]); e != "" {
-		params["effort"] = e
+	effort := strings.TrimSpace(p.settings["effort"])
+	if effort == "" {
+		effort = p.defEffort
+		if effort == "" {
+			effort = codexDefaultEffort(model)
+		}
+	}
+	if effort != "" {
+		params["effort"] = effort
 	}
 	changed := model != "" && model != p.model
 	if changed {

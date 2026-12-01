@@ -388,3 +388,59 @@ func TestCodexAgentThroughHost(t *testing.T) {
 	}
 	h.stopAll()
 }
+
+// Changing a setting that can't change live restarts the agent's process,
+// between turns, with the new setting; a live one changes without a restart.
+func TestSettingsReachTheRuntime(t *testing.T) {
+	useFakeClaude(t)
+	argsFile := filepath.Join(t.TempDir(), "args")
+	t.Setenv("FAKE_CLAUDE_ARGS", argsFile)
+	root := t.TempDir()
+	h := testHost(t, root)
+	cfg := agentConfig{ID: "a1", Name: "x", Runtime: "claude", Dir: root, Token: "tok", Settings: map[string]string{"model": "haiku", "effort": "low"}}
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{cfg}})
+	raw, _ := json.Marshal("a1")
+	turn := func() {
+		t.Helper()
+		h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "hi"})
+		for next(t, h, "status")["status"] != "working" {
+		}
+		for next(t, h, "status")["status"] != "idle" {
+		}
+	}
+	args := func() string {
+		b, _ := os.ReadFile(argsFile)
+		return strings.ReplaceAll(string(b), "\n", " ")
+	}
+	turn()
+	if a := args(); !strings.Contains(a, "--model haiku") || !strings.Contains(a, "--effort low") {
+		t.Fatalf("first start: %s", a)
+	}
+	pid := h.agent("a1").proc
+
+	// The model is live: the same process switches.
+	cfg.Settings = map[string]string{"model": "sonnet", "effort": "low"}
+	h.handle(hubMessage{Type: "upsert", Agent: mustJSON(cfg)})
+	if m := next(t, h, "model"); m["model"] != "claude-sonnet-9-9" {
+		t.Errorf("after a live model change: %v", m)
+	}
+	if h.agent("a1").proc != pid {
+		t.Error("a live change restarted the process")
+	}
+
+	// The effort isn't: the process restarts with it, in the same session.
+	cfg.Settings = map[string]string{"model": "sonnet", "effort": "high"}
+	h.handle(hubMessage{Type: "upsert", Agent: mustJSON(cfg)})
+	for next(t, h, "status")["status"] != "stopped" {
+	}
+	turn()
+	if a := args(); !strings.Contains(a, "--effort high") || !strings.Contains(a, "--model sonnet") || !strings.Contains(a, "--resume fake-session") {
+		t.Errorf("after an effort change: %s", a)
+	}
+	h.stopAll()
+}
+
+func mustJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
