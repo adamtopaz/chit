@@ -13,6 +13,7 @@ const S = {
   agentDms: [],
   approvals: new Map(),
   openIssues: 0,
+  hub: { version: "", protocol: 1 }, // the hub's release, which machines are compared with
   issueQuery: { q: "", state: "open" },
   view: { type: "home" }, // home, agent, board, dm, approvals, machine
   messages: new Map(), // conv -> loaded messages
@@ -354,6 +355,7 @@ async function load() {
   S.agentDms = st.agent_dms;
   S.approvals = new Map(st.approvals.map((a) => [a.id, a]));
   S.openIssues = st.open_issues ?? 0;
+  S.hub = { version: st.version ?? "", protocol: st.protocol ?? 1 };
   connect();
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
   if (saved && ((saved.type === "agent" && S.agents.has(saved.id)) || ["board", "machine", "issues", "issue"].includes(saved.type))) {
@@ -479,13 +481,52 @@ function render() {
   renderMain();
 }
 
+// ---------- versions ----------
+
+// compareVersions compares two major.minor.patch versions, each possibly with
+// a pre-release suffix (2.0.0-dev), which comes before the plain version.
+function compareVersions(a, b) {
+  const parse = (v) => {
+    const [main, pre = ""] = String(v).split("+")[0].split(/-(.*)/s);
+    return { nums: main.split(".").map((n) => parseInt(n, 10) || 0), pre };
+  };
+  const x = parse(a), y = parse(b);
+  for (let i = 0; i < 3; i++) if ((x.nums[i] ?? 0) !== (y.nums[i] ?? 0)) return (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
+// machineVersion says how a machine's chit compares with the hub's: current,
+// outdated (an update is available), incompatible, or unknown.
+function machineVersion(m) {
+  const v = m.info?.version;
+  if (!v || !S.hub.version) return { state: "unknown", text: v || "" };
+  if ((m.info.protocol ?? 1) !== S.hub.protocol) return { state: "incompatible", text: v };
+  return { state: compareVersions(v, S.hub.version) < 0 ? "outdated" : "current", text: v };
+}
+
+const UPDATE_CMD = "nix run --refresh github:adamtopaz/chit -- host";
+
+function versionTag(m) {
+  const mv = machineVersion(m);
+  if (!mv.text) return null;
+  const title = {
+    current: `chit ${mv.text}: up to date`,
+    outdated: `chit ${mv.text}; ${S.hub.version} is available`,
+    incompatible: `chit ${mv.text} doesn't speak the hub's protocol; update it`,
+  }[mv.state] ?? `chit ${mv.text}`;
+  return el("span", { class: `vtag ${mv.state}`, title }, mv.state === "current" ? mv.text : `${mv.text} ↑`);
+}
+
 function renderSidebar() {
   const side = document.getElementById("sidebar");
   if (!side) return;
   const v = S.view;
   const item = (cls, active, onclick, ...kids) => el("div", { class: `item ${cls} ${active ? "active" : ""}`, onclick }, ...kids);
   const badge = (conv) => (S.unread.get(conv) ? el("span", { class: "badge" }, S.unread.get(conv)) : null);
-  const kids = [el("h1", {}, "chit")];
+  const kids = [el("h1", {}, "chit", S.hub.version ? el("span", { class: "vtag", title: "The hub's version of chit" }, S.hub.version) : null)];
 
   if (S.approvals.size) {
     kids.push(item("attention", v.type === "approvals", () => go({ type: "approvals" }), el("span", { class: "dot approval" }), el("span", { class: "name" }, "Waiting for approval"), el("span", { class: "badge" }, S.approvals.size)));
@@ -501,6 +542,7 @@ function renderSidebar() {
       item("", v.type === "machine" && v.id === m.id, () => go({ type: "machine", id: m.id }),
         el("span", { class: `dot ${m.online ? "online" : "offline"}` }),
         el("span", { class: "name" }, m.name),
+        versionTag(m),
         el("button", { class: "link", title: "New agent", onclick: (e) => { e.stopPropagation(); agentDialog({ machine: m }); } }, "+")),
     );
     for (const a of [...S.agents.values()].filter((a) => a.machine_id === m.id)) {
@@ -913,14 +955,33 @@ function renderApprovals(main) {
     el("div", { class: "cards" }, cards.length ? cards : el("div", { class: "empty" }, "Nothing is waiting for you.")));
 }
 
+function versionCard(m) {
+  const mv = machineVersion(m);
+  if (!mv.text) return null;
+  const commit = m.info.commit ? ` (${m.info.commit})` : "";
+  const update = [
+    el("p", {}, `To update it, restart chit host there: stop it with Ctrl-C, then run:`),
+    el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, UPDATE_CMD), copyButton("Copy", UPDATE_CMD)),
+    el("p", { class: "sub" }, "Do it while its agents are idle: restarting stops their processes, and each resumes its session at its next message."),
+  ];
+  const body = {
+    current: [el("p", {}, `chit ${mv.text}${commit}: up to date with the hub.`)],
+    outdated: [el("p", {}, `chit ${mv.text}${commit}. The hub is at ${S.hub.version}, so an update is available.`), ...update],
+    incompatible: [el("p", { class: "error-text" }, `chit ${mv.text}${commit} speaks protocol ${m.info.protocol ?? 1}, and the hub speaks ${S.hub.protocol}. Update it.`), ...update],
+    unknown: [el("p", {}, `chit ${mv.text}${commit}.`)],
+  }[mv.state];
+  return el("div", { class: `card version-${mv.state}` }, el("h3", {}, "Version"), ...body);
+}
+
 function renderMachine(main) {
   const m = S.machines.get(S.view.id);
   const rts = m.info?.runtimes ?? [];
   const agents = [...S.agents.values()].filter((a) => a.machine_id === m.id);
   main.replaceChildren(
-    topbar(el("b", {}, m.name, el("span", { class: "pill" }, m.online ? "online" : "offline")), m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}` : "never connected",
+    topbar(el("b", {}, m.name, el("span", { class: "pill" }, m.online ? "online" : "offline")), m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}${m.info.commit ? ` (${m.info.commit})` : ""}` : "never connected",
       el("button", { class: "primary", onclick: () => agentDialog({ machine: m }), disabled: !m.online }, "New agent")),
     el("div", { class: "cards" },
+      versionCard(m),
       el("div", { class: "card" },
         el("h3", {}, "Runtimes"),
         rts.length ? el("ul", {}, rts.map((r) => el("li", {}, `${r.title} (${r.version})`))) : el("p", { class: "sub" }, m.online ? "None installed." : "Connect the machine to see them."),

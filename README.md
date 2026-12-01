@@ -186,6 +186,22 @@ chit.nixosModules.default
 chit doesn't write that file, so after rotating the machine's tokens, put the
 new join code there.
 
+### Updating a machine
+
+The web app shows the hub's version of chit next to its name, and each
+machine's next to the machine's. A machine behind the hub has its version
+marked with ↑, in orange, and one whose host no longer speaks the hub's
+protocol in red; its page says how to update. chit doesn't update itself: stop
+`chit host` and start the new one,
+
+```
+nix run --refresh github:adamtopaz/chit -- host
+```
+
+(`--refresh` makes Nix fetch the latest commit instead of using its cached
+copy.) On NixOS, update the flake input and switch. Restarting the host stops
+its agents' processes; each agent resumes its session at its next message.
+
 ### What agents can and can't see
 
 Agents run as the same user as `chit host`, so the operating system doesn't keep
@@ -211,6 +227,15 @@ wrangler dev                 # the hub on http://localhost:8787
 The Go tests drive a fake `claude` and a fake `codex app-server`. To try the real
 thing, run a local hub, add a machine in the web app, and run `chit host` with
 its join code.
+
+### Releases
+
+`version.json` holds chit's version, which `chit version`, the Nix package, the
+hub and the web app all read. To release, bump `version` (major.minor.patch);
+if hosts and the hub changed what they send each other in a way older ones
+can't follow, bump `protocol` too. Push, deploy the hub, then update the
+machines. The deployed hub's version is the latest release, so the web app
+marks every machine running an older one.
 
 ## Design notes
 

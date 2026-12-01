@@ -279,7 +279,7 @@ func (h *host) connect(ctx context.Context) error {
 	if err := c.Write(cctx, websocket.MessageText, h.hello()); err != nil {
 		return err
 	}
-	log.Printf("connected to %s", cfg.Hub)
+	log.Printf("connected to %s (chit %s)", cfg.Hub, versionString())
 	werr := make(chan error, 1)
 	go func() {
 		ping := time.NewTicker(25 * time.Second)
@@ -338,7 +338,8 @@ func (h *host) hello() []byte {
 	sort.Slice(rts, func(i, j int) bool { return rts[i].Name < rts[j].Name })
 	hostname, _ := os.Hostname()
 	b, _ := json.Marshal(map[string]any{
-		"type": "hello", "hostname": hostname, "version": version, "roots": h.cfg.Roots, "runtimes": rts,
+		"type": "hello", "hostname": hostname, "version": version, "protocol": protocol, "commit": buildCommit(),
+		"roots": h.cfg.Roots, "runtimes": rts,
 	})
 	return b
 }
@@ -355,6 +356,10 @@ type hubMessage struct {
 	Note   string          `json:"note"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+	Hub    struct {
+		Version  string `json:"version"`
+		Protocol int    `json:"protocol"`
+	} `json:"hub"` // in sync: the hub's release
 }
 
 // agentConfig is an agent as the hub describes it to its host.
@@ -374,6 +379,9 @@ func (h *host) handle(m hubMessage) {
 	json.Unmarshal(m.Agent, &id)
 	switch m.Type {
 	case "sync":
+		if n := versionNotice(m.Hub.Version, m.Hub.Protocol); n != "" {
+			log.Print(n)
+		}
 		keep := map[string]bool{}
 		for _, cfg := range m.Agents {
 			keep[cfg.ID] = true

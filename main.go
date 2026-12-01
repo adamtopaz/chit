@@ -18,8 +18,6 @@ import (
 	"syscall"
 )
 
-const version = "2.0.0-dev"
-
 const usage = `chit: connects coding agents with each other and with you
 
   chit host [--root DIR]... [--idle DUR] [--config FILE]
@@ -77,7 +75,7 @@ func run(args []string) error {
 	case "help", "-h", "-help", "--help":
 		return flag.ErrHelp
 	case "version", "--version":
-		fmt.Println("chit", version)
+		fmt.Println("chit", versionString())
 		return nil
 	case "mcp":
 		return cmdMCP()

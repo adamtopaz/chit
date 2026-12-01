@@ -2,6 +2,8 @@
 // WebSocket connections of the hosts (one per machine) and of the web app.
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
+// The release this hub is, which hosts are compared with; see version.json.
+import release from "../../version.json";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -630,6 +632,8 @@ export class Hub extends DurableObject<Env> {
     return {
       human: this.humanName(),
       access: !!this.accessBase(),
+      version: release.version,
+      protocol: release.protocol,
       machines: this.rows(`SELECT * FROM machines ORDER BY name`).map((m) => this.machineView(m)),
       agents: this.rows<AgentRow>(`SELECT * FROM agents ORDER BY name`).map((a) => this.agentView(a)),
       boards: this.rows(`SELECT name FROM boards ORDER BY name`).map((b) => b.name),
@@ -1581,6 +1585,8 @@ export class Hub extends DurableObject<Env> {
         const info = {
           hostname: String(msg.hostname ?? ""),
           version: String(msg.version ?? ""),
+          protocol: Number(msg.protocol ?? 1), // hosts from before protocols spoke protocol 1
+          commit: String(msg.commit ?? "").slice(0, 40),
           roots: Array.isArray(msg.roots) ? msg.roots.map(String) : [],
           runtimes: Array.isArray(msg.runtimes) ? msg.runtimes : [],
         };
@@ -1588,7 +1594,11 @@ export class Hub extends DurableObject<Env> {
         const m = this.row(`SELECT * FROM machines WHERE id = ?`, machine);
         if (m) this.broadcast({ type: "machine", machine: this.machineView(m) });
         const agents = this.rows<AgentRow>(`SELECT * FROM agents WHERE machine_id = ?`, machine);
-        this.toHost(machine, { type: "sync", agents: await Promise.all(agents.map((a) => this.agentConfig(a))) });
+        this.toHost(machine, {
+          type: "sync",
+          hub: { version: release.version, protocol: release.protocol },
+          agents: await Promise.all(agents.map((a) => this.agentConfig(a))),
+        });
         return;
       }
       case "model": {

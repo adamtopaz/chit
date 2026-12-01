@@ -12,16 +12,16 @@
       packages = forAllSystems (pkgs: rec {
         chit = pkgs.buildGoModule {
           pname = "chit";
-          version = "2.0.0-dev";
+          version = (builtins.fromJSON (builtins.readFile ./version.json)).version;
           # Only the Go program; the hub in hub/ deploys to Cloudflare separately.
           src = nixpkgs.lib.fileset.toSource {
             root = ./.;
-            fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum") ./.;
+            fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum" || f.name == "version.json") ./.;
           };
           vendorHash = "sha256-CvPUeED7FVOwV1rUQHiVr1P4Z1eWC51CuQqLKG4Ise0=";
           # Static, so it can be copied into containers.
           env.CGO_ENABLED = 0;
-          ldflags = [ "-s" "-w" ];
+          ldflags = [ "-s" "-w" "-X main.commit=${self.shortRev or self.dirtyShortRev or ""}" ];
           meta = {
             mainProgram = "chit";
             license = nixpkgs.lib.licenses.asl20;
