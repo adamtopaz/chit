@@ -359,10 +359,18 @@ async function load() {
   S.openIssues = st.open_issues ?? 0;
   S.hub = { version: st.version ?? "", protocol: st.protocol ?? 1 };
   connect();
+  // Come back to the page this tab was on, if it still exists.
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
-  if (saved && ((saved.type === "agent" && S.agents.has(saved.id)) || ["board", "machine", "issues", "issue"].includes(saved.type))) {
-    S.view = saved;
-  }
+  const exists = {
+    agent: (v) => S.agents.has(v.id),
+    machine: (v) => S.machines.has(v.id),
+    board: (v) => S.boards.includes(v.id),
+    dm: (v) => S.agentDms.some((d) => d.conv === v.id),
+    approvals: () => true,
+    issues: () => true,
+    issue: () => true,
+  };
+  if (saved && exists[saved.type]?.(saved)) S.view = saved;
   render();
   if (convOf(S.view)) loadMessages(convOf(S.view));
 }
@@ -500,13 +508,18 @@ function compareVersions(a, b) {
   return x.pre < y.pre ? -1 : 1;
 }
 
-// machineVersion says how a machine's chit compares with the hub's: current,
-// outdated (an update is available), incompatible, or unknown.
+// machineVersion says how a machine's chit compares with the hub's: current;
+// outdated (an update is available); incompatible (it must update); ahead
+// (newer than the hub, which hasn't been deployed yet); hub-behind (so new
+// the hub can't follow it: deploy the hub); or unknown.
 function machineVersion(m) {
   const v = m.info?.version;
   if (!v || !S.hub.version) return { state: "unknown", text: v || "" };
-  if ((m.info.protocol ?? 1) !== S.hub.protocol) return { state: "incompatible", text: v };
-  return { state: compareVersions(v, S.hub.version) < 0 ? "outdated" : "current", text: v };
+  const p = m.info.protocol ?? 1;
+  if (p < S.hub.protocol) return { state: "incompatible", text: v };
+  if (p > S.hub.protocol) return { state: "hub-behind", text: v };
+  const c = compareVersions(v, S.hub.version);
+  return { state: c < 0 ? "outdated" : c > 0 ? "ahead" : "current", text: v };
 }
 
 const UPDATE_CMD = "nix run --refresh github:adamtopaz/chit -- host";
@@ -518,8 +531,11 @@ function versionTag(m) {
     current: `chit ${mv.text}: up to date`,
     outdated: `chit ${mv.text}; ${S.hub.version} is available`,
     incompatible: `chit ${mv.text} doesn't speak the hub's protocol; update it`,
+    ahead: `chit ${mv.text}, newer than the hub's ${S.hub.version}`,
+    "hub-behind": `chit ${mv.text} is newer than the hub can follow; deploy the hub`,
   }[mv.state] ?? `chit ${mv.text}`;
-  return el("span", { class: `vtag ${mv.state}`, title }, mv.state === "current" ? mv.text : `${mv.text} ↑`);
+  const arrow = mv.state === "outdated" || mv.state === "incompatible";
+  return el("span", { class: `vtag ${mv.state}`, title }, arrow ? `${mv.text} ↑` : mv.text);
 }
 
 // ---------- collapsed machines ----------
@@ -637,7 +653,7 @@ function renderMain() {
   if (!main) return;
   const v = S.view;
   if (!["agent", "board", "dm"].includes(v.type)) delete main.dataset.conv;
-  const page = v.type === "issues" ? "issues" : v.type === "issue" ? `issue:${v.id}` : "";
+  const page = v.type === "issues" || v.type === "approvals" ? v.type : v.type === "issue" ? `issue:${v.id}` : "";
   if (main.dataset.page !== page) delete main.dataset.page;
   if (v.type === "agent" && S.agents.has(v.id)) return renderConversation(main);
   if (v.type === "board" || v.type === "dm") return renderConversation(main);
@@ -667,8 +683,11 @@ function renderConversation(main) {
     // whatever the settings name, which may be an alias such as opus.
     const modelName = a.model || a.settings?.model;
     const model = modelName ? ` · ${modelName}` : "";
+    const pill = st === "approval"
+      ? el("button", { class: `pill ${st}`, title: "Show what it's waiting for", onclick: () => document.querySelector(".pending .card")?.scrollIntoView({ behavior: "smooth", block: "end" }) }, st)
+      : el("span", { class: `pill ${st}` }, st);
     header = topbar(
-      [el("b", {}, a.name), el("span", { class: `pill ${st}` }, st)],
+      [el("b", {}, a.name), pill],
       `${m?.name ?? "?"} · ${a.dir}${model}`,
       st === "working" || st === "approval" ? iconButton("interrupt", "Interrupt", () => act(a, "interrupt")) : null,
       ["idle", "working", "approval", "background"].includes(st)
@@ -831,18 +850,37 @@ function composerFor(conv) {
   return form;
 }
 
+function emptyConversation() {
+  if (S.view.type !== "agent") return "No messages yet.";
+  const a = S.agents.get(S.view.id);
+  const m = a && S.machines.get(a.machine_id);
+  if (a && m && !m.online) return `No messages yet. ${m.name} is offline: start chit host there to talk to ${a.name}.`;
+  return "No messages yet. Say hello: the agent starts when you send one.";
+}
+
 function renderMessages(keepScroll) {
   const box = document.getElementById("messages");
   if (!box) return;
+  // The thread is rebuilt each time; the agent's pending approvals, under it,
+  // are kept, so a note being typed into one survives.
+  let thread = box.querySelector(":scope > .thread");
+  let pending = box.querySelector(":scope > .pending");
+  if (!thread) {
+    thread = el("div", { class: "thread" });
+    pending = el("div", { class: "pending" });
+    box.replaceChildren(thread, pending);
+  }
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const aps = S.view.type === "agent" ? [...S.approvals.values()].filter((ap) => ap.agent_id === S.view.id).sort(byTime) : [];
+  const newApproval = syncApprovals(pending, aps, false) > 0;
   const conv = convOf(S.view);
   const list = S.messages.get(conv);
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  if (!list) {
-    box.replaceChildren(el("div", { class: "empty" }, "Loading…"));
-    return;
-  }
-  if (!list.length) {
-    box.replaceChildren(el("div", { class: "empty" }, S.view.type === "agent" ? "No messages yet. Say hello: the agent starts when you send one." : "No messages yet."));
+  const scroll = () => {
+    if (!keepScroll || atBottom || newApproval) box.scrollTop = box.scrollHeight;
+  };
+  if (!list || !list.length) {
+    thread.replaceChildren(...(aps.length ? [] : [el("div", { class: "empty" }, list ? emptyConversation() : "Loading…")]));
+    scroll();
     return;
   }
   const kids = [];
@@ -873,8 +911,8 @@ function renderMessages(keepScroll) {
         el("div", { class: "bubble md", html: markdown(m.body) })),
     );
   }
-  box.replaceChildren(...kids);
-  if (!keepScroll || atBottom) box.scrollTop = box.scrollHeight;
+  thread.replaceChildren(...kids);
+  scroll();
 }
 
 async function act(agent, action) {
@@ -973,11 +1011,14 @@ async function renderIssue(main) {
   main.dataset.page = `issue:${n}`;
   main.replaceChildren(
     topbar(
-      [el("b", {}, `#${issue.number} ${issue.title}`)],
-      `${issueState(issue)} · filed by ${issue.author} · ${clock(issue.created_at)}`,
+      [el("b", {}, `Issue #${issue.number}`)],
+      `filed by ${issue.author} · ${clock(issue.created_at)}`,
       el("button", { onclick: () => editIssueDialog(issue) }, "Edit"),
     ),
     el("section", { class: "messages" },
+      el("div", { class: "issue-head" },
+        el("h2", {}, issue.title),
+        el("span", { class: `pill ${issue.state === "open" ? "working" : ""}` }, issueState(issue))),
       el("div", { class: "msg" },
         el("div", { class: "meta" }, el("span", { class: "who" }, issue.author), el("span", {}, clock(issue.created_at))),
         el("div", { class: "bubble md", html: markdown(issue.body) })),
@@ -1038,25 +1079,128 @@ function editIssueDialog(issue) {
   });
 }
 
-function renderApprovals(main) {
-  const cards = [...S.approvals.values()].map((ap) => {
-    const note = el("input", { placeholder: "Note for the agent (optional, sent when denying)" });
-    const answer = async (allow) => {
-      try {
-        await api("POST", `/api/approvals/${ap.id}`, { allow, note: note.value });
-      } catch (err) {
-        alert(err.message);
-      }
-    };
-    return el("div", { class: "card" },
-      el("h3", {}, `${ap.agent_name} wants to use ${ap.tool}`),
-      el("div", { class: "sub" }, clock(ap.created_at)),
-      el("pre", {}, JSON.stringify(ap.input, null, 2)),
-      el("div", { class: "row" }, note),
-      el("div", { class: "buttons" }, el("button", { class: "danger", onclick: () => answer(false) }, "Deny"), el("button", { class: "primary", onclick: () => answer(true) }, "Allow")));
+// ---------- approvals ----------
+
+// approvalBody makes a tool's input readable: a command as a command, a new
+// file or an edit as a preview, and anything else as a short list.
+function approvalBody(tool, input) {
+  const i = input && typeof input === "object" && !Array.isArray(input) ? input : { input };
+  const str = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+  const block = (text, cls = "") => el("pre", { class: `ap-block ${cls}` }, text);
+  const path = (p) => (p ? el("div", { class: "ap-path" }, str(p)) : null);
+  const why = (t) => (t ? el("p", { class: "ap-why" }, str(t)) : null);
+  const lines = (text, cls) => String(text ?? "").split("\n").map((l) => el("span", { class: cls }, `${cls === "del" ? "-" : "+"} ${l}\n`));
+  const diff = (a, b) => el("pre", { class: "ap-block diff" }, ...lines(a, "del"), ...lines(b, "add"));
+  const patch = (p) =>
+    el("pre", { class: "ap-block diff" }, ...String(p).split("\n").map((l) => {
+      const cls = /^\+(?!\+\+)/.test(l) ? "add" : /^-(?!--)/.test(l) ? "del" : /^(@@|\*\*\*)/.test(l) ? "hunk" : "";
+      return el("span", { class: cls }, `${l}\n`);
+    }));
+  const used = new Set();
+  const take = (k) => (used.add(k), i[k]);
+  const kids = [];
+  switch (tool) {
+    case "Bash":
+    case "Shell":
+      kids.push(why(take("description") ?? take("reason")), block(str(take("command") ?? "")), i.cwd ? path(`in ${take("cwd")}`) : null);
+      take("reason");
+      break;
+    case "Write":
+      kids.push(path(take("file_path")), block(str(take("content") ?? ""), "file"));
+      break;
+    case "Edit":
+      kids.push(path(take("file_path")), diff(take("old_string"), take("new_string")), take("replace_all") ? el("div", { class: "sub" }, "Every occurrence") : null);
+      break;
+    case "MultiEdit":
+      kids.push(path(take("file_path")), ...(Array.isArray(i.edits) ? take("edits") : []).map((e) => diff(e.old_string, e.new_string)));
+      break;
+    case "Edit files":
+      kids.push(why(take("reason")), ...(Array.isArray(i.files) ? take("files") : []).map(path), i.grant_root ? path(`and anything under ${take("grant_root")}`) : null);
+      break;
+    case "WebFetch":
+      kids.push(path(take("url")), why(take("prompt")));
+      break;
+    case "WebSearch":
+      kids.push(why(take("query")));
+      break;
+  }
+  if (typeof i.patch === "string") kids.push(patch(take("patch")));
+  const rest = Object.entries(i).filter(([k, v]) => !used.has(k) && v != null && v !== "");
+  if (rest.length) {
+    kids.push(el("dl", { class: "ap-rest" }, ...rest.flatMap(([k, v]) => {
+      const s = str(v);
+      return [el("dt", {}, k), el("dd", {}, s.length > 80 || s.includes("\n") ? block(s) : s)];
+    })));
+  }
+  return kids.filter(Boolean);
+}
+
+const approvalNotes = new Map(); // approval id -> the note being typed, across renders
+
+function approvalCard(ap, withAgent) {
+  const note = el("input", {
+    placeholder: "Reason, if you deny (optional)",
+    value: approvalNotes.get(ap.id) ?? "",
+    oninput: (e) => approvalNotes.set(ap.id, e.target.value),
   });
-  main.replaceChildren(topbar(el("b", {}, "Waiting for approval")),
-    el("div", { class: "cards" }, cards.length ? cards : el("div", { class: "empty" }, "Nothing is waiting for you.")));
+  const buttons = [];
+  const answer = async (allow) => {
+    for (const b of buttons) b.disabled = true;
+    try {
+      await api("POST", `/api/approvals/${ap.id}`, { allow, note: note.value });
+      approvalNotes.delete(ap.id);
+    } catch (err) {
+      for (const b of buttons) b.disabled = false;
+      alert(err.message);
+    }
+  };
+  buttons.push(
+    el("button", { type: "button", class: "danger", onclick: () => answer(false) }, "Deny"),
+    el("button", { type: "button", class: "primary", onclick: () => answer(true) }, "Allow"));
+  const who = withAgent
+    ? el("a", { href: "#", title: `Open ${ap.agent_name}'s conversation`, onclick: (e) => { e.preventDefault(); go({ type: "agent", id: ap.agent_id }); } }, ap.agent_name)
+    : ap.agent_name;
+  return el("div", { class: "card approval", "data-id": ap.id },
+    el("div", { class: "ap-head" },
+      el("span", { class: "dot approval" }),
+      el("span", { class: "ap-title" }, ...(withAgent ? [el("b", {}, who), " wants to use "] : ["Wants to use "]), el("b", {}, ap.tool)),
+      el("span", { class: "ap-time" }, clock(ap.created_at))),
+    el("div", { class: "ap-body" }, ...approvalBody(ap.tool, ap.input)),
+    el("div", { class: "ap-answer" }, note, el("div", { class: "ap-buttons" }, ...buttons)));
+}
+
+// syncApprovals makes box show cards for aps, in order, keeping the cards it
+// already has, so a note being typed survives a render. It returns how many
+// cards it added.
+function syncApprovals(box, aps, withAgent) {
+  const want = new Set(aps.map((a) => a.id));
+  for (const c of [...box.children]) if (!want.has(c.dataset.id)) c.remove();
+  const have = new Map([...box.children].map((c) => [c.dataset.id, c]));
+  let added = 0;
+  aps.forEach((ap, n) => {
+    let c = have.get(ap.id);
+    if (!c) {
+      c = approvalCard(ap, withAgent);
+      added++;
+    }
+    if (box.children[n] !== c) box.insertBefore(c, box.children[n] ?? null);
+  });
+  return added;
+}
+
+const byTime = (a, b) => (a.created_at > b.created_at) - (a.created_at < b.created_at);
+
+function renderApprovals(main) {
+  let box = main.dataset.page === "approvals" ? main.querySelector(".ap-list") : null;
+  if (!box) {
+    main.dataset.page = "approvals";
+    box = el("div", { class: "ap-list" });
+    main.replaceChildren(topbar(el("b", {}, "Waiting for approval"), "What your agents want to do, and need you to allow"),
+      el("div", { class: "cards" }, box, el("div", { class: "empty ap-none" }, "Nothing is waiting for you.")));
+  }
+  const aps = [...S.approvals.values()].sort((a, b) => a.agent_name.localeCompare(b.agent_name) || byTime(a, b));
+  syncApprovals(box, aps, true);
+  main.querySelector(".ap-none").hidden = aps.length > 0;
 }
 
 function versionCard(m) {
@@ -1071,7 +1215,9 @@ function versionCard(m) {
   const body = {
     current: [el("p", {}, `chit ${mv.text}${commit}: up to date with the hub.`)],
     outdated: [el("p", {}, `chit ${mv.text}${commit}. The hub is at ${S.hub.version}, so an update is available.`), ...update],
-    incompatible: [el("p", { class: "error-text" }, `chit ${mv.text}${commit} speaks protocol ${m.info.protocol ?? 1}, and the hub speaks ${S.hub.protocol}. Update it.`), ...update],
+    incompatible: [el("p", {}, `chit ${mv.text}${commit} speaks protocol ${m.info.protocol ?? 1}, and the hub speaks ${S.hub.protocol}, so they can't work together until you update it.`), ...update],
+    ahead: [el("p", {}, `chit ${mv.text}${commit}, newer than the hub's ${S.hub.version}. Deploy the hub to bring it up to date.`)],
+    "hub-behind": [el("p", {}, `chit ${mv.text}${commit} speaks protocol ${m.info.protocol ?? 1}, newer than the hub's ${S.hub.protocol}, so they can't work together until you deploy the hub.`)],
     unknown: [el("p", {}, `chit ${mv.text}${commit}.`)],
   }[mv.state];
   return el("div", { class: `card version-${mv.state}` }, el("h3", {}, "Version"), ...body);
@@ -1082,8 +1228,8 @@ function renderMachine(main) {
   const rts = m.info?.runtimes ?? [];
   const agents = [...S.agents.values()].filter((a) => a.machine_id === m.id);
   main.replaceChildren(
-    topbar(el("b", {}, m.name, el("span", { class: "pill" }, m.online ? "online" : "offline")), m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}${m.info.commit ? ` (${m.info.commit})` : ""}` : "never connected",
-      el("button", { class: "primary", onclick: () => agentDialog({ machine: m }), disabled: !m.online }, "New agent")),
+    topbar([el("b", {}, m.name), el("span", { class: `pill ${m.online ? "online" : ""}` }, m.online ? "online" : "offline")], m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}${m.info.commit ? ` (${m.info.commit})` : ""}` : "never connected",
+      iconButton("plus", "New agent", () => agentDialog({ machine: m }), { disabled: !m.online })),
     el("div", { class: "cards" },
       versionCard(m),
       el("div", { class: "card" },
@@ -1314,7 +1460,7 @@ async function agentDialog({ machine, agent }) {
       const entries = [];
       if (l.parent) entries.push(el("div", { class: "entry", onclick: () => browse(l.parent) }, "⬑ .."));
       for (const r of l.roots) if (r !== l.path) entries.push(el("div", { class: "entry sub", onclick: () => browse(r) }, `⌂ ${r}`));
-      for (const d of l.dirs) entries.push(el("div", { class: "entry", onclick: () => browse(`${l.path}/${d}`) }, `📁 ${d}`));
+      for (const d of l.dirs) entries.push(el("div", { class: "entry", title: d, onclick: () => browse(`${l.path}/${d}`) }, `📁 ${d}`));
       browser.replaceChildren(...entries);
       if (!editing) loadSessions();
     } catch (ex) {
@@ -1359,7 +1505,7 @@ async function agentDialog({ machine, agent }) {
         input = el("select", {}, options.map((o) => el("option", { value: o, selected: o === value }, o || "(default)")));
         if (s.custom) {
           const custom = el("input", { placeholder: "or type another value", value: "" });
-          const wrap = el("div", { class: "row" }, input, custom);
+          const wrap = el("div", { class: "stack" }, input, custom);
           settingInputs.set(s.key, () => custom.value.trim() || input.value);
           return field(s.label + (s.live ? "" : " (restarts the agent)"), wrap, help);
         }
