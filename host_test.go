@@ -218,6 +218,64 @@ func TestAgentResumeFails(t *testing.T) {
 	}
 }
 
+func TestMCPIssues(t *testing.T) {
+	var seen []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		switch {
+		case r.URL.Path == "/api/agent/issues" && r.Method == "GET":
+			w.Write([]byte(`[{"number":3,"title":"Approvals vanish","author":"jet-dev","state":"open","comments":2,"updated_at":0},` +
+				`{"number":1,"title":"Old","author":"adam","state":"closed","state_reason":"duplicate","duplicate_of":3,"updated_at":0}]`))
+		case r.URL.Path == "/api/agent/issues" && strings.Contains(string(b), `"new":false`):
+			w.Write([]byte(`{"created":false,"similar":[{"number":3,"title":"Approvals vanish","author":"jet-dev","state":"open","updated_at":0}]}`))
+		case r.URL.Path == "/api/agent/issues":
+			w.Write([]byte(`{"created":true,"issue":{"number":4,"title":"x","state":"open"}}`))
+		case r.URL.Path == "/api/agent/issues/3" && r.Method == "GET":
+			w.Write([]byte(`{"number":3,"title":"Approvals vanish","author":"jet-dev","state":"open","body":"They vanish.","created_at":0,` +
+				`"timeline":[{"author":"adam","kind":"comment","body":"Seen it.","created_at":0},{"author":"adam","kind":"closed","body":"closed this as completed","created_at":0}]}`))
+		case r.URL.Path == "/api/agent/issues/3":
+			w.Write([]byte(`{"number":3,"title":"Approvals vanish","state":"closed","state_reason":"duplicate","duplicate_of":2}`))
+		}
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "t", http: hub.Client()}
+	call := func(name, args string) string {
+		t.Helper()
+		s, err := c.tool(name, json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return s
+	}
+	if s := call("search_issues", `{"query":"approvals"}`); !strings.Contains(s, "#3 Approvals vanish (open; by jet-dev, 2 comments") ||
+		!strings.Contains(s, "#1 Old (closed as a duplicate of #3;") {
+		t.Errorf("search = %q", s)
+	}
+	if s := call("search_issues", `{"number":3}`); !strings.Contains(s, "They vanish.") || !strings.Contains(s, "adam commented") ||
+		!strings.Contains(s, "adam closed this as completed") {
+		t.Errorf("read = %q", s)
+	}
+	if s := call("file_issue", `{"title":"Approvals vanish","body":"b"}`); !strings.HasPrefix(s, "Nothing was filed") || !strings.Contains(s, "#3") {
+		t.Errorf("file a duplicate = %q", s)
+	}
+	if s := call("file_issue", `{"title":"x","body":"b","new":true}`); s != "Filed issue #4." {
+		t.Errorf("file = %q", s)
+	}
+	if s := call("update_issue", `{"number":3,"state":"closed","reason":"duplicate","duplicate_of":2}`); s != "Updated issue #3; it's now closed as a duplicate of #2." {
+		t.Errorf("update = %q", s)
+	}
+	if _, err := c.tool("update_issue", json.RawMessage(`{"number":3}`)); err == nil {
+		t.Error("an empty update was sent")
+	}
+	if want := `POST /api/agent/issues/3 {"duplicate_of":2,"reason":"duplicate","state":"closed"}`; seen[len(seen)-1] != want {
+		t.Errorf("hub saw %q, want %q", seen[len(seen)-1], want)
+	}
+	if !strings.HasPrefix(seen[0], "GET /api/agent/issues?q=approvals&state=open ") {
+		t.Errorf("search request = %q", seen[0])
+	}
+}
+
 func TestMCP(t *testing.T) {
 	var got []string
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

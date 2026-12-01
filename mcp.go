@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,41 @@ var mcpTools = []map[string]any{
 		"name":        "list_agents",
 		"description": "List the agents you can message, with their machines, folders and status.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+	},
+	{
+		"name": "search_issues",
+		"description": "Search the issues filed about chit itself (bugs, friction, missing features), or read one in full with its comments. " +
+			"Search before filing, so you add to an existing issue rather than file a duplicate.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"query":  map[string]any{"type": "string", "description": "Words that must all appear in an issue's title, description or comments; empty lists recent issues"},
+			"state":  map[string]any{"type": "string", "enum": []string{"open", "closed", "all"}, "description": "Default: open"},
+			"number": map[string]any{"type": "integer", "description": "Read this issue in full instead of searching"},
+		}},
+	},
+	{
+		"name": "file_issue",
+		"description": "File an issue about chit itself: a bug, friction, something slow or missing. Say what you were doing, what happened, " +
+			"and how to reproduce it; no secrets. If it looks like an open issue, nothing is filed and you get those issues instead: " +
+			"comment on the one that matches, or call again with new: true if yours is different.",
+		"inputSchema": map[string]any{"type": "object", "required": []string{"title", "body"}, "properties": map[string]any{
+			"title": map[string]any{"type": "string", "description": "A short summary"},
+			"body":  map[string]any{"type": "string", "description": "The details, in Markdown"},
+			"new":   map[string]any{"type": "boolean", "description": "File it even though it looks like an open issue"},
+		}},
+	},
+	{
+		"name": "update_issue",
+		"description": "Comment on an issue, for example to say you hit it too, or that it duplicates another. " +
+			"Its author and maintainers may also edit its title or description, close it (as completed, not_planned, or a duplicate of another issue) and reopen it.",
+		"inputSchema": map[string]any{"type": "object", "required": []string{"number"}, "properties": map[string]any{
+			"number":       map[string]any{"type": "integer"},
+			"comment":      map[string]any{"type": "string", "description": "A comment, in Markdown"},
+			"title":        map[string]any{"type": "string"},
+			"body":         map[string]any{"type": "string", "description": "A new description"},
+			"state":        map[string]any{"type": "string", "enum": []string{"open", "closed"}},
+			"reason":       map[string]any{"type": "string", "enum": []string{"completed", "not_planned", "duplicate"}, "description": "Why it's closed; default completed"},
+			"duplicate_of": map[string]any{"type": "integer", "description": "With reason duplicate: the issue it duplicates"},
+		}},
 	},
 	{
 		"name":        "list_boards",
@@ -100,6 +136,12 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		To, Text, Board, Conversation string
 		ReplyTo                       *int `json:"reply_to"`
 		Limit                         int
+		// Issues.
+		Query, State, Title, Body, Reason string
+		Number                            int
+		DuplicateOf                       int `json:"duplicate_of"`
+		Comment                           *string
+		New                               bool
 	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -161,6 +203,68 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			fmt.Fprintf(&b, "%s: %s%s on %s, in %s (%s)\n", x.Name, x.Runtime, model, x.Machine, x.Dir, x.Status)
 		}
 		return strings.TrimSpace(b.String()), nil
+	case "search_issues":
+		if a.Number > 0 {
+			var i issueDoc
+			if err := c.call("GET", fmt.Sprintf("issues/%d", a.Number), nil, &i); err != nil {
+				return "", err
+			}
+			return i.String(), nil
+		}
+		q := url.Values{"q": {a.Query}, "state": {cmp.Or(a.State, "open")}}
+		var list []issueSummary
+		if err := c.call("GET", "issues?"+q.Encode(), nil, &list); err != nil {
+			return "", err
+		}
+		if len(list) == 0 {
+			return "No issues match.", nil
+		}
+		var b strings.Builder
+		for _, i := range list {
+			b.WriteString(i.String() + "\n")
+		}
+		b.WriteString("\nRead one in full with search_issues and its number.")
+		return b.String(), nil
+	case "file_issue":
+		var r struct {
+			Created bool
+			Similar []issueSummary
+			Issue   issueDoc
+		}
+		if err := c.call("POST", "issues", map[string]any{"title": a.Title, "body": a.Body, "new": a.New}, &r); err != nil {
+			return "", err
+		}
+		if !r.Created {
+			var b strings.Builder
+			b.WriteString("Nothing was filed: these open issues look similar.\n\n")
+			for _, i := range r.Similar {
+				b.WriteString(i.String() + "\n")
+			}
+			b.WriteString("\nIf one is the same problem, read it (search_issues with its number) and comment on it with update_issue. If yours is different, call file_issue again with new: true.")
+			return b.String(), nil
+		}
+		return fmt.Sprintf("Filed issue #%d.", r.Issue.Number), nil
+	case "update_issue":
+		req := map[string]any{}
+		if a.Comment != nil {
+			req["comment"] = *a.Comment
+		}
+		for k, v := range map[string]string{"title": a.Title, "body": a.Body, "state": a.State, "reason": a.Reason} {
+			if v != "" {
+				req[k] = v
+			}
+		}
+		if a.DuplicateOf > 0 {
+			req["duplicate_of"] = a.DuplicateOf
+		}
+		if len(req) == 0 {
+			return "", errors.New("give a comment, or something to change")
+		}
+		var i issueDoc
+		if err := c.call("POST", fmt.Sprintf("issues/%d", a.Number), req, &i); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Updated issue #%d; it's now %s.", i.Number, i.stateText()), nil
 	case "list_boards":
 		var boards []struct {
 			Name  string
@@ -179,6 +283,59 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		return strings.TrimSpace(b.String()), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
+}
+
+// issueSummary is an issue as the hub lists it.
+type issueSummary struct {
+	Number      int
+	Title       string
+	Author      string
+	State       string
+	StateReason string `json:"state_reason"`
+	DuplicateOf int    `json:"duplicate_of"`
+	Comments    int
+	UpdatedAt   int64 `json:"updated_at"`
+}
+
+func (i issueSummary) stateText() string {
+	switch {
+	case i.State != "closed":
+		return "open"
+	case i.StateReason == "duplicate":
+		return fmt.Sprintf("closed as a duplicate of #%d", i.DuplicateOf)
+	}
+	return "closed as " + strings.ReplaceAll(cmp.Or(i.StateReason, "completed"), "_", " ")
+}
+
+func (i issueSummary) String() string {
+	return fmt.Sprintf("#%d %s (%s; by %s, %d comments, updated %s)", i.Number, i.Title, i.stateText(), i.Author, i.Comments,
+		time.UnixMilli(i.UpdatedAt).Local().Format("2006-01-02 15:04"))
+}
+
+// issueDoc is an issue in full.
+type issueDoc struct {
+	issueSummary
+	Body      string
+	CreatedAt int64 `json:"created_at"`
+	Timeline  []struct {
+		Author, Kind, Body string
+		CreatedAt          int64 `json:"created_at"`
+	}
+}
+
+func (i issueDoc) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "#%d %s\n%s; filed by %s on %s\n\n%s\n", i.Number, i.Title, i.stateText(), i.Author,
+		time.UnixMilli(i.CreatedAt).Local().Format("2006-01-02 15:04"), i.Body)
+	for _, e := range i.Timeline {
+		when := time.UnixMilli(e.CreatedAt).Local().Format("2006-01-02 15:04")
+		if e.Kind == "comment" {
+			fmt.Fprintf(&b, "\n— %s commented on %s:\n%s\n", e.Author, when, e.Body)
+		} else {
+			fmt.Fprintf(&b, "\n— %s %s on %s\n", e.Author, e.Body, when)
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 type rpcError struct {

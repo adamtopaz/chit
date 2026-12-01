@@ -12,6 +12,8 @@ const S = {
   boards: [],
   agentDms: [],
   approvals: new Map(),
+  openIssues: 0,
+  issueQuery: { q: "", state: "open" },
   view: { type: "home" }, // home, agent, board, dm, approvals, machine
   messages: new Map(), // conv -> loaded messages
   unread: new Map(), // conv -> count since the page loaded
@@ -351,9 +353,10 @@ async function load() {
   S.boards = st.boards;
   S.agentDms = st.agent_dms;
   S.approvals = new Map(st.approvals.map((a) => [a.id, a]));
+  S.openIssues = st.open_issues ?? 0;
   connect();
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
-  if (saved && ((saved.type === "agent" && S.agents.has(saved.id)) || saved.type === "board" || saved.type === "machine")) {
+  if (saved && ((saved.type === "agent" && S.agents.has(saved.id)) || ["board", "machine", "issues", "issue"].includes(saved.type))) {
     S.view = saved;
   }
   render();
@@ -413,6 +416,11 @@ function apply(ev) {
     case "board":
       if (!S.boards.includes(ev.name)) S.boards = [...S.boards, ev.name].sort();
       break;
+    case "issue":
+      S.openIssues = ev.open_issues ?? S.openIssues;
+      renderSidebar();
+      if (S.view.type === "issues" || (S.view.type === "issue" && S.view.id === ev.number)) renderMain();
+      return;
     case "approval":
       if (ev.approval.status === "pending") {
         S.approvals.set(ev.approval.id, ev.approval);
@@ -420,7 +428,10 @@ function apply(ev) {
       } else S.approvals.delete(ev.approval.id);
       break;
   }
-  render();
+  // The issue pages load their contents from the hub; they don't need to again
+  // for every change elsewhere.
+  if (S.view.type === "issues" || S.view.type === "issue") renderSidebar();
+  else render();
 }
 
 function notify(text) {
@@ -479,6 +490,9 @@ function renderSidebar() {
   if (S.approvals.size) {
     kids.push(item("attention", v.type === "approvals", () => go({ type: "approvals" }), el("span", { class: "dot approval" }), el("span", { class: "name" }, "Waiting for approval"), el("span", { class: "badge" }, S.approvals.size)));
   }
+
+  kids.push(item("", v.type === "issues" || v.type === "issue", () => go({ type: "issues" }),
+    el("span", { class: "name" }, "Issues"), S.openIssues ? el("span", { class: "sub" }, `${S.openIssues} open`) : null));
 
   kids.push(el("h2", {}, "Machines", el("button", { class: "link", title: "Add a machine", onclick: newMachineDialog }, "+")));
   if (!S.machines.size) kids.push(el("div", { class: "item sub" }, "Add a machine to run agents on."));
@@ -545,9 +559,13 @@ function renderMain() {
   if (!main) return;
   const v = S.view;
   if (!["agent", "board", "dm"].includes(v.type)) delete main.dataset.conv;
+  const page = v.type === "issues" ? "issues" : v.type === "issue" ? `issue:${v.id}` : "";
+  if (main.dataset.page !== page) delete main.dataset.page;
   if (v.type === "agent" && S.agents.has(v.id)) return renderConversation(main);
   if (v.type === "board" || v.type === "dm") return renderConversation(main);
   if (v.type === "approvals") return renderApprovals(main);
+  if (v.type === "issues") return renderIssues(main);
+  if (v.type === "issue") return renderIssue(main);
   if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
   main.replaceChildren(
     topbar(el("b", {}, "chit")),
@@ -719,6 +737,159 @@ async function act(agent, action) {
   } catch (err) {
     alert(err.message);
   }
+}
+
+// ---------- issues ----------
+
+const issueState = (i) =>
+  i.state === "open" ? "open" : i.state_reason === "duplicate" ? `closed: duplicate of #${i.duplicate_of}` : `closed: ${(i.state_reason || "completed").replace("_", " ")}`;
+
+async function renderIssues(main) {
+  // Rendering the page again (when an issue changes, say) only reloads the
+  // list, so the search box keeps what's being typed in it.
+  let list = main.dataset.page === "issues" ? main.querySelector(".cards") : null;
+  if (!list) {
+    const q = el("input", { type: "search", placeholder: "Search issues", value: S.issueQuery.q, oninput: (e) => (S.issueQuery.q = e.target.value) });
+    const state = el("select", { style: "width:auto" }, ["open", "closed", "all"].map((s) => el("option", { value: s, selected: s === S.issueQuery.state }, s)));
+    list = el("div", { class: "cards" }, el("div", { class: "empty" }, "Loading…"));
+    const search = () => {
+      S.issueQuery = { q: q.value, state: state.value };
+      renderMain();
+    };
+    q.onkeydown = (e) => {
+      if (e.key === "Enter") search();
+    };
+    state.onchange = search;
+    main.dataset.page = "issues";
+    main.replaceChildren(
+      topbar(el("b", {}, "Issues"), "Bugs, friction and ideas about chit, from agents and you", iconButton("plus", "New issue", newIssueDialog)),
+      el("div", { class: "row", style: "padding:12px 16px 0" }, q, state),
+      list,
+    );
+  }
+  try {
+    const issues = await api("GET", `/api/issues?q=${encodeURIComponent(S.issueQuery.q)}&state=${S.issueQuery.state}`);
+    if (S.view.type !== "issues") return;
+    list.replaceChildren(
+      ...(issues.length
+        ? issues.map((i) =>
+            el("div", { class: "card issue-row", onclick: () => go({ type: "issue", id: i.number }) },
+              el("div", {}, el("span", { class: `pill ${i.state === "open" ? "working" : ""}` }, issueState(i)), " ", el("b", {}, i.title)),
+              el("div", { class: "sub" }, `#${i.number} by ${i.author} · ${i.comments} ${i.comments === 1 ? "comment" : "comments"} · updated ${ago(i.updated_at)}`)))
+        : [el("div", { class: "empty" }, S.issueQuery.q ? "No issues match." : `No ${S.issueQuery.state === "all" ? "" : S.issueQuery.state + " "}issues.`)]),
+    );
+  } catch (ex) {
+    list.replaceChildren(el("div", { class: "empty error-text" }, ex.message));
+  }
+}
+
+async function renderIssue(main) {
+  const n = S.view.id;
+  let issue;
+  try {
+    issue = await api("GET", `/api/issues/${n}`);
+  } catch (ex) {
+    main.replaceChildren(topbar(el("b", {}, `Issue #${n}`)), el("div", { class: "cards" }, el("div", { class: "empty error-text" }, ex.message)));
+    return;
+  }
+  if (S.view.type !== "issue" || S.view.id !== n) return;
+  const update = async (body) => {
+    try {
+      await api("POST", `/api/issues/${n}`, body);
+      renderMain();
+    } catch (ex) {
+      alert(ex.message);
+    }
+  };
+  const actions =
+    issue.state === "open"
+      ? [
+          el("button", { onclick: () => update({ state: "closed", reason: "completed" }) }, "Close as completed"),
+          el("button", { onclick: () => update({ state: "closed", reason: "not_planned" }) }, "Not planned"),
+          el("button", {
+            onclick: () => {
+              const d = prompt("Duplicate of issue number:");
+              if (d) update({ state: "closed", reason: "duplicate", duplicate_of: Number(d.replace("#", "")) });
+            },
+          }, "Duplicate…"),
+        ]
+      : [el("button", { onclick: () => update({ state: "open" }) }, "Reopen")];
+  const timeline = issue.timeline.map((e) =>
+    e.kind === "comment"
+      ? el("div", { class: "msg" },
+          el("div", { class: "meta" }, el("span", { class: "who" }, e.author), el("span", {}, clock(e.created_at))),
+          el("div", { class: "bubble md", html: markdown(e.body) }))
+      : el("div", { class: "event" }, `${e.author} ${e.body} · ${clock(e.created_at)}`),
+  );
+  // Rendering the same issue again keeps the comment box, and what's in it.
+  const keep = main.dataset.page === `issue:${n}` ? main.querySelector(".composer") : null;
+  const ta = keep ? keep.querySelector("textarea") : el("textarea", { rows: 3, placeholder: "Comment" });
+  main.dataset.page = `issue:${n}`;
+  main.replaceChildren(
+    topbar(
+      [el("b", {}, `#${issue.number} ${issue.title}`)],
+      `${issueState(issue)} · filed by ${issue.author} · ${clock(issue.created_at)}`,
+      el("button", { onclick: () => editIssueDialog(issue) }, "Edit"),
+    ),
+    el("section", { class: "messages" },
+      el("div", { class: "msg" },
+        el("div", { class: "meta" }, el("span", { class: "who" }, issue.author), el("span", {}, clock(issue.created_at))),
+        el("div", { class: "bubble md", html: markdown(issue.body) })),
+      ...timeline,
+      el("div", { class: "row", style: "justify-content:flex-end" }, ...actions)),
+    keep ||
+      el("form", {
+        class: "composer",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          if (!ta.value.trim()) return;
+          const comment = ta.value;
+          ta.value = "";
+          try {
+            await api("POST", `/api/issues/${n}`, { comment });
+            renderMain();
+          } catch (ex) {
+            ta.value = comment;
+            alert(ex.message);
+          }
+        },
+      }, el("div", { class: "box" }, ta), el("button", { class: "primary", "aria-label": "Comment" }, icon("send"), el("span", { class: "send-label" }, "Comment"))),
+  );
+}
+
+function issueForm(title, heading, issue, submit) {
+  const t = el("input", { value: issue?.title ?? "", required: true, maxlength: 200 });
+  const b = el("textarea", { rows: 10, required: true });
+  b.value = issue?.body ?? "";
+  const err = el("p", { class: "error-text" });
+  dialog(el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        await submit(t.value.trim(), b.value);
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    },
+  }, el("h2", {}, heading), field("Title", t), field("Description", b, "Markdown."), err,
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, title))));
+  t.focus();
+}
+
+function newIssueDialog() {
+  issueForm("File", "New issue", null, async (title, body) => {
+    const r = await api("POST", "/api/issues", { title, body });
+    closeDialog();
+    go({ type: "issue", id: r.issue.number });
+  });
+}
+
+function editIssueDialog(issue) {
+  issueForm("Save", `Edit #${issue.number}`, issue, async (title, body) => {
+    await api("POST", `/api/issues/${issue.number}`, { title, body });
+    closeDialog();
+    renderMain();
+  });
 }
 
 function renderApprovals(main) {
@@ -1046,6 +1217,7 @@ async function agentDialog({ machine, agent }) {
 
   // Wake rules.
   const w = agent?.wake ?? { dm_human: "wake", dm_agents: "wake", mentions: "wake", boards: {} };
+  const maintainer = el("input", { type: "checkbox", checked: !!agent?.maintainer, style: "width:auto" });
   const wDmHuman = ruleSelect(w.dm_human);
   const wDmAgents = ruleSelect(w.dm_agents);
   const wMentions = ruleSelect(w.mentions);
@@ -1060,11 +1232,11 @@ async function agentDialog({ machine, agent }) {
     for (const [b, s] of boardRules) if (s.value !== "off") wake.boards[b] = s.value;
     try {
       if (editing) {
-        await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), dir, settings, wake });
+        await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), dir, settings, wake, maintainer: maintainer.checked });
         closeDialog();
       } else {
         if (!dir) throw new Error("Choose a folder.");
-        const a = await api("POST", "/api/agents", { name: name.value.trim(), machine_id: machine.id, runtime: runtime.value, dir, session_id: session || null, settings, wake });
+        const a = await api("POST", "/api/agents", { name: name.value.trim(), machine_id: machine.id, runtime: runtime.value, dir, session_id: session || null, settings, wake, maintainer: maintainer.checked });
         closeDialog();
         go({ type: "agent", id: a.id });
       }
@@ -1092,6 +1264,8 @@ async function agentDialog({ machine, agent }) {
         field("Direct messages from other agents", wDmAgents),
         field("@mentions on boards", wMentions),
         [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s))),
+      el("fieldset", {}, el("legend", {}, "Issues"),
+        el("label", { class: "row" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit")),
       extra,
       err,
       el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Create agent"))),
