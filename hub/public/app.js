@@ -687,6 +687,7 @@ function renderConversation(main) {
   const old = main.querySelector(":scope > .topbar");
   if (main.dataset.conv === conv && old && document.getElementById("messages")) {
     old.replaceWith(header);
+    if (v.type === "agent") refreshControls(main, S.agents.get(v.id));
     renderMessages(true);
     return;
   }
@@ -704,6 +705,65 @@ function rebuildComposer() {
   const main = document.getElementById("main");
   if (main) delete main.dataset.conv;
   renderMain();
+}
+
+// agentControls are the agent's model and effort, under the composer, as its
+// runtime declares them. Changing one saves it as the settings dialog does:
+// at once if the runtime can change it live, otherwise from the next turn.
+function agentControls(a) {
+  const rt = (S.machines.get(a.machine_id)?.info?.runtimes ?? []).find((r) => r.name === a.runtime);
+  const decls = ["model", "effort"].map((k) => rt?.settings?.find((s) => s.key === k && s.type === "select")).filter(Boolean);
+  if (!decls.length) return null;
+  const OTHER = "\u0000other";
+  const box = el("div", { class: "controls", "data-key": JSON.stringify([decls, a.settings?.model, a.settings?.effort, a.model]) });
+  for (const s of decls) {
+    const value = a.settings?.[s.key] ?? "";
+    const options = [...s.options];
+    if (value && !options.includes(value)) options.push(value);
+    const label = s.key === "model"
+      ? (o) => o || (a.model ? `default (${a.model})` : "default model")
+      : (o) => `${o || "default"} effort`;
+    const sel = el("select", {
+      "aria-label": s.label,
+      title: s.label,
+      onchange: async () => {
+        let next = sel.value;
+        if (next === OTHER) {
+          next = (prompt(`${s.label}:`, value) ?? "").trim();
+          if (!next) return void (sel.value = value);
+        }
+        sel.disabled = true;
+        try {
+          // The hub replaces all the settings, so send the others unchanged.
+          await api("PATCH", `/api/agents/${a.id}`, { settings: { ...(S.agents.get(a.id)?.settings ?? {}), [s.key]: next } });
+        } catch (err) {
+          sel.value = value;
+          alert(err.message);
+        }
+        sel.disabled = false;
+      },
+    },
+      options.map((o) => el("option", { value: o, selected: o === value }, label(o))),
+      s.custom ? el("option", { value: OTHER }, "Other…") : null);
+    box.append(sel);
+  }
+  return box;
+}
+
+// refreshControls updates the composer's model and effort when the agent's
+// settings or runtime change, and leaves them alone otherwise, so an open
+// menu stays open.
+function refreshControls(main, a) {
+  const box = main.querySelector(".composer .box");
+  if (!box || !a) return;
+  const old = box.querySelector(".controls");
+  const fresh = agentControls(a);
+  if ((old?.dataset.key ?? "") === (fresh?.dataset.key ?? "")) return;
+  const focused = old?.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
+  if (old && fresh) old.replaceWith(fresh);
+  else if (old) old.remove();
+  else box.append(fresh);
+  if (focused) [...(fresh?.querySelectorAll("select") ?? [])].find((s) => s.getAttribute("aria-label") === focused)?.focus();
 }
 
 function growTextarea(ta) {
@@ -755,7 +815,8 @@ function composerFor(conv) {
     },
     el("div", { class: "box" },
       S.replyTo ? el("div", { class: "replying" }, `Replying to #${S.replyTo} `, el("button", { type: "button", class: "link", onclick: () => { S.replyTo = null; rebuildComposer(); } }, "cancel")) : null,
-      ta),
+      ta,
+      S.view.type === "agent" && S.agents.has(S.view.id) ? agentControls(S.agents.get(S.view.id)) : null),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
   );
   requestAnimationFrame(() => growTextarea(ta));
