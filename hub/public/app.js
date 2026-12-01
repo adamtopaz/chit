@@ -149,6 +149,7 @@ const ICONS = {
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
 };
 
 function icon(name) {
@@ -504,11 +505,46 @@ function go(view) {
 
 // ---------- rendering ----------
 
+// On phones the sidebar is a drawer, opened over the page. On bigger screens
+// it sits beside the page, and can be hidden; this device remembers that.
+const PHONE = matchMedia("(max-width: 800px), (pointer: coarse) and (max-height: 520px)");
+
+function toggleSidebar() {
+  const layout = document.querySelector(".layout");
+  if (PHONE.matches) return layout.classList.toggle("nav-open");
+  const hidden = layout.classList.toggle("side-collapsed");
+  localStorage.setItem("chit-sidebar", hidden ? "hidden" : "shown");
+}
+
+// Crossing between the two layouts (turning a tablet, resizing a window)
+// closes the drawer, and the header's button changes to match.
+PHONE.addEventListener("change", () => {
+  const layout = document.querySelector(".layout");
+  if (!layout) return;
+  layout.classList.remove("nav-open");
+  const b = document.querySelector(".topbar .menu");
+  if (b) b.replaceWith(menuButton());
+});
+
+function menuButton() {
+  const label = PHONE.matches ? "Menu" : "Show the sidebar";
+  return el("button", { class: "menu icon", "aria-label": label, title: PHONE.matches ? label : `${label} (Ctrl+\\)`, onclick: toggleSidebar }, icon(PHONE.matches ? "menu" : "sidebar"));
+}
+
+// Ctrl+\ (⌘\ on a Mac) shows or hides the sidebar.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "\\" && (e.ctrlKey || e.metaKey) && !e.altKey && document.querySelector(".layout")) {
+    e.preventDefault();
+    toggleSidebar();
+  }
+});
+
 function render() {
   if (!document.querySelector(".layout")) {
     const closeNav = () => document.querySelector(".layout").classList.remove("nav-open");
+    const hidden = localStorage.getItem("chit-sidebar") === "hidden";
     document.getElementById("app").replaceChildren(
-      el("div", { class: "layout" },
+      el("div", { class: `layout ${hidden ? "side-collapsed" : ""}` },
         el("aside", { class: "sidebar", id: "sidebar" }),
         el("div", { class: "scrim", onclick: closeNav }),
         el("main", { class: "main", id: "main" })),
@@ -588,7 +624,9 @@ function renderSidebar() {
   const v = S.view;
   const item = (cls, active, onclick, ...kids) => el("div", { class: `item ${cls} ${active ? "active" : ""}`, onclick }, ...kids);
   const badge = (conv) => (S.unread.get(conv) ? el("span", { class: "badge" }, S.unread.get(conv)) : null);
-  const kids = [el("h1", { title: "Home", onclick: () => go({ type: "home" }) }, "chit", S.hub.version ? el("span", { class: "vtag", title: "The hub's version of chit" }, S.hub.version) : null)];
+  const kids = [el("div", { class: "side-head" },
+    el("h1", { title: "Home", onclick: () => go({ type: "home" }) }, "chit", S.hub.version ? el("span", { class: "vtag", title: "The hub's version of chit" }, S.hub.version) : null),
+    el("button", { class: "link hide-side", title: "Hide the sidebar (Ctrl+\\)", "aria-label": "Hide the sidebar", onclick: toggleSidebar }, icon("sidebar")))];
 
   // Home: what needs you, recent conversations, and every agent and machine.
   const unread = [...S.unread.values()].reduce((n, c) => n + c, 0);
@@ -675,7 +713,7 @@ function renderSidebar() {
 
 function topbar(title, sub, ...actions) {
   return el("header", { class: "topbar" },
-    el("button", { class: "menu icon", "aria-label": "Menu", onclick: () => document.querySelector(".layout").classList.toggle("nav-open") }, icon("menu")),
+    menuButton(),
     el("div", { class: "title" }, el("div", { class: "name" }, title), sub ? el("div", { class: "sub" }, sub) : null),
     el("div", { class: "actions" }, ...actions));
 }

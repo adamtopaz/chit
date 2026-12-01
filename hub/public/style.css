@@ -43,7 +43,14 @@ a { color: var(--accent); }
 .sidebar { width: 280px; flex: none; background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain;
   padding: calc(12px + var(--safe-t)) 8px calc(12px + var(--safe-b)) calc(8px + var(--safe-l));
   display: flex; flex-direction: column; gap: 2px; }
-.sidebar h1 { font-size: 18px; margin: 4px 8px 8px; cursor: pointer; }
+.side-head { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 8px 8px; }
+.sidebar h1 { font-size: 18px; margin: 0; cursor: pointer; }
+.hide-side { display: flex; padding: 4px; }
+/* Hidden on bigger screens: the sidebar slides away, and the page's header
+   gets a button to bring it back. */
+.sidebar { transition: margin-left .2s ease, visibility 0s; }
+.layout.side-collapsed .sidebar { margin-left: -280px; visibility: hidden; transition: margin-left .2s ease, visibility 0s .2s; }
+.layout.side-collapsed .menu { display: inline-flex; }
 .sidebar h2 { display: flex; justify-content: space-between; align-items: center; font-size: 12px; text-transform: uppercase;
   letter-spacing: .05em; color: var(--muted); margin: 14px 8px 4px; }
 .item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; min-height: 36px; }
@@ -331,6 +338,8 @@ details.section .section-body { padding-top: 12px; }
     width: min(84vw, 320px); visibility: hidden; }
   .layout.nav-open .sidebar { transform: none; visibility: visible; box-shadow: 0 0 40px rgb(0 0 0 / .4); }
   .layout.nav-open .scrim { display: block; position: fixed; inset: 0; z-index: 5; background: rgb(0 0 0 / .35); }
+  .layout.side-collapsed .sidebar { margin-left: 0; transition: transform .2s ease; }
+  .hide-side { display: none; }
   .item { min-height: 42px; }
   .menu { display: inline-flex; }
   .topbar { gap: 8px; padding-left: calc(8px + var(--safe-l)); padding-right: calc(8px + var(--safe-r)); }
