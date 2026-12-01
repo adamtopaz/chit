@@ -141,6 +141,7 @@ const ICONS = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   send: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  chevron: '<path d="M9 6l6 6-6 6"/>',
 };
 
 function icon(name) {
@@ -520,6 +521,23 @@ function versionTag(m) {
   return el("span", { class: `vtag ${mv.state}`, title }, mv.state === "current" ? mv.text : `${mv.text} ↑`);
 }
 
+// ---------- collapsed machines ----------
+
+// The machines whose agents the sidebar hides, remembered on this device.
+const collapsed = new Set((() => {
+  try {
+    return JSON.parse(localStorage.getItem("chit-collapsed") ?? "[]");
+  } catch {
+    return [];
+  }
+})());
+
+function toggleCollapsed(id) {
+  if (!collapsed.delete(id)) collapsed.add(id);
+  localStorage.setItem("chit-collapsed", JSON.stringify([...collapsed]));
+  renderSidebar();
+}
+
 function renderSidebar() {
   const side = document.getElementById("sidebar");
   if (!side) return;
@@ -538,14 +556,31 @@ function renderSidebar() {
   kids.push(el("h2", {}, "Machines", el("button", { class: "link", title: "Add a machine", onclick: newMachineDialog }, "+")));
   if (!S.machines.size) kids.push(el("div", { class: "item sub" }, "Add a machine to run agents on."));
   for (const m of S.machines.values()) {
+    const agents = [...S.agents.values()].filter((a) => a.machine_id === m.id);
+    const folded = collapsed.has(m.id);
+    // A collapsed machine still shows the agent that's open and those that
+    // want attention: unread messages or an approval.
+    const shown = folded
+      ? agents.filter((a) => (v.type === "agent" && v.id === a.id) || S.unread.get(`agent:${a.id}`) || agentStatus(a) === "approval")
+      : agents;
+    const n = agents.length;
     kids.push(
-      item("", v.type === "machine" && v.id === m.id, () => go({ type: "machine", id: m.id }),
+      item("machine", v.type === "machine" && v.id === m.id, () => go({ type: "machine", id: m.id }),
+        el("button", {
+          class: `link fold ${folded ? "" : "open"}`,
+          style: n ? "" : "visibility:hidden",
+          title: folded ? `Show ${n} agent${n === 1 ? "" : "s"}` : "Hide agents",
+          "aria-label": folded ? `Show ${m.name}'s agents` : `Hide ${m.name}'s agents`,
+          "aria-expanded": String(!folded),
+          onclick: (e) => { e.stopPropagation(); toggleCollapsed(m.id); },
+        }, icon("chevron")),
         el("span", { class: `dot ${m.online ? "online" : "offline"}` }),
         el("span", { class: "name" }, m.name),
+        folded && n > shown.length ? el("span", { class: "count", title: `${n - shown.length} more agent${n - shown.length === 1 ? "" : "s"}, hidden` }, n - shown.length) : null,
         versionTag(m),
         el("button", { class: "link", title: "New agent", onclick: (e) => { e.stopPropagation(); agentDialog({ machine: m }); } }, "+")),
     );
-    for (const a of [...S.agents.values()].filter((a) => a.machine_id === m.id)) {
+    for (const a of shown) {
       const st = agentStatus(a);
       kids.push(
         item("agent", v.type === "agent" && v.id === a.id, () => go({ type: "agent", id: a.id }),
