@@ -162,7 +162,7 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .md blockquote { border-left: 3px solid var(--line); padding: 0 0 0 .8em; color: var(--muted); }
 .md hr { border: none; border-top: 1px solid var(--line); margin: .9em 0; }
 .md :not(pre) > code { background: var(--code-bg); padding: .1em .35em; border-radius: 5px; overflow-wrap: anywhere; }
-.md pre { background: var(--code-bg); border: 1px solid var(--line); padding: 10px 12px; border-radius: 8px; overflow-x: auto; line-height: 1.45; }
+.md pre { background: var(--code-bg); border: 1px solid var(--line); padding: 10px 12px; border-radius: 8px; overflow-x: auto; line-height: 1.45; tab-size: 4; }
 .md pre code { font-size: 12.5px; white-space: pre; }
 .md table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: .94em; }
 .md th, .md td { border: 1px solid var(--line); padding: 4px 9px; text-align: left; vertical-align: top; }
@@ -195,9 +195,37 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
   appearance: none; font-size: 16px; }
 .composer button.primary { height: 42px; min-width: 42px; }
 
+/* Pages of cards (home, machines, issues, approvals): a centred column. */
 .cards { flex: 1; min-height: 0; padding: 16px calc(16px + var(--safe-r)) calc(16px + var(--safe-b)) 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; min-width: 0; }
+.cards > * { width: 100%; max-width: 880px; margin-left: auto; margin-right: auto; flex: none; }
+.cards > .empty { flex: initial; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
 .card h3 { margin: 0 0 6px; font-size: 15px; }
+.card p { margin: 6px 0; }
+.card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.card-head h3 { margin: 0; flex: 1; min-width: 0; }
+.card.attention { border-color: color-mix(in srgb, var(--approval) 55%, var(--line)); }
+.card.welcome ol { padding-left: 1.3em; margin: 8px 0 14px; }
+.sub { color: var(--muted); font-size: 13px; }
+.sub.warn { color: var(--approval); font-weight: 600; }
+/* Rows of agents or machines, each opening its page. */
+.rows { display: flex; flex-direction: column; margin: 0 -8px; }
+.row-item { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 8px; cursor: pointer; min-width: 0; min-height: 40px; }
+.row-item:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.row-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-item .sub { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.row-item .when { min-width: 64px; text-align: right; }
+.row-item .name { min-width: 72px; }
+.row-item > .sub:not(.machine), .row-item > .pill, .row-item > .vtag { flex: none; }
+.row-item .machine { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 560px) {
+  .row-item .machine { display: none; }
+  .row-item .when { min-width: 0; }
+}
+.row-item .vtag { margin: 0; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 4px 0 0; }
+.kv dt { color: var(--muted); font-size: 13px; padding-top: 1px; }
+.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .card pre { background: var(--code-bg); padding: 8px; border-radius: 6px; overflow-x: auto; max-height: 40vh; }
 /* Approval cards: in an agent's conversation and on the approvals page. */
 .ap-list { display: flex; flex-direction: column; gap: 12px; }
@@ -228,7 +256,15 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .issue-head .pill { margin-top: 4px; }
 .stack { display: flex; flex-direction: column; gap: 6px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.issue-row { cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.issue-row { cursor: pointer; display: flex; flex-direction: column; gap: 6px; }
+.issue-row .title { overflow-wrap: anywhere; }
+.issue-row .meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+/* A button that opens the browser's own menu, laid invisibly over it. */
+.menu-button { position: relative; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); background: var(--panel);
+  border-radius: 8px; padding: 6px 10px 6px 12px; cursor: pointer; }
+.menu-button svg.i { width: 15px; height: 15px; opacity: .7; }
+.menu-button select { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; padding: 0; border: 0; appearance: none; font-size: 16px; }
+.menu-button:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .issue-row:hover { border-color: var(--accent); }
 .row > input, .row > select { flex: 1; min-width: 140px; }
 
@@ -241,9 +277,15 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .field > label { font-size: 13px; font-weight: 600; }
 .field .help { font-size: 12px; color: var(--muted); }
 .buttons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }
+/* A dialog's own buttons stay in reach at its bottom, however long it is. */
+.dialog > .buttons:last-child, .dialog > form > .buttons:last-child {
+  position: sticky; bottom: 0; z-index: 1; margin: 16px -18px 0; background: var(--panel); border-top: 1px solid var(--line); padding: 12px 18px; }
+.dialog:has(> form > .buttons:last-child, > .buttons:last-child) { padding-bottom: 0; }
 .error-text { color: var(--error); font-size: 13px; white-space: pre-wrap; }
 .browser { border: 1px solid var(--line); border-radius: 8px; max-height: 240px; overflow-y: auto; overscroll-behavior: contain; }
-.browser .entry { padding: 8px 10px; cursor: pointer; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.browser .entry { padding: 8px 10px; cursor: pointer; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; min-width: 0; }
+.browser .entry > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.browser .entry > svg.i { width: 16px; height: 16px; color: var(--muted); }
 .browser .entry:last-child { border-bottom: none; }
 .browser .entry:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .path { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
@@ -254,10 +296,31 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .session .recent { font-size: 12px; color: var(--muted); }
 .session.taken { opacity: .5; cursor: default; }
 .secret { font-family: var(--mono); font-size: 13px; background: var(--code-bg); padding: 10px; border-radius: 8px; overflow-wrap: anywhere; user-select: all; }
-fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 12px; padding: 10px 12px; min-width: 0; }
-legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
-.login { max-width: 360px; margin: 18vh auto 0; padding: 24px; background: var(--panel); border-radius: 14px; border: 1px solid var(--line); }
-.login-wrap { position: fixed; inset: 0; overflow-y: auto; padding: var(--safe-t) 16px var(--safe-b); }
+/* Dialog sections: a small heading, then the fields; some fold away. */
+fieldset { border: none; border-top: 1px solid var(--line); margin: 0; padding: 14px 0 6px; min-width: 0; }
+legend, .section .legend { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 0; }
+fieldset > legend { float: left; width: 100%; margin-bottom: 10px; }
+fieldset > legend + * { clear: both; }
+details.section { border-top: 1px solid var(--line); padding: 12px 0; }
+details.section > summary { cursor: pointer; list-style: none; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+details.section > summary::-webkit-details-marker { display: none; }
+details.section > summary::after { content: "▸"; margin-left: auto; color: var(--muted); font-size: 12px; transition: transform .12s; }
+details.section[open] > summary::after { transform: rotate(90deg); }
+details.section > summary .legend { white-space: nowrap; }
+details.section > summary .sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+details.section .section-body { padding-top: 12px; }
+.check { display: flex; gap: 10px; align-items: flex-start; }
+.check input { width: auto; margin-top: 4px; }
+.danger-zone { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--line); padding: 14px 0 4px; }
+.danger-zone > div { flex: 1 1 200px; min-width: 0; }
+.dialog-sub { margin: -8px 0 14px; }
+.login { width: 100%; max-width: 360px; margin: auto; padding: 28px 24px 24px; background: var(--panel); border-radius: 16px; border: 1px solid var(--line);
+  box-shadow: 0 8px 30px rgb(0 0 0 / .06); }
+.login h2 { margin: 6px 0 2px; text-align: center; }
+.login-icon { display: block; width: 48px; height: 48px; margin: 0 auto; }
+.login-sub { text-align: center; margin: 0 0 18px; font-size: 13px; color: var(--muted); }
+.login .buttons button { min-width: 96px; }
+.login-wrap { position: fixed; inset: 0; overflow-y: auto; padding: calc(16px + var(--safe-t)) 16px calc(16px + var(--safe-b)); display: flex; }
 
 /* Phones, in portrait or landscape. */
 @media (max-width: 800px), (pointer: coarse) and (max-height: 520px) {
@@ -283,9 +346,8 @@ legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
   .dialog { width: 100%; max-height: calc(var(--vv-height, 100dvh) - var(--safe-t) - 10px); border-radius: 16px 16px 0 0;
     padding: 18px calc(16px + var(--safe-r)) 0 calc(16px + var(--safe-l)); }
   .dialog:not(:has(> form > .buttons:last-child, > .buttons:last-child)) { padding-bottom: calc(16px + var(--safe-b)); }
-  /* The dialog's own buttons stay in reach at the bottom of the sheet. */
   .dialog > .buttons:last-child, .dialog > form > .buttons:last-child {
-    position: sticky; bottom: 0; z-index: 1; margin: 16px -16px 0; background: var(--panel); border-top: 1px solid var(--line);
+    margin: 16px calc(-16px - var(--safe-r)) 0 calc(-16px - var(--safe-l));
     padding: 10px calc(16px + var(--safe-r)) calc(10px + var(--safe-b)) calc(16px + var(--safe-l)); }
 }
 /* Phones zoom into inputs whose text is smaller than 16px. */
@@ -293,6 +355,8 @@ legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
   input, select, textarea { font-size: 16px; }
   button.link { min-height: 36px; min-width: 36px; padding: 6px 8px; }
   button.fold { min-height: 36px; min-width: 32px; justify-content: center; }
+  button.pill { padding: 4px 10px; }
+  .msg .quote { padding-top: 5px; padding-bottom: 5px; }
   .sidebar h2 { margin-top: 8px; margin-bottom: 0; }
   .chip { font-size: 13px; padding: 6px 9px 6px 12px; }
 }

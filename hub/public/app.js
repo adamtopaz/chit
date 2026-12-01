@@ -145,6 +145,9 @@ const ICONS = {
   down: '<path d="M6 9l6 6 6-6"/>',
   alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
 };
 
 function icon(name) {
@@ -179,7 +182,8 @@ function ago(t) {
   if (d < 60) return "just now";
   if (d < 3600) return `${Math.floor(d / 60)}m ago`;
   if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
-  return new Date(t).toLocaleDateString();
+  const date = new Date(t);
+  return date.toLocaleDateString([], { month: "short", day: "numeric", ...(date.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}) });
 }
 
 const clock = (t) => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -297,6 +301,7 @@ async function renderLogin(error) {
     // The hub uses Cloudflare Access: there's nothing to type here.
     document.getElementById("app").replaceChildren(el("div", { class: "login-wrap" },
       el("div", { class: "login" },
+        el("img", { class: "login-icon", src: "/icon.svg", alt: "" }),
         el("h2", {}, "chit"),
         el("p", {}, "You aren't signed in through Cloudflare Access, or your account isn't allowed in."),
         el("div", { class: "buttons" },
@@ -344,10 +349,13 @@ async function renderLogin(error) {
           }
         },
       },
+      el("img", { class: "login-icon", src: "/icon.svg", alt: "" }),
       el("h2", {}, "chit"),
+      el("p", { class: "sub login-sub" }, "One place to talk to all your coding agents."),
       passkeyButton,
       passkeyButton ? el("p", { class: "sub", style: "text-align:center;margin:14px 0 6px" }, "or use your token") : null,
-      el("div", { class: "field" }, el("label", { for: "token" }, "Hub token"), el("input", { id: "token", name: "token", type: "password", autocomplete: "current-password", required: !passkeyButton })),
+      el("div", { class: "field" }, el("label", { for: "token" }, "Hub token"), el("input", { id: "token", name: "token", type: "password", autocomplete: "current-password", required: !passkeyButton }),
+        el("div", { class: "help" }, "The ADMIN_TOKEN this hub was deployed with.")),
       error ? el("p", { class: "error-text" }, error) : null,
       el("div", { class: "buttons" }, el("button", { class: passkeyButton ? "" : "primary" }, "Log in")),
     )),
@@ -674,14 +682,82 @@ function renderMain() {
   if (v.type === "issues") return renderIssues(main);
   if (v.type === "issue") return renderIssue(main);
   if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
+  renderHome(main);
+}
+
+// ---------- home ----------
+
+// The order agents are listed in: those that need you, then those at work,
+// then the rest.
+const STATUS_RANK = { approval: 0, error: 1, throttled: 2, working: 3, starting: 3, background: 4, idle: 5, stopped: 6, offline: 7 };
+
+function agentRow(a, withMachine = true) {
+  const st = agentStatus(a);
+  const m = S.machines.get(a.machine_id);
+  return el("div", { class: "row-item", onclick: () => go({ type: "agent", id: a.id }) },
+    el("span", { class: `dot ${st}` }),
+    el("span", { class: "name" }, a.name),
+    withMachine ? el("span", { class: "sub machine" }, m?.name ?? "") : null,
+    el("span", { class: `pill ${st}` }, st),
+    el("span", { class: "sub when" }, a.last_active ? ago(a.last_active) : ""));
+}
+
+function machineRow(m) {
+  const n = [...S.agents.values()].filter((a) => a.machine_id === m.id).length;
+  return el("div", { class: "row-item", onclick: () => go({ type: "machine", id: m.id }) },
+    el("span", { class: `dot ${m.online ? "online" : "offline"}` }),
+    el("span", { class: "name" }, m.name),
+    versionTag(m),
+    el("span", { class: "sub" }, `${n} agent${n === 1 ? "" : "s"}`),
+    el("span", { class: "sub when" }, m.online ? "online" : m.last_seen ? `seen ${ago(m.last_seen)}` : "never connected"));
+}
+
+function renderHome(main) {
+  const agents = [...S.agents.values()].sort((a, b) =>
+    (STATUS_RANK[agentStatus(a)] ?? 9) - (STATUS_RANK[agentStatus(b)] ?? 9) || (b.last_active ?? 0) - (a.last_active ?? 0));
+  const machines = [...S.machines.values()];
+  const needUpdate = machines.filter((m) => ["outdated", "incompatible"].includes(machineVersion(m).state));
+  const busy = agents.filter((a) => ["working", "starting", "background"].includes(agentStatus(a))).length;
+  const cards = [];
+  if (!machines.length) {
+    cards.push(el("div", { class: "card welcome" },
+      el("h3", {}, "Welcome to chit"),
+      el("p", {}, "chit runs your coding agents on your machines and lets you talk to all of them from here."),
+      el("ol", {},
+        el("li", {}, "Add a machine, which gives you a join code."),
+        el("li", {}, "On that machine, run chit host and paste the code."),
+        el("li", {}, "Add agents to it, and talk to them here.")),
+      el("button", { class: "primary", onclick: newMachineDialog }, icon("plus"), "Add a machine")));
+  }
+  if (S.approvals.size) {
+    const aps = [...S.approvals.values()].sort(byTime);
+    cards.push(el("div", { class: "card attention" },
+      el("div", { class: "card-head" }, el("h3", {}, `${aps.length} waiting for your approval`),
+        el("button", { class: "primary", onclick: () => go({ type: "approvals" }) }, "Review")),
+      el("div", { class: "rows" }, aps.slice(0, 5).map((ap) =>
+        el("div", { class: "row-item", onclick: () => go({ type: "agent", id: ap.agent_id }) },
+          el("span", { class: "dot approval" }),
+          el("span", { class: "name" }, el("b", {}, ap.agent_name), ` wants to use ${ap.tool}`),
+          el("span", { class: "sub when" }, ago(ap.created_at)))))));
+  }
+  if (agents.length) {
+    cards.push(el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Agents"), el("span", { class: "sub" }, busy ? `${busy} at work` : "all quiet")),
+      el("div", { class: "rows" }, agents.map((a) => agentRow(a)))));
+  } else if (machines.length) {
+    cards.push(el("div", { class: "card" }, el("h3", {}, "Agents"),
+      el("p", { class: "sub" }, "No agents yet. Add one with + next to a machine in the sidebar, or from a machine's page.")));
+  }
+  if (machines.length) {
+    cards.push(el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Machines"),
+        needUpdate.length ? el("span", { class: "sub warn" }, `${needUpdate.length} need${needUpdate.length === 1 ? "s" : ""} an update`) : null),
+      el("div", { class: "rows" }, machines.map(machineRow))));
+  }
+  const online = machines.filter((m) => m.online).length;
   main.replaceChildren(
-    topbar(el("b", {}, "chit")),
-    el("div", { class: "messages" },
-      el("div", { class: "empty" },
-        S.machines.size
-          ? "Choose an agent or a board, or add an agent with + next to a machine."
-          : "Start by adding a machine with + next to Machines, then run chit host on it.")),
-  );
+    topbar(el("b", {}, "Home"), machines.length ? `${agents.length} agent${agents.length === 1 ? "" : "s"} on ${online} of ${machines.length} machine${machines.length === 1 ? "" : "s"} online` : "Let's get you set up"),
+    el("div", { class: "cards" }, ...cards));
 }
 
 function renderConversation(main) {
@@ -1101,8 +1177,9 @@ async function renderIssues(main) {
       ...(issues.length
         ? issues.map((i) =>
             el("div", { class: "card issue-row", onclick: () => go({ type: "issue", id: i.number }) },
-              el("div", {}, el("span", { class: `pill ${i.state === "open" ? "working" : ""}` }, issueState(i)), " ", el("b", {}, i.title)),
-              el("div", { class: "sub" }, `#${i.number} by ${i.author} · ${i.comments} ${i.comments === 1 ? "comment" : "comments"} · updated ${ago(i.updated_at)}`)))
+              el("b", { class: "title" }, i.title),
+              el("div", { class: "sub meta" }, el("span", { class: `pill ${i.state === "open" ? "working" : ""}` }, issueState(i)),
+                `#${i.number} by ${i.author} · ${i.comments} ${i.comments === 1 ? "comment" : "comments"} · updated ${ago(i.updated_at)}`)))
         : [el("div", { class: "empty" }, S.issueQuery.q ? "No issues match." : `No ${S.issueQuery.state === "all" ? "" : S.issueQuery.state + " "}issues.`)]),
     );
   } catch (ex) {
@@ -1128,19 +1205,26 @@ async function renderIssue(main) {
       alert(ex.message);
     }
   };
-  const actions =
-    issue.state === "open"
-      ? [
-          el("button", { onclick: () => update({ state: "closed", reason: "completed" }) }, "Close as completed"),
-          el("button", { onclick: () => update({ state: "closed", reason: "not_planned" }) }, "Not planned"),
-          el("button", {
-            onclick: () => {
-              const d = prompt("Duplicate of issue number:");
-              if (d) update({ state: "closed", reason: "duplicate", duplicate_of: Number(d.replace("#", "")) });
-            },
-          }, "Duplicate…"),
-        ]
-      : [el("button", { onclick: () => update({ state: "open" }) }, "Reopen")];
+  // Closing is a menu (the browser's own, so phones show their picker).
+  const closeMenu = () => {
+    const sel = el("select", {
+      "aria-label": "Close the issue",
+      onchange: () => {
+        const v = sel.value;
+        sel.value = "";
+        if (v === "duplicate") {
+          const d = prompt("Duplicate of issue number:");
+          if (d) update({ state: "closed", reason: "duplicate", duplicate_of: Number(d.replace("#", "")) });
+        } else if (v) update({ state: "closed", reason: v });
+      },
+    },
+      el("option", { value: "", disabled: true, selected: true }, "Close the issue as…"),
+      el("option", { value: "completed" }, "Completed"),
+      el("option", { value: "not_planned" }, "Not planned"),
+      el("option", { value: "duplicate" }, "A duplicate…"));
+    return el("label", { class: "menu-button" }, el("span", {}, "Close"), icon("down"), sel);
+  };
+  const stateAction = issue.state === "open" ? closeMenu() : el("button", { onclick: () => update({ state: "open" }) }, "Reopen");
   const timeline = issue.timeline.map((e) =>
     e.kind === "comment"
       ? el("div", { class: "msg" },
@@ -1156,6 +1240,7 @@ async function renderIssue(main) {
     topbar(
       [el("b", {}, `Issue #${issue.number}`)],
       `filed by ${issue.author} · ${clock(issue.created_at)}`,
+      stateAction,
       el("button", { onclick: () => editIssueDialog(issue) }, "Edit"),
     ),
     el("section", { class: "messages" },
@@ -1165,8 +1250,7 @@ async function renderIssue(main) {
       el("div", { class: "msg" },
         el("div", { class: "meta" }, el("span", { class: "who" }, issue.author), el("span", {}, clock(issue.created_at))),
         el("div", { class: "bubble md", html: markdown(issue.body) })),
-      ...timeline,
-      el("div", { class: "row", style: "justify-content:flex-end" }, ...actions)),
+      ...timeline),
     keep ||
       el("form", {
         class: "composer",
@@ -1370,19 +1454,26 @@ function renderMachine(main) {
   const m = S.machines.get(S.view.id);
   const rts = m.info?.runtimes ?? [];
   const agents = [...S.agents.values()].filter((a) => a.machine_id === m.id);
+  delete main.dataset.page;
   main.replaceChildren(
     topbar([el("b", {}, m.name), el("span", { class: `pill ${m.online ? "online" : ""}` }, m.online ? "online" : "offline")], m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}${m.info.commit ? ` (${m.info.commit})` : ""}` : "never connected",
       iconButton("plus", "New agent", () => agentDialog({ machine: m }), { disabled: !m.online })),
     el("div", { class: "cards" },
       versionCard(m),
       el("div", { class: "card" },
-        el("h3", {}, "Runtimes"),
-        rts.length ? el("ul", {}, rts.map((r) => el("li", {}, `${r.title} (${r.version})`))) : el("p", { class: "sub" }, m.online ? "None installed." : "Connect the machine to see them."),
-        el("h3", {}, "Folders agents may use"),
-        el("p", { class: "path" }, (m.info?.roots ?? []).join(", ") || "—"),
-        el("h3", {}, "Agents"),
-        el("p", {}, agents.length ? agents.map((a) => a.name).join(", ") : "None yet."),
-        el("p", { class: "sub" }, `Last connected ${ago(m.last_seen)}.`)),
+        el("div", { class: "card-head" }, el("h3", {}, "Agents"), el("span", { class: "sub" }, `${agents.length}`)),
+        agents.length
+          ? el("div", { class: "rows" }, agents.sort((a, b) => a.name.localeCompare(b.name)).map((a) => agentRow(a, false)))
+          : el("p", { class: "sub" }, m.online ? "None yet. Add one with New agent." : "None yet.")),
+      el("div", { class: "card" },
+        el("h3", {}, "Machine"),
+        el("dl", { class: "kv" },
+          el("dt", {}, "Runtimes"),
+          el("dd", {}, rts.length ? rts.map((r) => el("div", {}, r.title, el("span", { class: "sub" }, ` ${r.version}`))) : el("span", { class: "sub" }, m.online ? "None installed" : "Connect it to see them")),
+          el("dt", {}, "Folders"),
+          el("dd", { class: "path" }, (m.info?.roots ?? []).map((r) => el("div", {}, r)), (m.info?.roots ?? []).length ? null : "—"),
+          el("dt", {}, "Connected"),
+          el("dd", {}, m.online ? "now" : m.last_seen ? ago(m.last_seen) : "never"))),
       el("div", { class: "card" },
         el("h3", {}, "Credentials"),
         el("p", { class: "sub" }, "Rotating gives this machine a new token, and its agents new ones, so the old tokens stop working at once. " +
@@ -1601,9 +1692,9 @@ async function agentDialog({ machine, agent }) {
       dir = l.path;
       pathEl.textContent = l.path;
       const entries = [];
-      if (l.parent) entries.push(el("div", { class: "entry", onclick: () => browse(l.parent) }, "⬑ .."));
-      for (const r of l.roots) if (r !== l.path) entries.push(el("div", { class: "entry sub", onclick: () => browse(r) }, `⌂ ${r}`));
-      for (const d of l.dirs) entries.push(el("div", { class: "entry", title: d, onclick: () => browse(`${l.path}/${d}`) }, `📁 ${d}`));
+      if (l.parent) entries.push(el("div", { class: "entry", onclick: () => browse(l.parent) }, icon("up"), el("span", {}, "Up")));
+      for (const r of l.roots) if (r !== l.path) entries.push(el("div", { class: "entry sub", title: r, onclick: () => browse(r) }, icon("home"), el("span", {}, r)));
+      for (const d of l.dirs) entries.push(el("div", { class: "entry", title: d, onclick: () => browse(`${l.path}/${d}`) }, icon("folder"), el("span", {}, d)));
       browser.replaceChildren(...entries);
       if (!editing) loadSessions();
     } catch (ex) {
@@ -1699,28 +1790,39 @@ async function agentDialog({ machine, agent }) {
     }
   };
 
-  const extra = editing
-    ? el("div", { class: "buttons", style: "justify-content:flex-start" },
+  const section = (title, ...kids) => el("fieldset", {}, el("legend", {}, title), ...kids);
+  // A folded section, with a summary of what's inside.
+  const folded = (title, summary, ...kids) =>
+    el("details", { class: "section" }, el("summary", {}, el("span", { class: "legend" }, title), summary ? el("span", { class: "sub" }, summary) : null), el("div", { class: "section-body" }, ...kids));
+  const label = Object.fromEntries(RULES);
+  const wakeSummary = `You: ${label[w.dm_human]?.toLowerCase()}; agents: ${label[w.dm_agents]?.toLowerCase()}; mentions: ${label[w.mentions]?.toLowerCase()}`;
+  const wake = folded("What wakes it", wakeSummary,
+    field("Direct messages from you", wDmHuman),
+    field("Direct messages from other agents", wDmAgents),
+    field("@mentions on boards", wMentions),
+    [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
+  const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
+  const danger = editing
+    ? el("div", { class: "danger-zone" },
+        el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),
         el("button", { type: "button", onclick: async () => { if (confirm("Start a new session? The agent forgets this conversation; the old session stays on the machine.")) { await act(agent, "new_session"); closeDialog(); } } }, "New session"),
         el("button", { type: "button", class: "danger", onclick: async () => { if (confirm(`Delete ${agent.name}? Its session stays on the machine.`)) { await api("DELETE", `/api/agents/${agent.id}`); closeDialog(); go({ type: "home" }); } } }, "Delete agent"))
     : null;
 
   dialog(
     el("form", { onsubmit: save },
-      el("h2", {}, editing ? `${agent.name} on ${machine.name}` : `New agent on ${machine.name}`),
+      el("h2", {}, editing ? `${agent.name}` : `New agent on ${machine.name}`),
+      editing ? el("p", { class: "sub dialog-sub" }, `${runtimes.find((r) => r.name === agent.runtime)?.title ?? agent.runtime} on ${machine.name}`) : null,
       field("Name", name, "What you and other agents call it."),
-      field("Runtime", runtime),
-      el("fieldset", {}, el("legend", {}, "Folder"), pathEl, browser),
-      editing ? el("p", { class: "sub" }, `Session: ${agent.session_id ?? "new"}`) : el("fieldset", {}, el("legend", {}, "Session"), sessionsEl),
-      el("fieldset", {}, el("legend", {}, "Settings"), settingsBox),
-      el("fieldset", {}, el("legend", {}, "What wakes it"),
-        field("Direct messages from you", wDmHuman),
-        field("Direct messages from other agents", wDmAgents),
-        field("@mentions on boards", wMentions),
-        [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s))),
-      el("fieldset", {}, el("legend", {}, "Issues"),
-        el("label", { class: "row" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit")),
-      extra,
+      ...(editing
+        ? [section("Settings", settingsBox),
+            folded("Folder", agent.dir, pathEl, browser),
+            wake, issues, danger]
+        : [field("Runtime", runtime),
+            section("Folder", pathEl, browser),
+            section("Session", sessionsEl),
+            section("Settings", settingsBox),
+            wake, issues]),
       err,
       el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Create agent"))),
   );
