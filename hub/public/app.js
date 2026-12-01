@@ -142,6 +142,7 @@ const ICONS = {
   send: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   chevron: '<path d="M9 6l6 6-6 6"/>',
+  down: '<path d="M6 9l6 6 6-6"/>',
 };
 
 function icon(name) {
@@ -723,6 +724,11 @@ function agentControls(a) {
     const label = s.key === "model"
       ? (o) => o || (a.model ? `default (${a.model})` : "default model")
       : (o) => `${o || "default"} effort`;
+    // A chip shows the current choice; the menu itself is the browser's
+    // select, laid invisibly over the chip, so phones open their own picker,
+    // and the chip is only as wide as the choice, not the longest option.
+    const text = el("span", { class: "t" }, label(value));
+    const show = (v) => (text.textContent = label(v));
     const sel = el("select", {
       "aria-label": s.label,
       title: s.label,
@@ -732,12 +738,14 @@ function agentControls(a) {
           next = (prompt(`${s.label}:`, value) ?? "").trim();
           if (!next) return void (sel.value = value);
         }
+        show(next);
         sel.disabled = true;
         try {
           // The hub replaces all the settings, so send the others unchanged.
           await api("PATCH", `/api/agents/${a.id}`, { settings: { ...(S.agents.get(a.id)?.settings ?? {}), [s.key]: next } });
         } catch (err) {
           sel.value = value;
+          show(value);
           alert(err.message);
         }
         sel.disabled = false;
@@ -745,7 +753,7 @@ function agentControls(a) {
     },
       options.map((o) => el("option", { value: o, selected: o === value }, label(o))),
       s.custom ? el("option", { value: OTHER }, "Other…") : null);
-    box.append(sel);
+    box.append(el("label", { class: `chip ${s.key} ${value ? "set" : ""}` }, text, icon("down"), sel));
   }
   return box;
 }
@@ -754,7 +762,7 @@ function agentControls(a) {
 // settings or runtime change, and leaves them alone otherwise, so an open
 // menu stays open.
 function refreshControls(main, a) {
-  const box = main.querySelector(".composer .box");
+  const box = main.querySelector(".composer");
   if (!box || !a) return;
   const old = box.querySelector(".controls");
   const fresh = agentControls(a);
@@ -815,9 +823,9 @@ function composerFor(conv) {
     },
     el("div", { class: "box" },
       S.replyTo ? el("div", { class: "replying" }, `Replying to #${S.replyTo} `, el("button", { type: "button", class: "link", onclick: () => { S.replyTo = null; rebuildComposer(); } }, "cancel")) : null,
-      ta,
-      S.view.type === "agent" && S.agents.has(S.view.id) ? agentControls(S.agents.get(S.view.id)) : null),
+      ta),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
+    S.view.type === "agent" && S.agents.has(S.view.id) ? agentControls(S.agents.get(S.view.id)) : null,
   );
   requestAnimationFrame(() => growTextarea(ta));
   return form;
