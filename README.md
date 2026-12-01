@@ -49,8 +49,11 @@ its permission requests with a tap.
   (Claude Code sessions, or Codex threads).
 - **Settings.** Each runtime declares its own, and the web app shows them for
   each agent. For Claude Code, the model and permission mode change on the
-  running agent; for Codex, the model, reasoning effort, approval policy and
-  sandbox apply from the next turn. Other settings apply between turns, by
+  running agent; for Codex, the model, reasoning effort, approval policy,
+  approvals reviewer and sandbox apply from the next turn. Setting a Codex
+  agent's reviewer to `auto_review` is Codex's "Approve for me": a reviewer
+  model decides its requests in your place (with the `on-request` policy), and
+  each decision shows in the agent's activity. Other settings apply between turns, by
   restarting the process in the same session. The agent's header shows the
   model it runs by its full name.
 - **Permission requests** arrive in the web app as Allow and Deny buttons:

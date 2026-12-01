@@ -102,6 +102,9 @@ func (codexRuntime) Settings() []Setting {
 			Help: "Not every model supports every effort. Empty uses the model's default."},
 		{Key: "approval_policy", Label: "Approval policy", Type: "select", Options: []string{"on-request", "untrusted", "never"}, Live: true,
 			Help: "on-request: Codex asks you when it wants to go beyond the sandbox. untrusted: it asks before any command that isn't known to be safe. never: it never asks."},
+		{Key: "reviewer", Label: "Approvals reviewed by", Type: "select", Options: []string{"user", "auto_review"}, Live: true,
+			Help: "user: approvals come to you. auto_review: Codex's \"Approve for me\": a reviewer model approves or denies each request in your place, " +
+				"and its decisions show in the agent's activity. It reviews only what the agent asks to do beyond the sandbox, so use it with the on-request approval policy."},
 		{Key: "sandbox", Label: "Sandbox", Type: "select", Options: []string{"workspace-write", "read-only", "danger-full-access"}, Live: true,
 			Help: "What commands may touch without asking: the agent's folder, nothing, or everything."},
 		{Key: "network", Label: "Network access in the sandbox", Type: "select", Options: []string{"off", "on"}, Live: true,
@@ -370,6 +373,7 @@ func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		params["model"] = m
 	}
 	params["approvalPolicy"] = cmp.Or(spec.Settings["approval_policy"], "on-request")
+	params["approvalsReviewer"] = cmp.Or(spec.Settings["reviewer"], "user")
 	params["sandbox"] = cmp.Or(spec.Settings["sandbox"], "workspace-write")
 	if instr := strings.TrimSpace(spec.Instructions + "\n\n" + spec.Settings["instructions"]); instr != "" {
 		params["developerInstructions"] = instr
@@ -460,10 +464,11 @@ func (p *codexProcess) Send(text string) error {
 func (p *codexProcess) startTurn(text string) error {
 	p.mu.Lock()
 	params := map[string]any{
-		"threadId":       p.thread,
-		"input":          []any{map[string]any{"type": "text", "text": text}},
-		"approvalPolicy": cmp.Or(p.settings["approval_policy"], "on-request"),
-		"sandboxPolicy":  codexSandboxPolicy(p.settings),
+		"threadId":          p.thread,
+		"input":             []any{map[string]any{"type": "text", "text": text}},
+		"approvalPolicy":    cmp.Or(p.settings["approval_policy"], "on-request"),
+		"approvalsReviewer": cmp.Or(p.settings["reviewer"], "user"),
+		"sandboxPolicy":     codexSandboxPolicy(p.settings),
 	}
 	model := strings.TrimSpace(p.settings["model"])
 	if model != "" {
@@ -525,7 +530,7 @@ func (p *codexProcess) Interrupt() error {
 // SetLive changes a setting for the next turn; Codex takes them with each turn.
 func (p *codexProcess) SetLive(key, value string) error {
 	switch key {
-	case "model", "effort", "approval_policy", "sandbox", "network":
+	case "model", "effort", "approval_policy", "reviewer", "sandbox", "network":
 		p.mu.Lock()
 		p.settings[key] = value
 		p.mu.Unlock()
@@ -634,6 +639,36 @@ func (p *codexProcess) handle(m codexMessage) {
 		json.Unmarshal(m.Params, &n)
 		if n.Item.Type == "agentMessage" && strings.TrimSpace(n.Item.Text) != "" {
 			p.ev.Output("text", n.Item.Text)
+		}
+	case "item/autoApprovalReview/completed":
+		// Codex's reviewer decided a request in the human's place.
+		var n struct {
+			Review struct{ Status, RiskLevel, Rationale string }
+			Action struct {
+				Type, Command string
+				Path          string
+			}
+		}
+		json.Unmarshal(m.Params, &n)
+		what := n.Action.Type
+		switch {
+		case n.Action.Command != "":
+			what = unwrapShell(n.Action.Command)
+		case n.Action.Path != "":
+			what = n.Action.Type + " " + n.Action.Path
+		}
+		risk := ""
+		if n.Review.RiskLevel != "" {
+			risk = " (" + n.Review.RiskLevel + " risk)"
+		}
+		line := fmt.Sprintf("Auto-review %s%s: %s", n.Review.Status, risk, truncate(what, 200))
+		if n.Review.Rationale != "" {
+			line += ". " + truncate(n.Review.Rationale, 300)
+		}
+		if n.Review.Status == "approved" {
+			p.ev.Output("tool", line)
+		} else {
+			p.ev.Output("error", line)
 		}
 	case "model/rerouted":
 		var n struct{ ToModel string }

@@ -103,6 +103,14 @@ func fakeCodex() {
 				slow = turn
 				continue
 			}
+			if strings.Contains(text, "REVIEW") {
+				for _, st := range []string{"approved", "denied"} {
+					notify("item/autoApprovalReview/completed", map[string]any{
+						"review": map[string]any{"status": st, "riskLevel": "low", "rationale": "Because."},
+						"action": map[string]any{"type": "command", "command": "/bin/bash -lc 'touch x'"},
+					})
+				}
+			}
 			reply := "echo: " + text
 			switch {
 			case strings.Contains(text, "TOOL"):
@@ -116,6 +124,9 @@ func fakeCodex() {
 			}
 			sb, _ := p["sandboxPolicy"].(map[string]any)
 			reply += fmt.Sprintf(" [model=%v effort=%v sandbox=%v net=%v policy=%v]", p["model"], p["effort"], sb["type"], sb["networkAccess"], p["approvalPolicy"])
+			if p["approvalsReviewer"] != "user" {
+				reply += fmt.Sprintf(" reviewer=%v", p["approvalsReviewer"])
+			}
 			notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "text": reply}})
 			notify("turn/completed", map[string]any{"turn": map[string]any{"id": turn, "status": "completed"}})
 		}
@@ -150,8 +161,8 @@ func TestCodexTurns(t *testing.T) {
 
 	// What the thread started with.
 	var start struct {
-		Cwd, Model, ApprovalPolicy, Sandbox, DeveloperInstructions string
-		Config                                                     struct {
+		Cwd, Model, ApprovalPolicy, ApprovalsReviewer, Sandbox, DeveloperInstructions string
+		Config                                                                        struct {
 			MCPServers map[string]struct {
 				Command string
 				Args    []string
@@ -161,7 +172,7 @@ func TestCodexTurns(t *testing.T) {
 	}
 	b, _ := os.ReadFile(args)
 	json.Unmarshal(b, &start)
-	if start.Cwd != dir || start.Model != "gpt-a" || start.ApprovalPolicy != "on-request" || start.Sandbox != "workspace-write" ||
+	if start.Cwd != dir || start.Model != "gpt-a" || start.ApprovalPolicy != "on-request" || start.ApprovalsReviewer != "user" || start.Sandbox != "workspace-write" ||
 		start.DeveloperInstructions != "You are x.\n\nBe brief." {
 		t.Errorf("thread/start params = %s", b)
 	}
@@ -227,6 +238,20 @@ func TestCodexTurns(t *testing.T) {
 	}
 	if got := ev.waitFor(t, "output text"); got != "output text echo: again [model=gpt-b effort=high sandbox=readOnly net=<nil> policy=never]" {
 		t.Errorf("reply after switching = %q", got)
+	}
+	ev.waitFor(t, "status idle")
+
+	// Codex's reviewer can decide approvals instead of the human.
+	p.SetLive("reviewer", "auto_review")
+	p.Send("REVIEW this")
+	if got := ev.waitFor(t, "output tool Auto-review"); got != "output tool Auto-review approved (low risk): touch x. Because." {
+		t.Errorf("approved review = %q", got)
+	}
+	if got := ev.waitFor(t, "output error Auto-review"); got != "output error Auto-review denied (low risk): touch x. Because." {
+		t.Errorf("denied review = %q", got)
+	}
+	if got := ev.waitFor(t, "output text"); !strings.HasSuffix(got, "reviewer=auto_review") {
+		t.Errorf("reply with the reviewer = %q", got)
 	}
 	ev.waitFor(t, "status idle")
 
@@ -302,7 +327,7 @@ func TestCodexSessionsAndSettings(t *testing.T) {
 	if e := settings["effort"].Options; !slices.Equal(e, []string{"", "low", "high"}) {
 		t.Errorf("efforts = %q", e)
 	}
-	for _, k := range []string{"model", "effort", "approval_policy", "sandbox", "network"} {
+	for _, k := range []string{"model", "effort", "approval_policy", "reviewer", "sandbox", "network"} {
 		if !settings[k].Live {
 			t.Errorf("%s isn't live", k)
 		}
