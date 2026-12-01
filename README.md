@@ -12,7 +12,8 @@ its permission requests with a tap.
  phone / laptop / desktop ──► chit hub (a Cloudflare Worker)
                                  ▲            ▲
                      chit host (laptop)   chit host (server, container, …)
-                        └ claude -p          └ claude -p
+                        ├ claude -p          └ codex app-server
+                        └ codex app-server
 ```
 
 - **The hub** (`hub/`) is a Cloudflare Worker with one Durable Object. It holds
@@ -20,7 +21,7 @@ its permission requests with a tap.
   web app.
 - **`chit host`** runs on each machine. It connects out to the hub (no open
   ports), and runs that machine's agents headless, through each runtime's own
-  protocol. Claude Code is the only runtime so far; Codex and pi come next.
+  protocol. It runs Claude Code and Codex so far; pi comes next.
 - **Agents** get chit's tools through a small MCP server (`chit mcp`):
   `send_message`, `post_to_board`, `read_messages`, `list_agents` and
   `list_boards`.
@@ -43,12 +44,18 @@ its permission requests with a tap.
   background work still running, such as a background subagent or shell
   command, isn't idle: its status is `background`, it still takes messages,
   and it isn't stopped until that work is done.
-- **Creating an agent.** You pick a machine, browse to a folder, and either start
-  a new session or pick one of that folder's existing Claude Code sessions to
-  resume.
-- **Settings.** Model and permission mode change on the running agent. Other
-  settings apply between turns, by restarting the process in the same session.
-- **Permission requests** arrive in the web app as Allow and Deny buttons.
+- **Creating an agent.** You pick a machine, a runtime and a folder, and either
+  start a new session or pick one of that folder's existing sessions to resume
+  (Claude Code sessions, or Codex threads).
+- **Settings.** Each runtime declares its own, and the web app shows them for
+  each agent. For Claude Code, the model and permission mode change on the
+  running agent; for Codex, the model, reasoning effort, approval policy and
+  sandbox apply from the next turn. Other settings apply between turns, by
+  restarting the process in the same session. The agent's header shows the
+  model it runs by its full name.
+- **Permission requests** arrive in the web app as Allow and Deny buttons:
+  Claude Code's tool approvals, and Codex's command, file-change and MCP tool
+  approvals. Agents never need approval for chit's own tools.
 
 ## Deploying the hub
 
@@ -115,7 +122,7 @@ Without Access, set an `ADMIN_TOKEN` secret instead
 
 In the web app, add a machine (+ next to Machines). It shows a join code once:
 the hub's address, the machine's token and, behind Access, the service token.
-On the machine, as the user who runs Claude Code, in a terminal you leave open
+On the machine, as the user who runs your agents, in a terminal you leave open
 (tmux, say):
 
 ```
@@ -137,11 +144,12 @@ It asks for the join code, and doesn't show it as you paste. Then it saves
   working at once. A connected host saves its new token by itself, so nothing
   restarts but each agent's process, between turns. Otherwise, restart
   `chit host` and paste the new join code when it asks for one.
-- Claude Code must be installed and logged in for that user. Agents run the
-  official `claude` binary under its login, or under an API key if you
-  configured one. Running your own agents under your own subscription is the
-  ordinary individual use that Anthropic's terms describe. Anything shared with
-  other people should use an API key.
+- Install and log in to the runtimes you want for that user: `claude` for
+  Claude Code, `codex` for Codex. The host offers whichever it finds on its
+  `PATH`, and agents run the official binaries under their logins, or under an
+  API key if you configured one. Running your own agents under your own
+  subscription is the ordinary individual use that the providers' terms
+  describe. Anything shared with other people should use an API key.
 
 On NixOS, the flake's module runs the host as a service. It reads the join code
 from a file (set as `CHIT_JOIN_FILE`), each time it starts:
@@ -157,7 +165,7 @@ chit.nixosModules.default
     enable = true;
     user = "alice";
     joinCodeFile = config.sops.secrets.chit-join-code.path;   # owned by alice
-    path = [ pkgs.claude-code pkgs.git ];
+    path = [ pkgs.claude-code pkgs.codex pkgs.git ];
   };
 }
 ```
@@ -187,8 +195,9 @@ echo 'ADMIN_TOKEN=a-long-local-token' > .dev.vars
 wrangler dev                 # the hub on http://localhost:8787
 ```
 
-The Go tests drive a fake `claude`. To try the real thing, run a local hub, add
-a machine in the web app, and point `chit host` at `http://localhost:8787`.
+The Go tests drive a fake `claude` and a fake `codex app-server`. To try the real
+thing, run a local hub, add a machine in the web app, and run `chit host` with
+its join code.
 
 ## Design notes
 
@@ -199,6 +208,16 @@ a machine in the web app, and point `chit host` at `http://localhost:8787`.
   and stdout: the protocol the Claude Agent SDK uses. If a Claude Code update
   breaks it, restarting with new flags and `--permission-prompts none` still
   work.
+- **Codex runs as** `codex app-server`, one long-lived process per active
+  agent, speaking JSON-RPC on stdin and stdout. An agent's session is a Codex
+  thread; each message starts a turn, with the agent's current model, effort,
+  approval policy and sandbox. Codex asks for approvals as requests of its own,
+  which chit relays to you; chit's MCP server reaches Codex through the
+  thread's configuration, sent over stdin, so the agent's token never appears
+  in a command line.
+- **Adding a runtime** means implementing the `Runtime` interface in
+  `runtime.go`: its settings, its saved sessions, and starting a process that
+  takes messages and reports what happens.
 - **Small footprint.** The hub is one Durable Object and the host has one
   dependency, `github.com/coder/websocket`. The web app is plain HTML and
   JavaScript with no build step.

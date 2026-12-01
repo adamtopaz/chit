@@ -1,0 +1,327 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeCodex plays `codex app-server` for the tests: just enough JSON-RPC.
+func fakeCodex() {
+	if slices.Contains(os.Args[1:], "--version") {
+		fmt.Println("codex-cli 9.9.9")
+		return
+	}
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(nil, 1<<20)
+	out := json.NewEncoder(os.Stdout)
+	type msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Result json.RawMessage `json:"result"`
+	}
+	read := func() (msg, bool) {
+		var m msg
+		if !in.Scan() {
+			return m, false
+		}
+		json.Unmarshal(in.Bytes(), &m)
+		return m, true
+	}
+	respond := func(id json.RawMessage, result any) { out.Encode(map[string]any{"id": id, "result": result}) }
+	notify := func(method string, params any) { out.Encode(map[string]any{"method": method, "params": params}) }
+	// ask sends a request to the client and waits for its result.
+	reqID := 100
+	ask := func(method string, params any) json.RawMessage {
+		reqID++
+		out.Encode(map[string]any{"id": reqID, "method": method, "params": params})
+		for {
+			m, ok := read()
+			if !ok {
+				os.Exit(0)
+			}
+			if m.Method == "" && string(m.ID) == fmt.Sprint(reqID) {
+				return m.Result
+			}
+		}
+	}
+	thread, turns, slow := "", 0, ""
+	for {
+		m, ok := read()
+		if !ok {
+			return
+		}
+		var p map[string]any
+		json.Unmarshal(m.Params, &p)
+		switch m.Method {
+		case "initialize":
+			respond(m.ID, map[string]any{"userAgent": "fake"})
+		case "model/list":
+			respond(m.ID, map[string]any{"data": []any{
+				map[string]any{"id": "gpt-fake", "hidden": false, "supportedReasoningEfforts": []any{"low", map[string]any{"reasoningEffort": "high"}}},
+				map[string]any{"id": "gpt-hidden", "hidden": true},
+			}})
+		case "thread/list":
+			respond(m.ID, map[string]any{"data": []any{
+				map[string]any{"id": "t-old", "name": "Old work", "preview": "Fix the build\n please", "updatedAt": 1796000000},
+				map[string]any{"id": "t-chit", "preview": "[chit] A new message:\n\n— direct message from adam (human) (#2):\nRun the tests", "updatedAt": 1795000000},
+			}})
+		case "thread/start":
+			if f := os.Getenv("FAKE_CODEX_ARGS"); f != "" {
+				os.WriteFile(f, m.Params, 0o600)
+			}
+			thread = "fake-thread"
+			respond(m.ID, map[string]any{"thread": map[string]any{"id": thread}, "model": "gpt-fake"})
+		case "thread/resume":
+			if p["threadId"] == "missing" {
+				out.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32600, "message": "no rollout found for thread id missing"}})
+				continue
+			}
+			thread = p["threadId"].(string)
+			respond(m.ID, map[string]any{"thread": map[string]any{"id": thread}, "model": "gpt-fake"})
+		case "turn/interrupt":
+			respond(m.ID, map[string]any{})
+			if slow != "" {
+				notify("turn/completed", map[string]any{"turn": map[string]any{"id": slow, "status": "interrupted"}})
+				slow = ""
+			}
+		case "turn/start":
+			turns++
+			turn := fmt.Sprintf("turn-%d", turns)
+			respond(m.ID, map[string]any{"turn": map[string]any{"id": turn, "status": "inProgress"}})
+			notify("turn/started", map[string]any{"turn": map[string]any{"id": turn}})
+			text := p["input"].([]any)[0].(map[string]any)["text"].(string)
+			notify("item/started", map[string]any{"item": map[string]any{"type": "commandExecution", "id": "c1", "command": "/bin/bash -lc 'echo hi'"}})
+			if strings.Contains(text, "SLOW") {
+				slow = turn
+				continue
+			}
+			reply := "echo: " + text
+			switch {
+			case strings.Contains(text, "TOOL"):
+				var r struct{ Decision string }
+				json.Unmarshal(ask("item/commandExecution/requestApproval", map[string]any{"command": "/bin/bash -lc 'rm -rf x'", "cwd": "/w", "itemId": "c2"}), &r)
+				reply = "decision: " + r.Decision
+			case strings.Contains(text, "CHIT"):
+				var r struct{ Action string }
+				json.Unmarshal(ask("mcpServer/elicitation/request", map[string]any{"serverName": "chit", "message": "Allow?", "mode": "form"}), &r)
+				reply = "chit tool: " + r.Action
+			}
+			sb, _ := p["sandboxPolicy"].(map[string]any)
+			reply += fmt.Sprintf(" [model=%v effort=%v sandbox=%v net=%v policy=%v]", p["model"], p["effort"], sb["type"], sb["networkAccess"], p["approvalPolicy"])
+			notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "text": reply}})
+			notify("turn/completed", map[string]any{"turn": map[string]any{"id": turn, "status": "completed"}})
+		}
+	}
+}
+
+func useFakeCodex(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CHIT_CODEX", exe)
+	t.Setenv("FAKE_CODEX_FOR_CHIT", "1")
+	args := filepath.Join(t.TempDir(), "thread-start.json")
+	t.Setenv("FAKE_CODEX_ARGS", args)
+	return args
+}
+
+func TestCodexTurns(t *testing.T) {
+	args := useFakeCodex(t)
+	dir := t.TempDir()
+	mcp := filepath.Join(dir, "mcp.json")
+	os.WriteFile(mcp, []byte(`{"mcpServers":{"chit":{"type":"stdio","command":"/bin/chit","args":["mcp"],"env":{"CHIT_HUB":"https://hub","CHIT_AGENT_TOKEN":"chit_agent_t"}}}}`), 0o600)
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{Dir: dir, Instructions: "You are x.", MCPConfig: mcp,
+		Settings: map[string]string{"model": "gpt-a", "effort": "high", "network": "on", "instructions": "Be brief."}}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+
+	// What the thread started with.
+	var start struct {
+		Cwd, Model, ApprovalPolicy, Sandbox, DeveloperInstructions string
+		Config                                                     struct {
+			MCPServers map[string]struct {
+				Command string
+				Args    []string
+				Env     map[string]string
+			} `json:"mcp_servers"`
+		}
+	}
+	b, _ := os.ReadFile(args)
+	json.Unmarshal(b, &start)
+	if start.Cwd != dir || start.Model != "gpt-a" || start.ApprovalPolicy != "on-request" || start.Sandbox != "workspace-write" ||
+		start.DeveloperInstructions != "You are x.\n\nBe brief." {
+		t.Errorf("thread/start params = %s", b)
+	}
+	if s := start.Config.MCPServers["chit"]; s.Command != "/bin/chit" || s.Env["CHIT_AGENT_TOKEN"] != "chit_agent_t" {
+		t.Errorf("MCP config = %+v", start.Config.MCPServers)
+	}
+	if got := ev.waitFor(t, "model"); got != "model gpt-fake" {
+		t.Errorf("first model = %q", got)
+	}
+	if got := ev.waitFor(t, "status"); got != "status idle fake-thread" {
+		t.Errorf("first status = %q", got)
+	}
+
+	p.Send("hello")
+	if got := ev.waitFor(t, "model"); got != "model gpt-a" {
+		t.Errorf("model for the first turn = %q", got)
+	}
+	ev.waitFor(t, "status working fake-thread")
+	if got := ev.waitFor(t, "output tool"); got != "output tool Shell: echo hi" {
+		t.Errorf("tool = %q", got)
+	}
+	if got := ev.waitFor(t, "output text"); got != "output text echo: hello [model=gpt-a effort=high sandbox=workspaceWrite net=true policy=on-request]" {
+		t.Errorf("reply = %q", got)
+	}
+	ev.waitFor(t, "status idle")
+
+	// Approvals go to the human; chit's own MCP tools don't.
+	p.Send("use a TOOL")
+	ap := ev.waitFor(t, "approval")
+	if ap != `approval codex-101 Shell {"command":"rm -rf x","cwd":"/w"}` {
+		t.Errorf("approval = %q", ap)
+	}
+	ev.waitFor(t, "status approval")
+	if err := p.Answer("codex-101", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: decline") {
+		t.Errorf("after denying = %q", got)
+	}
+	p.Send("another TOOL")
+	ev.waitFor(t, "approval codex-102")
+	p.Answer("codex-102", true, "")
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: accept") {
+		t.Errorf("after allowing = %q", got)
+	}
+	p.Send("call a CHIT tool")
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text chit tool: accept") {
+		t.Errorf("chit tool = %q", got)
+	}
+
+	// Settings change for the next turn.
+	if err := p.SetLive("model", "gpt-b"); err != nil {
+		t.Fatal(err)
+	}
+	p.SetLive("sandbox", "read-only")
+	p.SetLive("approval_policy", "never")
+	if err := p.SetLive("instructions", "x"); err == nil {
+		t.Error("instructions changed live")
+	}
+	p.Send("again")
+	if got := ev.waitFor(t, "model"); got != "model gpt-b" {
+		t.Errorf("model after switching = %q", got)
+	}
+	if got := ev.waitFor(t, "output text"); got != "output text echo: again [model=gpt-b effort=high sandbox=readOnly net=<nil> policy=never]" {
+		t.Errorf("reply after switching = %q", got)
+	}
+	ev.waitFor(t, "status idle")
+
+	// A message during a turn waits for the next one; interrupting ends the turn.
+	p.Send("a SLOW one")
+	ev.waitFor(t, "output tool")
+	p.Send("queued")
+	if err := p.Interrupt(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "output error"); got != "output error Interrupted." {
+		t.Errorf("interrupted = %q", got)
+	}
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text echo: queued") {
+		t.Errorf("queued message = %q", got)
+	}
+
+	p.Stop()
+	select {
+	case <-p.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("codex didn't exit")
+	}
+}
+
+func TestCodexResume(t *testing.T) {
+	useFakeCodex(t)
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{Dir: t.TempDir(), SessionID: "t-old"}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "status"); got != "status idle t-old" {
+		t.Errorf("resumed = %q", got)
+	}
+	p.Stop()
+
+	// A session that's gone: say so, and start a new one.
+	ev = newEvents()
+	p, err = codexRuntime{}.Start(AgentSpec{Dir: t.TempDir(), SessionID: "missing"}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got := ev.waitFor(t, "output error"); !strings.Contains(got, "couldn't resume session missing") {
+		t.Errorf("notice = %q", got)
+	}
+	if got := ev.waitFor(t, "status"); got != "status idle fake-thread" {
+		t.Errorf("new session = %q", got)
+	}
+}
+
+func TestCodexSessionsAndSettings(t *testing.T) {
+	useFakeCodex(t)
+	sessions, total := codexRuntime{}.Sessions(t.TempDir(), 10)
+	if total != 2 || len(sessions) != 2 || sessions[0].ID != "t-old" || sessions[0].Title != "Old work" ||
+		!slices.Equal(sessions[0].Recent, []string{"you: Fix the build please"}) {
+		t.Errorf("sessions = %+v (of %d)", sessions, total)
+	}
+	if len(sessions) == 2 && !slices.Equal(sessions[1].Recent, []string{"adam via chit: Run the tests"}) {
+		t.Errorf("a chit delivery's preview = %q", sessions[1].Recent)
+	}
+	if v := (codexRuntime{}).Version(); v != "codex-cli 9.9.9" {
+		t.Errorf("version = %q", v)
+	}
+	settings := map[string]Setting{}
+	for _, s := range (codexRuntime{}).Settings() {
+		settings[s.Key] = s
+	}
+	if m := settings["model"].Options; !slices.Equal(m, []string{"", "gpt-fake"}) {
+		t.Errorf("models = %q", m)
+	}
+	if e := settings["effort"].Options; !slices.Equal(e, []string{"", "low", "high"}) {
+		t.Errorf("efforts = %q", e)
+	}
+	for _, k := range []string{"model", "effort", "approval_policy", "sandbox", "network"} {
+		if !settings[k].Live {
+			t.Errorf("%s isn't live", k)
+		}
+	}
+	if settings["instructions"].Live {
+		t.Error("instructions are live")
+	}
+}
+
+func TestUnwrapShell(t *testing.T) {
+	for in, want := range map[string]string{
+		"/run/current-system/sw/bin/bash -lc 'touch probe.txt'": "touch probe.txt",
+		`/bin/bash -lc "sed -n '1,240p' x"`:                     "sed -n '1,240p' x",
+		`/bin/zsh -lc 'echo '\''hi'\'''`:                        "echo 'hi'",
+		"git status":                                            "git status",
+		"/usr/bin/bash -lc ls":                                  "ls",
+	} {
+		if got := unwrapShell(in); got != want {
+			t.Errorf("unwrapShell(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

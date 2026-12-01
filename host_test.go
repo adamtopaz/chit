@@ -298,3 +298,35 @@ func TestMCP(t *testing.T) {
 		t.Errorf("hub saw %q", got[2])
 	}
 }
+
+// A runtime that reports events while it starts, as Codex does, mustn't
+// deadlock the host.
+func TestCodexAgentThroughHost(t *testing.T) {
+	useFakeCodex(t)
+	root := t.TempDir()
+	h := testHost(t, root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "c1", Name: "cx", Runtime: "codex", Dir: root, Token: "tok"}}})
+	raw, _ := json.Marshal("c1")
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "hi"})
+	if m := next(t, h, "model"); m["model"] != "gpt-fake" {
+		t.Errorf("model = %v", m)
+	}
+	for {
+		m := next(t, h, "output")
+		if m["kind"] == "text" {
+			if !strings.HasPrefix(m["text"].(string), "echo: hi") {
+				t.Errorf("reply = %v", m)
+			}
+			break
+		}
+	}
+	for {
+		if m := next(t, h, "status"); m["status"] == "idle" {
+			if m["session_id"] != "fake-thread" {
+				t.Errorf("session = %v", m["session_id"])
+			}
+			break
+		}
+	}
+	h.stopAll()
+}

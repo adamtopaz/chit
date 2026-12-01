@@ -28,6 +28,7 @@ type Runtime interface {
 
 var runtimes = map[string]Runtime{
 	"claude": claudeRuntime{},
+	"codex":  codexRuntime{},
 }
 
 func runtimeNames() string {

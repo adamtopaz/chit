@@ -727,35 +727,47 @@ func (a *agent) Approval(id, tool string, input json.RawMessage) {
 }
 
 // ensureRunning starts the agent's process if it has none.
+//
+// It runs only on the agent's own goroutine, so nothing else starts a process
+// meanwhile, and it doesn't hold a.mu while the runtime starts: a runtime may
+// report events (its session, its model) before Start returns.
 func (a *agent) ensureRunning() (Process, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.proc != nil {
 		select {
 		case <-a.proc.Done():
 			a.proc = nil
 		default:
-			return a.proc, nil
+			p := a.proc
+			a.mu.Unlock()
+			return p, nil
 		}
 	}
-	if a.rt == nil {
-		return nil, fmt.Errorf("this machine can't run %s agents (it has %s)", a.cfg.Runtime, runtimeNames())
+	rt, cfg, session := a.rt, a.cfg, a.session
+	a.mu.Unlock()
+	if rt == nil {
+		return nil, fmt.Errorf("this machine can't run %s agents (it has %s)", cfg.Runtime, runtimeNames())
 	}
-	dir, err := a.h.checkDir(a.cfg.Dir)
+	dir, err := a.h.checkDir(cfg.Dir)
 	if err != nil {
 		return nil, err
 	}
-	mcp, err := a.h.writeMCPConfig(a.cfg)
+	mcp, err := a.h.writeMCPConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	spec := AgentSpec{ID: a.cfg.ID, Name: a.cfg.Name, Dir: dir, SessionID: a.session,
-		Instructions: a.cfg.Instructions, Settings: a.cfg.Settings, MCPConfig: mcp}
-	p, err := a.rt.Start(spec, a)
+	spec := AgentSpec{ID: cfg.ID, Name: cfg.Name, Dir: dir, SessionID: session,
+		Instructions: cfg.Instructions, Settings: cfg.Settings, MCPConfig: mcp}
+	p, err := rt.Start(spec, a)
 	if err != nil {
 		return nil, err
 	}
-	a.proc, a.restart, a.status = p, false, "idle"
+	a.mu.Lock()
+	a.proc, a.restart = p, false
+	if a.status != "working" && a.status != "approval" {
+		a.status = "idle"
+	}
+	a.mu.Unlock()
 	go a.watch(p)
 	return p, nil
 }

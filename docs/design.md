@@ -1,7 +1,7 @@
 # chit 2: design
 
 Status: the hub, `chit host`, the Claude Code driver and the web app are built
-(2026-11-30). Web Push and the Codex and pi drivers are next.
+(2026-11-30), and so is the Codex driver. Web Push and the pi driver are next.
 
 ## Goals
 
@@ -343,7 +343,7 @@ cookie; passkeys can come later.
 3. ✓ **Agent tools** (`chit mcp`), the wake-rule engine, loop guards, and boards
    with mentions.
 4. **The app:** Web Push. Installing the app and the approvals inbox are done.
-5. The Codex driver.
+5. ✓ The Codex driver.
 6. The pi driver.
 7. Optionally, an ACP driver.
 

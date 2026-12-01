@@ -1,0 +1,781 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// codexRuntime runs OpenAI's Codex CLI headless: one `codex app-server`
+// process per running agent, driven with JSON-RPC messages, one per line, on
+// its stdin and stdout. An agent's session is a Codex thread. Codex asks chit
+// host to approve commands, file changes and MCP tool calls as requests of its
+// own, and takes the model, reasoning effort, approval policy and sandbox with
+// each turn, so those settings all change without a restart.
+type codexRuntime struct{}
+
+func (codexRuntime) Name() string  { return "codex" }
+func (codexRuntime) Title() string { return "Codex" }
+
+// codexCommand is the codex executable; CHIT_CODEX overrides it.
+func codexCommand() string { return cmp.Or(os.Getenv("CHIT_CODEX"), "codex") }
+
+func (codexRuntime) Version() string {
+	out, err := exec.Command(codexCommand(), "--version").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// codexModels caches what Codex says about its models: their names and the
+// reasoning efforts they support. Asking takes a second, so it's done once.
+var codexModels struct {
+	once    sync.Once
+	names   []string
+	efforts []string
+}
+
+func loadCodexModels() {
+	codexModels.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		c, err := startCodexClient(ctx, "")
+		if err != nil {
+			return
+		}
+		defer c.close()
+		var r struct {
+			Data []struct {
+				ID                        string
+				Hidden                    bool
+				SupportedReasoningEfforts []json.RawMessage
+			}
+		}
+		if c.call(ctx, "model/list", map[string]any{"limit": 100}, &r) != nil {
+			return
+		}
+		seen := map[string]bool{}
+		for _, m := range r.Data {
+			if m.Hidden {
+				continue
+			}
+			codexModels.names = append(codexModels.names, m.ID)
+			for _, e := range m.SupportedReasoningEfforts {
+				// An effort is a string, or an object with reasoningEffort.
+				var s string
+				if json.Unmarshal(e, &s) != nil {
+					var o struct{ ReasoningEffort string }
+					json.Unmarshal(e, &o)
+					s = o.ReasoningEffort
+				}
+				if s != "" && !seen[s] {
+					seen[s] = true
+					codexModels.efforts = append(codexModels.efforts, s)
+				}
+			}
+		}
+	})
+}
+
+func (codexRuntime) Settings() []Setting {
+	loadCodexModels()
+	efforts := codexModels.efforts
+	if len(efforts) == 0 {
+		efforts = []string{"low", "medium", "high", "xhigh"}
+	}
+	return []Setting{
+		{Key: "model", Label: "Model", Type: "select", Options: append([]string{""}, codexModels.names...),
+			Custom: true, Live: true, Help: "Empty uses Codex's default."},
+		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: append([]string{""}, efforts...), Live: true,
+			Help: "Not every model supports every effort. Empty uses the model's default."},
+		{Key: "approval_policy", Label: "Approval policy", Type: "select", Options: []string{"on-request", "untrusted", "never"}, Live: true,
+			Help: "on-request: Codex asks you when it wants to go beyond the sandbox. untrusted: it asks before any command that isn't known to be safe. never: it never asks."},
+		{Key: "sandbox", Label: "Sandbox", Type: "select", Options: []string{"workspace-write", "read-only", "danger-full-access"}, Live: true,
+			Help: "What commands may touch without asking: the agent's folder, nothing, or everything."},
+		{Key: "network", Label: "Network access in the sandbox", Type: "select", Options: []string{"off", "on"}, Live: true,
+			Help: "Whether sandboxed commands may use the network (workspace-write only)."},
+		{Key: "instructions", Label: "Extra instructions", Type: "textarea", Help: "Added to Codex's developer instructions."},
+	}
+}
+
+func (codexRuntime) Sessions(dir string, n int) ([]SessionInfo, int) {
+	sessions := []SessionInfo{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := startCodexClient(ctx, dir)
+	if err != nil {
+		return sessions, 0
+	}
+	defer c.close()
+	var r struct {
+		Data []struct {
+			ID, Name, Preview string
+			UpdatedAt         int64
+		}
+		NextCursor *string
+	}
+	if c.call(ctx, "thread/list", map[string]any{"cwd": dir, "limit": n}, &r) != nil {
+		return sessions, 0
+	}
+	for _, t := range r.Data {
+		s := SessionInfo{ID: t.ID, Title: t.Name, Modified: time.Unix(t.UpdatedAt, 0), Recent: []string{}}
+		if p := strings.Join(strings.Fields(t.Preview), " "); p != "" {
+			who := "you"
+			if from, rest, ok := chitDelivery(p); ok {
+				who, p = from+" via chit", rest
+			}
+			s.Recent = append(s.Recent, who+": "+truncate(p, 120))
+		}
+		sessions = append(sessions, s)
+	}
+	total := len(sessions)
+	if r.NextCursor != nil && *r.NextCursor != "" {
+		total++ // at least one more
+	}
+	return sessions, total
+}
+
+// ---------- the JSON-RPC client ----------
+
+// codexClient speaks JSON-RPC with a `codex app-server` process.
+type codexClient struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stderr *tailBuffer
+	done   chan struct{}
+	err    string
+
+	wmu sync.Mutex
+
+	mu      sync.Mutex
+	seq     int
+	waiting map[int]chan codexMessage
+
+	// onMessage receives the server's requests and notifications.
+	onMessage func(codexMessage)
+}
+
+// codexMessage is any JSON-RPC message: a request (ID and Method), a
+// notification (Method), or a response (ID and Result or Error).
+type codexMessage struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+// startCodexClient starts `codex app-server` in dir and initializes it.
+func startCodexClient(ctx context.Context, dir string) (*codexClient, error) {
+	return startCodexClientWith(ctx, dir, nil)
+}
+
+func startCodexClientWith(ctx context.Context, dir string, onMessage func(codexMessage)) (*codexClient, error) {
+	cmd := exec.Command(codexCommand(), "app-server")
+	cmd.Dir = dir
+	// The agent gets none of chit's own settings.
+	cmd.Env = envWithout(os.Environ(), "CHIT_")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	c := &codexClient{cmd: cmd, stdin: stdin, stderr: &tailBuffer{max: 4096}, done: make(chan struct{}),
+		waiting: map[int]chan codexMessage{}, onMessage: onMessage}
+	cmd.Stderr = c.stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting codex: %w", err)
+	}
+	read := make(chan struct{})
+	go func() {
+		c.read(stdout)
+		close(read)
+	}()
+	go func() {
+		<-read
+		if err := cmd.Wait(); err != nil {
+			c.err = cmp.Or(strings.TrimSpace(c.stderr.String()), err.Error())
+		}
+		close(c.done)
+	}()
+	if err := c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "chit", "title": "chit", "version": version}}, nil); err != nil {
+		c.close()
+		return nil, fmt.Errorf("codex app-server didn't start: %w", err)
+	}
+	if err := c.write(map[string]any{"method": "initialized"}); err != nil {
+		c.close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *codexClient) write(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_, err = c.stdin.Write(append(b, '\n'))
+	return err
+}
+
+// call sends a request and waits for its response, decoding the result into out.
+func (c *codexClient) call(ctx context.Context, method string, params, out any) error {
+	c.mu.Lock()
+	c.seq++
+	id := c.seq
+	ch := make(chan codexMessage, 1)
+	c.waiting[id] = ch
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.waiting, id)
+		c.mu.Unlock()
+	}()
+	if err := c.write(map[string]any{"id": id, "method": method, "params": params}); err != nil {
+		return err
+	}
+	select {
+	case m := <-ch:
+		if m.Error != nil {
+			return errors.New(m.Error.Message)
+		}
+		if out != nil {
+			return json.Unmarshal(m.Result, out)
+		}
+		return nil
+	case <-c.done:
+		return fmt.Errorf("codex exited: %s", truncate(c.err, 500))
+	case <-ctx.Done():
+		return fmt.Errorf("codex didn't answer %s", method)
+	}
+}
+
+// respond answers one of the server's requests.
+func (c *codexClient) respond(id json.RawMessage, result any) error {
+	return c.write(map[string]any{"id": id, "result": result})
+}
+
+func (c *codexClient) respondError(id json.RawMessage, msg string) error {
+	return c.write(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": msg}})
+}
+
+func (c *codexClient) read(r io.Reader) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			var m codexMessage
+			if json.Unmarshal(line, &m) == nil {
+				c.dispatch(m)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *codexClient) dispatch(m codexMessage) {
+	if m.Method == "" && len(m.ID) > 0 { // a response
+		var id int
+		if json.Unmarshal(m.ID, &id) == nil {
+			c.mu.Lock()
+			ch := c.waiting[id]
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- m
+			}
+		}
+		return
+	}
+	if c.onMessage != nil {
+		c.onMessage(m)
+	} else if len(m.ID) > 0 {
+		c.respondError(m.ID, "chit doesn't handle "+m.Method)
+	}
+}
+
+// close ends the process, waiting a little for it to finish.
+func (c *codexClient) close() {
+	c.wmu.Lock()
+	c.stdin.Close()
+	c.wmu.Unlock()
+	select {
+	case <-c.done:
+	case <-time.After(10 * time.Second):
+		c.cmd.Process.Kill()
+		<-c.done
+	}
+}
+
+// ---------- a running agent ----------
+
+type codexProcess struct {
+	c        *codexClient
+	ev       Events
+	thread   string
+	settings map[string]string // as now, including live changes
+
+	mu        sync.Mutex
+	turn      string   // the turn in progress, if any
+	finished  string   // the last turn that completed
+	starting  bool     // a turn/start is on its way
+	queue     []string // messages for the next turn
+	model     string
+	approvals map[string]codexApproval // pending, by approval ID
+	files     map[string][]string      // paths of file changes, by item ID
+}
+
+type codexApproval struct {
+	id     json.RawMessage // the request's JSON-RPC ID
+	method string
+	params json.RawMessage
+}
+
+func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
+	p := &codexProcess{ev: ev, settings: map[string]string{}, approvals: map[string]codexApproval{}, files: map[string][]string{}}
+	for k, v := range spec.Settings {
+		p.settings[k] = v
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c, err := startCodexClientWith(ctx, spec.Dir, p.handle)
+	if err != nil {
+		return nil, err
+	}
+	p.c = c
+
+	params := map[string]any{"cwd": spec.Dir}
+	if m := strings.TrimSpace(spec.Settings["model"]); m != "" {
+		params["model"] = m
+	}
+	params["approvalPolicy"] = cmp.Or(spec.Settings["approval_policy"], "on-request")
+	params["sandbox"] = cmp.Or(spec.Settings["sandbox"], "workspace-write")
+	if instr := strings.TrimSpace(spec.Instructions + "\n\n" + spec.Settings["instructions"]); instr != "" {
+		params["developerInstructions"] = instr
+	}
+	if cfg, err := codexMCPConfig(spec.MCPConfig); err != nil {
+		c.close()
+		return nil, err
+	} else if cfg != nil {
+		params["config"] = cfg
+	}
+
+	var r struct {
+		Thread struct{ ID string }
+		Model  string
+	}
+	err = errNoSession
+	if spec.SessionID != "" {
+		resume := map[string]any{"threadId": spec.SessionID}
+		for k, v := range params {
+			resume[k] = v
+		}
+		if err = c.call(ctx, "thread/resume", resume, &r); err != nil {
+			ev.Output("error", fmt.Sprintf("Codex couldn't resume session %s (%v), so this agent starts a new session.", spec.SessionID, err))
+		}
+	}
+	if err != nil {
+		if err := c.call(ctx, "thread/start", params, &r); err != nil {
+			c.close()
+			return nil, fmt.Errorf("codex couldn't start a session: %w", err)
+		}
+	}
+	p.thread, p.model = r.Thread.ID, r.Model
+	if r.Model != "" {
+		ev.Model(r.Model)
+	}
+	ev.Status("idle", p.thread)
+	return p, nil
+}
+
+var errNoSession = errors.New("no session to resume")
+
+// codexMCPConfig turns the MCP configuration chit writes for an agent (the
+// format Claude Code reads) into Codex's config overrides. They go to Codex
+// over its stdin, so the agent's token never shows in a command line.
+func codexMCPConfig(path string) (map[string]any, error) {
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var f struct {
+		MCPServers map[string]struct {
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	servers := map[string]any{}
+	for name, s := range f.MCPServers {
+		servers[name] = map[string]any{"command": s.Command, "args": s.Args, "env": s.Env}
+	}
+	return map[string]any{"mcp_servers": servers}, nil
+}
+
+func (p *codexProcess) Done() <-chan struct{} { return p.c.done }
+func (p *codexProcess) Err() string           { return p.c.err }
+func (p *codexProcess) Stop()                 { p.c.close() }
+
+// Send starts a turn with text, or queues it for the next turn if one is in
+// progress.
+func (p *codexProcess) Send(text string) error {
+	p.mu.Lock()
+	if p.turn != "" || p.starting {
+		p.queue = append(p.queue, text)
+		p.mu.Unlock()
+		return nil
+	}
+	p.starting = true
+	p.mu.Unlock()
+	return p.startTurn(text)
+}
+
+func (p *codexProcess) startTurn(text string) error {
+	p.mu.Lock()
+	params := map[string]any{
+		"threadId":       p.thread,
+		"input":          []any{map[string]any{"type": "text", "text": text}},
+		"approvalPolicy": cmp.Or(p.settings["approval_policy"], "on-request"),
+		"sandboxPolicy":  codexSandboxPolicy(p.settings),
+	}
+	model := strings.TrimSpace(p.settings["model"])
+	if model != "" {
+		params["model"] = model
+	}
+	if e := strings.TrimSpace(p.settings["effort"]); e != "" {
+		params["effort"] = e
+	}
+	changed := model != "" && model != p.model
+	if changed {
+		p.model = model
+	}
+	p.mu.Unlock()
+	if changed {
+		p.ev.Model(model)
+	}
+	p.ev.Status("working", p.thread)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var r struct{ Turn struct{ ID string } }
+	err := p.c.call(ctx, "turn/start", params, &r)
+	p.mu.Lock()
+	p.starting = false
+	// A quick turn may have completed before its turn/start answer arrived.
+	if err == nil && p.turn == "" && r.Turn.ID != p.finished {
+		p.turn = r.Turn.ID
+	}
+	p.mu.Unlock()
+	if err != nil {
+		p.ev.Output("error", "Codex didn't start the turn: "+err.Error())
+		p.ev.Status("idle", p.thread)
+	}
+	return nil
+}
+
+// codexSandboxPolicy builds a turn's sandbox from the settings.
+func codexSandboxPolicy(s map[string]string) map[string]any {
+	switch s["sandbox"] {
+	case "read-only":
+		return map[string]any{"type": "readOnly"}
+	case "danger-full-access":
+		return map[string]any{"type": "dangerFullAccess"}
+	}
+	return map[string]any{"type": "workspaceWrite", "networkAccess": s["network"] == "on"}
+}
+
+func (p *codexProcess) Interrupt() error {
+	p.mu.Lock()
+	turn := p.turn
+	p.mu.Unlock()
+	if turn == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return p.c.call(ctx, "turn/interrupt", map[string]any{"threadId": p.thread, "turnId": turn}, nil)
+}
+
+// SetLive changes a setting for the next turn; Codex takes them with each turn.
+func (p *codexProcess) SetLive(key, value string) error {
+	switch key {
+	case "model", "effort", "approval_policy", "sandbox", "network":
+		p.mu.Lock()
+		p.settings[key] = value
+		p.mu.Unlock()
+		return nil
+	}
+	return fmt.Errorf("%s can't change while codex runs", key)
+}
+
+func (p *codexProcess) Answer(id string, allow bool, note string) error {
+	p.mu.Lock()
+	ap, ok := p.approvals[id]
+	delete(p.approvals, id)
+	turn := p.turn
+	p.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("no pending approval %s", id)
+	}
+	var result any
+	switch ap.method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		result = map[string]any{"decision": map[bool]string{true: "accept", false: "decline"}[allow]}
+	case "item/permissions/requestApproval":
+		var r struct{ Permissions json.RawMessage }
+		json.Unmarshal(ap.params, &r)
+		if allow {
+			result = map[string]any{"permissions": r.Permissions, "scope": "turn"}
+		} else {
+			result = map[string]any{"permissions": map[string]any{}}
+		}
+	case "mcpServer/elicitation/request":
+		result = map[string]any{"action": map[bool]string{true: "accept", false: "decline"}[allow]}
+	default:
+		return fmt.Errorf("unknown approval %s", ap.method)
+	}
+	if err := p.c.respond(ap.id, result); err != nil {
+		return err
+	}
+	// Codex has no place for a note with a decision; tell it in the turn.
+	if !allow && strings.TrimSpace(note) != "" && turn != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
+			"input": []any{map[string]any{"type": "text", "text": "[chit] The human denied that: " + note}}}, nil)
+	}
+	p.ev.Status("working", p.thread)
+	return nil
+}
+
+// handle receives Codex's requests and notifications.
+func (p *codexProcess) handle(m codexMessage) {
+	if len(m.ID) > 0 {
+		p.request(m)
+		return
+	}
+	switch m.Method {
+	case "turn/started":
+		var n struct{ Turn struct{ ID string } }
+		json.Unmarshal(m.Params, &n)
+		p.mu.Lock()
+		p.turn = n.Turn.ID
+		p.mu.Unlock()
+		p.ev.Status("working", p.thread)
+	case "turn/completed":
+		var n struct {
+			Turn struct {
+				ID, Status string
+				Error      *struct{ Message string }
+			}
+		}
+		json.Unmarshal(m.Params, &n)
+		switch {
+		case n.Turn.Status == "interrupted":
+			p.ev.Output("error", "Interrupted.")
+		case n.Turn.Status == "failed":
+			msg := "the turn failed"
+			if n.Turn.Error != nil && n.Turn.Error.Message != "" {
+				msg = n.Turn.Error.Message
+			}
+			p.ev.Output("error", msg)
+		}
+		p.mu.Lock()
+		p.turn, p.finished = "", n.Turn.ID
+		p.approvals = map[string]codexApproval{}
+		next := ""
+		if len(p.queue) > 0 {
+			next = strings.Join(p.queue, "\n\n")
+			p.queue = nil
+			p.starting = true
+		}
+		p.mu.Unlock()
+		if next != "" {
+			go p.startTurn(next)
+		} else {
+			p.ev.Status("idle", p.thread)
+		}
+	case "item/started":
+		var n struct{ Item json.RawMessage }
+		json.Unmarshal(m.Params, &n)
+		if s := p.describeItem(n.Item); s != "" {
+			p.ev.Output("tool", s)
+		}
+	case "item/completed":
+		var n struct {
+			Item struct{ Type, Text string }
+		}
+		json.Unmarshal(m.Params, &n)
+		if n.Item.Type == "agentMessage" && strings.TrimSpace(n.Item.Text) != "" {
+			p.ev.Output("text", n.Item.Text)
+		}
+	case "model/rerouted":
+		var n struct{ ToModel string }
+		json.Unmarshal(m.Params, &n)
+		if n.ToModel != "" {
+			p.mu.Lock()
+			p.model = n.ToModel
+			p.mu.Unlock()
+			p.ev.Model(n.ToModel)
+		}
+	case "error":
+		var n struct {
+			Error     struct{ Message string }
+			WillRetry bool
+		}
+		json.Unmarshal(m.Params, &n)
+		if !n.WillRetry && n.Error.Message != "" {
+			p.ev.Output("error", n.Error.Message)
+		}
+	}
+}
+
+// describeItem describes, on one line, a tool the agent started to use, or
+// returns "" for anything else.
+func (p *codexProcess) describeItem(raw json.RawMessage) string {
+	var it struct {
+		Type, ID, Command, Server, Tool, Query, Prompt, Path string
+		Arguments                                            json.RawMessage
+		Changes                                              []struct{ Path string }
+	}
+	json.Unmarshal(raw, &it)
+	switch it.Type {
+	case "commandExecution":
+		return "Shell: " + truncate(unwrapShell(it.Command), 200)
+	case "fileChange":
+		var paths []string
+		for _, c := range it.Changes {
+			paths = append(paths, c.Path)
+		}
+		p.mu.Lock()
+		p.files[it.ID] = paths
+		p.mu.Unlock()
+		return "Edit: " + truncate(strings.Join(paths, ", "), 200)
+	case "mcpToolCall":
+		return fmt.Sprintf("%s.%s %s", it.Server, it.Tool, truncate(string(it.Arguments), 200))
+	case "dynamicToolCall":
+		return it.Tool + " " + truncate(string(it.Arguments), 200)
+	case "webSearch":
+		return "WebSearch: " + truncate(it.Query, 200)
+	case "collabAgentToolCall":
+		return "Subagent: " + truncate(strings.Join(strings.Fields(it.Prompt), " "), 200)
+	case "imageView":
+		return "View image: " + it.Path
+	}
+	return ""
+}
+
+// shellWrapper matches how Codex runs commands: through a login shell.
+var shellWrapper = regexp.MustCompile(`^\S*/(?:ba|z)?sh -lc (.*)$`)
+
+// unwrapShell returns the command a shell wrapper runs, for showing.
+func unwrapShell(cmd string) string {
+	m := shellWrapper.FindStringSubmatch(cmd)
+	if m == nil {
+		return cmd
+	}
+	s := m[1]
+	if len(s) >= 2 && (s[0] == '\'' || s[0] == '"') && s[len(s)-1] == s[0] {
+		s = s[1 : len(s)-1]
+		if m[1][0] == '\'' {
+			s = strings.ReplaceAll(s, `'\''`, `'`)
+		}
+	}
+	return s
+}
+
+// request handles a request from Codex: approvals go to the human, chit's own
+// MCP tools are approved at once, and anything chit can't answer is refused.
+func (p *codexProcess) request(m codexMessage) {
+	id := "codex-" + strings.Trim(string(m.ID), `"`)
+	approve := func(tool string, input any) {
+		b, _ := json.Marshal(input)
+		p.mu.Lock()
+		p.approvals[id] = codexApproval{id: m.ID, method: m.Method, params: m.Params}
+		p.mu.Unlock()
+		p.ev.Approval(id, tool, b)
+		p.ev.Status("approval", p.thread)
+	}
+	switch m.Method {
+	case "item/commandExecution/requestApproval":
+		var r struct {
+			Command, Cwd, Reason string
+		}
+		json.Unmarshal(m.Params, &r)
+		in := map[string]any{"command": unwrapShell(r.Command), "cwd": r.Cwd}
+		if r.Reason != "" {
+			in["reason"] = r.Reason
+		}
+		approve("Shell", in)
+	case "item/fileChange/requestApproval":
+		var r struct {
+			ItemID, Reason, GrantRoot string
+		}
+		json.Unmarshal(m.Params, &r)
+		p.mu.Lock()
+		paths := p.files[r.ItemID]
+		p.mu.Unlock()
+		in := map[string]any{"files": paths}
+		if r.Reason != "" {
+			in["reason"] = r.Reason
+		}
+		if r.GrantRoot != "" {
+			in["grant_root"] = r.GrantRoot
+		}
+		approve("Edit files", in)
+	case "item/permissions/requestApproval":
+		var r struct {
+			Reason      string
+			Permissions json.RawMessage
+		}
+		json.Unmarshal(m.Params, &r)
+		approve("Permissions", map[string]any{"permissions": r.Permissions, "reason": r.Reason})
+	case "mcpServer/elicitation/request":
+		var r struct {
+			ServerName, Message, Mode, URL string
+		}
+		json.Unmarshal(m.Params, &r)
+		if r.ServerName == "chit" {
+			p.c.respond(m.ID, map[string]any{"action": "accept"}) // chit's tools need no approval
+			return
+		}
+		in := map[string]any{"message": r.Message}
+		if r.URL != "" {
+			in["url"] = r.URL
+		}
+		approve("MCP "+r.ServerName, in)
+	case "item/tool/requestUserInput":
+		var r struct{ Questions json.RawMessage }
+		json.Unmarshal(m.Params, &r)
+		p.c.respond(m.ID, map[string]any{"answers": map[string]any{}})
+		p.ev.Output("error", "Codex asked questions that chit can't pass on yet, so they went unanswered: "+truncate(string(r.Questions), 500))
+	default:
+		p.c.respondError(m.ID, "chit doesn't handle "+m.Method)
+	}
+}

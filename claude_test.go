@@ -20,6 +20,10 @@ func TestMain(m *testing.M) {
 		fakeClaude()
 		return
 	}
+	if os.Getenv("FAKE_CODEX_FOR_CHIT") == "1" {
+		fakeCodex()
+		return
+	}
 	os.Exit(m.Run())
 }
 

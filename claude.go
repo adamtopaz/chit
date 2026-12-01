@@ -566,8 +566,8 @@ func readClaudeSession(path string) (SessionInfo, error) {
 				if e.Type == "user" {
 					who, lastPrompt = "you", len(s.Recent)
 					// A batch that chit delivered, rather than something typed.
-					if m := chitBatch.FindStringSubmatch(text); m != nil {
-						who, text = cmp.Or(m[1], m[2])+" via chit", truncate(text[len(m[0]):], 120)
+					if from, rest, ok := chitDelivery(text); ok {
+						who, text = from+" via chit", truncate(rest, 120)
 					}
 				}
 				s.Recent = append(s.Recent, who+": "+text)
@@ -587,6 +587,17 @@ func readClaudeSession(path string) (SessionInfo, error) {
 // chitBatch matches the start of the messages that chit delivers to an agent,
 // capturing the first sender.
 var chitBatch = regexp.MustCompile(`^\[chit\] (?:A new message|\d+ new messages): — (?:direct message from (\S+)|#\S+, posted by (\S+))[^:]*: `)
+
+// chitDelivery reports whether text, with its whitespace collapsed, starts
+// like a batch of messages that chit delivered, and if so returns the first
+// sender and the rest of the text.
+func chitDelivery(text string) (from, rest string, ok bool) {
+	m := chitBatch.FindStringSubmatch(text)
+	if m == nil {
+		return "", "", false
+	}
+	return cmp.Or(m[1], m[2]), text[len(m[0]):], true
+}
 
 // claudeEntries parses the transcript lines in b. If partial, b starts in the
 // middle of a line, which it skips.
