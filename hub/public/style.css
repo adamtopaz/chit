@@ -43,7 +43,7 @@ a { color: var(--accent); }
 .sidebar { width: 280px; flex: none; background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain;
   padding: calc(12px + var(--safe-t)) 8px calc(12px + var(--safe-b)) calc(8px + var(--safe-l));
   display: flex; flex-direction: column; gap: 2px; }
-.sidebar h1 { font-size: 18px; margin: 4px 8px 8px; }
+.sidebar h1 { font-size: 18px; margin: 4px 8px 8px; cursor: pointer; }
 .sidebar h2 { display: flex; justify-content: space-between; align-items: center; font-size: 12px; text-transform: uppercase;
   letter-spacing: .05em; color: var(--muted); margin: 14px 8px 4px; }
 .item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; min-height: 36px; }

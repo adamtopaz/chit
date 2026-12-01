@@ -588,7 +588,12 @@ function renderSidebar() {
   const v = S.view;
   const item = (cls, active, onclick, ...kids) => el("div", { class: `item ${cls} ${active ? "active" : ""}`, onclick }, ...kids);
   const badge = (conv) => (S.unread.get(conv) ? el("span", { class: "badge" }, S.unread.get(conv)) : null);
-  const kids = [el("h1", {}, "chit", S.hub.version ? el("span", { class: "vtag", title: "The hub's version of chit" }, S.hub.version) : null)];
+  const kids = [el("h1", { title: "Home", onclick: () => go({ type: "home" }) }, "chit", S.hub.version ? el("span", { class: "vtag", title: "The hub's version of chit" }, S.hub.version) : null)];
+
+  // Home: what needs you, recent conversations, and every agent and machine.
+  const unread = [...S.unread.values()].reduce((n, c) => n + c, 0);
+  kids.push(item("", v.type === "home", () => go({ type: "home" }), el("span", { class: "name" }, "Home"),
+    unread ? el("span", { class: "sub", title: "Unread messages" }, `${unread} unread`) : null));
 
   if (S.approvals.size) {
     kids.push(item("attention", v.type === "approvals", () => go({ type: "approvals" }), el("span", { class: "dot approval" }), el("span", { class: "name" }, "Waiting for approval"), el("span", { class: "badge" }, S.approvals.size)));
