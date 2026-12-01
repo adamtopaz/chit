@@ -143,6 +143,8 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   chevron: '<path d="M9 6l6 6-6 6"/>',
   down: '<path d="M6 9l6 6 6-6"/>',
+  alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
 };
 
 function icon(name) {
@@ -180,7 +182,12 @@ function ago(t) {
   return new Date(t).toLocaleDateString();
 }
 
-const clock = (t) => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const clock = (t) => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+// when is a short time: "4:09 PM" today, "Dec 1, 4:09 PM" otherwise.
+const when = (t) => (new Date(t).toDateString() === new Date().toDateString()
+  ? new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+  : clock(t));
 
 // base64url, as WebAuthn data travels to and from the hub.
 const b64u = {
@@ -403,6 +410,12 @@ function apply(ev) {
       const m = ev.message;
       const list = S.messages.get(m.conv);
       if (list && !list.some((x) => x.id === m.id)) list.push(m);
+      // The hub has a message sent from here: it's no longer "sending".
+      if (m.sender === "human" && sending.has(m.conv)) {
+        const s = sending.get(m.conv);
+        const i = s.findIndex((x) => x.body === m.body);
+        if (i >= 0) sending.set(m.conv, s.filter((_, j) => j !== i));
+      }
       const open = convOf(S.view) === m.conv && !document.hidden;
       if (!open && m.sender !== "human" && m.kind === "message") S.unread.set(m.conv, (S.unread.get(m.conv) || 0) + 1);
       if (m.conv.startsWith("dm:") && !S.agentDms.some((d) => d.conv === m.conv)) {
@@ -798,6 +811,14 @@ function growTextarea(ta) {
   ta.style.height = `${Math.min(ta.scrollHeight + 2, window.innerHeight * 0.4)}px`;
 }
 
+function replyingBar(conv) {
+  const m = (S.messages.get(conv) ?? []).find((x) => x.id === S.replyTo);
+  return el("div", { class: "replying" },
+    el("button", { type: "button", class: "quote", onclick: () => scrollToMessage(S.replyTo) },
+      "Replying to ", el("b", {}, m ? senderName(m) : `#${S.replyTo}`), m ? ` ${snippet(m.body, 60)}` : ""),
+    el("button", { type: "button", class: "link x", "aria-label": "Cancel the reply", title: "Cancel the reply", onclick: () => { S.replyTo = null; rebuildComposer(); } }, icon("x")));
+}
+
 function composerFor(conv) {
   const ta = el("textarea", {
     rows: 1,
@@ -827,13 +848,23 @@ function composerFor(conv) {
         growTextarea(ta);
         S.drafts.delete(conv);
         const replying = S.replyTo;
+        // The message shows at once, faded, until the hub has it.
+        const mine = { body };
+        sending.set(conv, [...(sending.get(conv) ?? []), mine]);
+        renderMessages(false);
+        const done = () => sending.set(conv, (sending.get(conv) ?? []).filter((x) => x !== mine));
         try {
-          await api("POST", "/api/messages", { conv, body, reply_to: replying });
+          const m = await api("POST", "/api/messages", { conv, body, reply_to: replying });
+          done();
+          const list = S.messages.get(conv);
+          if (list && !list.some((x) => x.id === m.id)) list.push(m);
           if (replying) {
             S.replyTo = null;
             rebuildComposer();
-          }
+          } else if (convOf(S.view) === conv) renderMessages(false);
         } catch (err) {
+          done();
+          if (convOf(S.view) === conv) renderMessages(true);
           ta.value = body;
           growTextarea(ta);
           alert(err.message);
@@ -841,7 +872,7 @@ function composerFor(conv) {
       },
     },
     el("div", { class: "box" },
-      S.replyTo ? el("div", { class: "replying" }, `Replying to #${S.replyTo} `, el("button", { type: "button", class: "link", onclick: () => { S.replyTo = null; rebuildComposer(); } }, "cancel")) : null,
+      S.replyTo ? replyingBar(conv) : null,
       ta),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
     S.view.type === "agent" && S.agents.has(S.view.id) ? agentControls(S.agents.get(S.view.id)) : null,
@@ -857,6 +888,111 @@ function emptyConversation() {
   if (a && m && !m.online) return `No messages yet. ${m.name} is offline: start chit host there to talk to ${a.name}.`;
   return "No messages yet. Say hello: the agent starts when you send one.";
 }
+
+// ---------- the conversation ----------
+
+const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+// dayLabel names the day of t: Today, Yesterday, a weekday this week, or a date.
+function dayLabel(t) {
+  const d = new Date(t);
+  const now = new Date();
+  const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 86400000);
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days > 1 && days < 7) return d.toLocaleDateString([], { weekday: "long" });
+  return d.toLocaleDateString([], { month: "short", day: "numeric", ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}) });
+}
+
+const senderName = (m) => (m.sender === "human" ? "You" : m.sender_name);
+
+// snippet is a message's start, as plain text, for quoting it.
+const snippet = (body, n = 90) => {
+  const t = String(body).replace(/```[\s\S]*?```/g, "[code]").replace(/[`*_#>\[\]]/g, "").replace(/\s+/g, " ").trim();
+  return t.length > n ? t.slice(0, n - 1) + "…" : t;
+};
+
+function scrollToMessage(id) {
+  const target = document.querySelector(`.thread .msg[data-id="${id}"]`);
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.remove("flash");
+  void target.offsetWidth;
+  target.classList.add("flash");
+}
+
+function replyTo(m) {
+  S.replyTo = m.id;
+  rebuildComposer();
+  document.querySelector(".composer textarea")?.focus();
+}
+
+function messageEl(m, { cont, quoted, sending }) {
+  const mine = m.sender === "human";
+  return el("div", { class: `msg ${mine ? "mine" : ""} ${cont ? "cont" : ""} ${sending ? "sending" : ""}`, "data-id": m.id },
+    cont ? null : el("div", { class: "meta" },
+      el("span", { class: "who" }, senderName(m)),
+      el("time", { title: clock(m.created_at) }, sending ? "Sending…" : timeOf(m.created_at)),
+      sending ? null : el("span", { class: "id" }, `#${m.id}`)),
+    m.reply_to
+      ? el("button", { type: "button", class: "quote", title: "Show the message it replies to", onclick: () => scrollToMessage(m.reply_to) },
+          el("b", {}, quoted ? senderName(quoted) : `#${m.reply_to}`), quoted ? ` ${snippet(quoted.body)}` : " an earlier message")
+      : null,
+    el("div", { class: "bubble md", html: markdown(m.body) }),
+    S.view.type === "board" && !sending ? el("button", { type: "button", class: "link reply", onclick: () => replyTo(m) }, "Reply") : null);
+}
+
+// A run of tool calls: collapsed to a summary, and one line per call when
+// opened. A line's full text shows when it's tapped.
+const openActivity = new Set(); // the first message id of each opened run, across renders
+
+function activityRun(first) {
+  const summary = el("summary", {});
+  const rows = el("div", { class: "tools" });
+  const box = el("details", { class: "activity", ontoggle: () => (box.open ? openActivity.add(first) : openActivity.delete(first)) }, summary, rows);
+  if (openActivity.has(first)) box.open = true;
+  let n = 0;
+  return {
+    el: box,
+    add(body) {
+      const m = /^([A-Za-z_][\w .()-]{0,40}?)(?::\s+|\s+(?=[{[]))([\s\S]*)$/.exec(body);
+      const name = m ? m[1] : body;
+      const arg = m ? m[2] : "";
+      rows.append(el("div", { class: "tool", title: body, onclick: (e) => e.currentTarget.classList.toggle("open") }, el("b", {}, name), arg ? el("span", { class: "arg" }, arg) : null));
+      n++;
+      summary.replaceChildren(el("span", {}, `${n} tool ${n === 1 ? "call" : "calls"}`), el("span", { class: "last" }, name));
+    },
+  };
+}
+
+const errorish = (body) => /\b(error|exited|failed|crashed|overloaded)\b/i.test(body);
+
+function eventEl(m, last) {
+  if (!errorish(m.body)) return el("div", { class: `event ${/denied|wasn't|ended/i.test(m.body) ? "warn" : ""}` }, m.body);
+  // An error is a banner; the latest, while the agent is stopped by it,
+  // offers to start it again.
+  const a = S.view.type === "agent" ? S.agents.get(S.view.id) : null;
+  const again = last && a && agentStatus(a) === "error"
+    ? el("button", { type: "button", onclick: () => act(a, "start") }, icon("play"), "Start again")
+    : null;
+  return el("div", { class: "event-card" }, icon("alert"), el("div", { class: "t" }, m.body), again);
+}
+
+// working says what the open agent is doing, at the end of its conversation.
+function workingRow(list) {
+  if (S.view.type !== "agent") return null;
+  const a = S.agents.get(S.view.id);
+  const st = a && agentStatus(a);
+  if (st === "working" || st === "starting") {
+    const last = list[list.length - 1];
+    const doing = last?.kind === "activity" ? last.body : "";
+    return el("div", { class: "working" }, el("span", { class: "dot working" }), el("span", { class: "t" }, doing ? `Working · ${doing}` : st === "starting" ? "Starting…" : "Working…"));
+  }
+  if (st === "background") return el("div", { class: "working" }, el("span", { class: "dot background" }), el("span", { class: "t" }, "Background tasks are running"));
+  return null;
+}
+
+const sending = new Map(); // conv -> messages sent but not yet confirmed by the hub
 
 function renderMessages(keepScroll) {
   const box = document.getElementById("messages");
@@ -878,39 +1014,46 @@ function renderMessages(keepScroll) {
   const scroll = () => {
     if (!keepScroll || atBottom || newApproval) box.scrollTop = box.scrollHeight;
   };
-  if (!list || !list.length) {
-    thread.replaceChildren(...(aps.length ? [] : [el("div", { class: "empty" }, list ? emptyConversation() : "Loading…")]));
-    scroll();
-    return;
+  if (!list) {
+    thread.replaceChildren(el("div", { class: "empty" }, "Loading…"));
+    return scroll();
   }
+  const byId = new Map(list.map((m) => [m.id, m]));
+  const lastError = list.findLastIndex((m) => m.kind === "event" && errorish(m.body));
   const kids = [];
-  let activity = null;
-  for (const m of list) {
+  let run = null;
+  let prev = null;
+  let day = null;
+  list.forEach((m, n) => {
+    const d = new Date(m.created_at).toDateString();
+    if (d !== day) {
+      kids.push(el("div", { class: "day" }, dayLabel(m.created_at)));
+      day = d;
+      prev = run = null;
+    }
     if (m.kind === "activity") {
-      if (!activity) {
-        activity = el("details", { class: "activity" }, el("summary", {}));
-        kids.push(activity);
+      if (!run) {
+        run = activityRun(m.id);
+        kids.push(run.el);
       }
-      activity.append(el("div", {}, m.body));
-      activity.firstChild.textContent = `${activity.childElementCount - 1} tool ${activity.childElementCount - 1 === 1 ? "call" : "calls"}`;
-      continue;
+      run.add(m.body);
+      return;
     }
-    activity = null;
+    run = null;
     if (m.kind === "event") {
-      kids.push(el("div", { class: `event ${/fail|error|ended|denied|wasn't/i.test(m.body) ? "error" : ""}` }, m.body));
-      continue;
+      kids.push(eventEl(m, n === lastError));
+      prev = null;
+      return;
     }
-    const mine = m.sender === "human";
-    kids.push(
-      el("div", { class: `msg ${mine ? "mine" : ""}` },
-        el("div", { class: "meta" },
-          el("span", { class: "who" }, mine ? "you" : m.sender_name),
-          el("span", {}, `#${m.id} · ${clock(m.created_at)}`),
-          m.reply_to ? el("span", {}, `↩ #${m.reply_to}`) : null,
-          S.view.type === "board" ? el("button", { class: "link", onclick: () => { S.replyTo = m.id; rebuildComposer(); document.querySelector(".composer textarea")?.focus(); } }, "reply") : null),
-        el("div", { class: "bubble md", html: markdown(m.body) })),
-    );
-  }
+    // Messages from the same sender within a few minutes share one header.
+    const cont = !!prev && prev.sender === m.sender && !m.reply_to && new Date(m.created_at) - new Date(prev.created_at) < 5 * 60e3;
+    kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null }));
+    prev = m;
+  });
+  for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, created_at: Date.now() }, { sending: true }));
+  const working = workingRow(list);
+  if (working) kids.push(working);
+  if (!kids.length && !aps.length) kids.push(el("div", { class: "empty" }, emptyConversation()));
   thread.replaceChildren(...kids);
   scroll();
 }
@@ -1164,7 +1307,7 @@ function approvalCard(ap, withAgent) {
     el("div", { class: "ap-head" },
       el("span", { class: "dot approval" }),
       el("span", { class: "ap-title" }, ...(withAgent ? [el("b", {}, who), " wants to use "] : ["Wants to use "]), el("b", {}, ap.tool)),
-      el("span", { class: "ap-time" }, clock(ap.created_at))),
+      el("span", { class: "ap-time", title: clock(ap.created_at) }, when(ap.created_at))),
     el("div", { class: "ap-body" }, ...approvalBody(ap.tool, ap.input)),
     el("div", { class: "ap-answer" }, note, el("div", { class: "ap-buttons" }, ...buttons)));
 }

@@ -96,22 +96,58 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 
 .messages { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   padding: 16px calc(16px + var(--safe-r)) 16px 16px; display: flex; flex-direction: column; gap: 12px; }
-.thread, .pending { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+/* The conversation: a centred column, in day sections, with runs of messages
+   from one sender under one header. */
+.thread, .pending { display: flex; flex-direction: column; gap: 14px; min-width: 0; width: 100%; max-width: 880px; margin: 0 auto; }
 .thread { flex: 1; }
 .pending:empty { display: none; }
 .empty { color: var(--muted); text-align: center; margin: auto; max-width: 420px; padding: 0 12px; }
-.msg { max-width: min(820px, 100%); min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.msg .meta { font-size: 12px; color: var(--muted); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.msg .meta .who { font-weight: 600; color: var(--text); }
-.msg .bubble { background: var(--theirs); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-width: 0; overflow-wrap: break-word; }
-.msg.mine { align-self: flex-end; max-width: min(680px, 88%); }
+.day { display: flex; align-items: center; gap: 12px; font-size: 12px; font-weight: 600; color: var(--muted); margin: 6px 0 -2px; }
+.day::before, .day::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.msg { max-width: 100%; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.msg.cont { margin-top: -10px; }
+.msg .meta { font-size: 12px; color: var(--muted); display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 0 2px; }
+.msg .meta .who { font-weight: 600; font-size: 13px; color: var(--text); }
+.msg .meta .id { display: none; }
+.msg .bubble { background: var(--theirs); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-width: 0; max-width: 100%; overflow-wrap: break-word; }
+.msg.mine { align-self: flex-end; align-items: flex-end; max-width: min(640px, 80%); }
 .msg.mine .meta { justify-content: flex-end; }
 .msg.mine .bubble { background: var(--mine); border-color: transparent; }
-.activity { font-size: 13px; color: var(--muted); max-width: min(820px, 100%); }
-.activity summary { cursor: pointer; padding: 2px 0; }
-.activity div { padding-left: 16px; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
-.event { font-size: 13px; color: var(--muted); font-style: italic; text-align: center; align-self: center; max-width: 90%; white-space: pre-wrap; }
-.event.error { color: var(--error); }
+.msg.sending { opacity: .55; }
+.msg.flash .bubble { animation: flash 1.4s ease-out; }
+@keyframes flash { 0%, 30% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); } }
+.msg .quote, .replying .quote { display: block; text-align: left; max-width: 100%; border: none; border-left: 3px solid var(--line); border-radius: 0;
+  background: none; padding: 1px 0 1px 9px; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg .quote b, .replying .quote b { color: var(--text); font-weight: 600; }
+.msg.mine .quote { align-self: flex-end; }
+.msg .reply { align-self: flex-start; font-size: 12px; padding: 0 2px; }
+.msg.mine .reply { align-self: flex-end; }
+@media (hover: hover) {
+  .msg:hover .meta .id { display: inline; }
+  .msg .reply { visibility: hidden; }
+  .msg:hover .reply, .msg .reply:focus-visible { visibility: visible; }
+}
+/* Tool calls: a summary line, and one row per call when opened. */
+.activity { font-size: 13px; color: var(--muted); max-width: 100%; }
+.activity summary { cursor: pointer; padding: 2px 2px; display: flex; gap: 8px; align-items: baseline; list-style: none; }
+.activity summary::-webkit-details-marker { display: none; }
+.activity summary::before { content: "▸"; font-size: 11px; transition: transform .12s; }
+.activity[open] summary::before { transform: rotate(90deg); }
+.activity summary .last { font-family: var(--mono); font-size: 12px; opacity: .8; }
+.activity .tools { margin: 4px 0 2px 4px; border-left: 2px solid var(--line); padding-left: 10px; display: flex; flex-direction: column; }
+.activity .tool { display: flex; gap: 8px; font-size: 12px; line-height: 1.6; min-width: 0; cursor: pointer; }
+.activity .tool b { font-weight: 600; color: var(--text); flex: none; }
+.activity .tool .arg { font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.activity .tool.open .arg { white-space: pre-wrap; overflow-wrap: anywhere; }
+.event { font-size: 12px; color: var(--muted); text-align: center; align-self: center; max-width: 90%; white-space: pre-wrap; }
+.event.warn { color: var(--error); }
+.event-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: var(--radius); font-size: 14px;
+  border: 1px solid color-mix(in srgb, var(--error) 45%, var(--line)); background: color-mix(in srgb, var(--error) 7%, var(--panel)); }
+.event-card > svg.i { color: var(--error); margin-top: 1px; }
+.event-card .t { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.event-card button { flex: none; }
+.working { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); padding: 2px; min-width: 0; }
+.working .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
 /* Rendered Markdown inside messages. */
 .md > :first-child { margin-top: 0; }
@@ -137,11 +173,15 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .md .katex-display { margin: 0; }
 .md .math-pending { font-family: var(--mono); color: var(--muted); }
 
+/* On wide screens the composer lines up with the conversation's column. */
 .composer { flex: none; display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; background: var(--panel); border-top: 1px solid var(--line);
-  padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); }
+  padding: 10px max(calc(14px + var(--safe-r)), calc((100% - 880px) / 2)) calc(10px + var(--safe-b)) max(calc(14px + var(--safe-l)), calc((100% - 880px) / 2)); }
 .composer .box { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .composer textarea { resize: none; min-height: 42px; max-height: 40vh; line-height: 1.4; overflow-y: auto; }
-.composer .replying { font-size: 12px; color: var(--muted); }
+.composer .replying { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.composer .replying .quote { flex: 1; min-width: 0; }
+.composer .replying .x { padding: 2px; }
+.composer .replying .x svg.i { width: 15px; height: 15px; }
 /* The agent's model and effort: a row of chips under the message box. */
 .composer .controls { flex-basis: 100%; display: flex; gap: 6px; min-width: 0; margin-top: -2px; }
 .chip { position: relative; display: inline-flex; align-items: center; gap: 3px; min-width: 0; max-width: 100%;
@@ -232,7 +272,7 @@ legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
   .topbar .actions .label { display: none; }
   .topbar .actions button { padding: 7px; }
   .messages { padding-left: calc(10px + var(--safe-l)); padding-right: calc(10px + var(--safe-r)); gap: 10px; }
-  .msg.mine { max-width: 90%; }
+  .msg.mine { max-width: 88%; }
   .msg .bubble { padding: 9px 12px; }
   .composer { padding-left: calc(10px + var(--safe-l)); padding-right: calc(10px + var(--safe-r)); }
   .composer .send-label { display: none; }
