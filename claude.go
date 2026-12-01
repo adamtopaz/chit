@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -39,11 +41,112 @@ func (claudeRuntime) Version() string {
 	return strings.TrimSpace(string(out))
 }
 
+// claudeModelList is what Claude Code says about its models.
+type claudeModelList struct {
+	names   []string // full model names, such as claude-opus-5-5
+	efforts []string // the reasoning efforts any of them supports
+	def     string   // the model Claude Code uses when none is set
+}
+
+// claudeModels caches the list. Getting it starts claude, so it's done once.
+var claudeModels struct {
+	once sync.Once
+	list claudeModelList
+}
+
+func loadClaudeModels() claudeModelList {
+	claudeModels.once.Do(func() { claudeModels.list = fetchClaudeModels() })
+	return claudeModels.list
+}
+
+// fetchClaudeModels asks Claude Code for its models, as the Agent SDK does:
+// it starts claude headless and sends the initialize control request, whose
+// reply lists them. That sends no prompt, so it costs nothing, and the
+// session isn't saved. It returns an empty list if claude doesn't answer.
+func fetchClaudeModels() claudeModelList {
+	var list claudeModelList
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, claudeCommand(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+		"--verbose", "--no-session-persistence", "--strict-mcp-config")
+	cmd.Dir = os.TempDir()
+	cmd.Env = envWithout(os.Environ(), "CHIT_")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return list
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return list
+	}
+	defer func() {
+		stdin.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	fmt.Fprintln(stdin, `{"type":"control_request","request_id":"chit-models","request":{"subtype":"initialize"}}`)
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(nil, 16<<20)
+	for sc.Scan() {
+		var msg struct {
+			Type     string
+			Response struct {
+				Subtype   string
+				RequestID string `json:"request_id"`
+				Response  struct {
+					Models []struct {
+						Value                 string
+						ResolvedModel         string   `json:"resolvedModel"`
+						SupportedEffortLevels []string `json:"supportedEffortLevels"`
+					}
+				}
+			}
+		}
+		if json.Unmarshal(sc.Bytes(), &msg) != nil || msg.Type != "control_response" || msg.Response.RequestID != "chit-models" {
+			continue
+		}
+		if msg.Response.Subtype != "success" {
+			return list
+		}
+		seen := map[string]bool{}
+		for _, m := range msg.Response.Response.Models {
+			name := cmp.Or(m.ResolvedModel, m.Value)
+			if m.Value == "default" {
+				list.def = name
+			}
+			if name != "" && !seen[name] {
+				seen[name] = true
+				list.names = append(list.names, name)
+			}
+			for _, e := range m.SupportedEffortLevels {
+				if !slices.Contains(list.efforts, e) {
+					list.efforts = append(list.efforts, e)
+				}
+			}
+		}
+		return list
+	}
+	return list
+}
+
 func (claudeRuntime) Settings() []Setting {
+	models := loadClaudeModels()
+	names := models.names
+	if len(names) == 0 {
+		names = []string{"fable", "opus", "sonnet", "haiku"} // claude didn't say; its aliases
+	}
+	efforts := models.efforts
+	if len(efforts) == 0 {
+		efforts = []string{"low", "medium", "high", "xhigh", "max"}
+	}
+	modelHelp := "A full model name, or an alias such as opus, which follows the latest model of its kind. Empty uses Claude Code's default"
+	if models.def != "" {
+		modelHelp += ", " + models.def
+	}
 	return []Setting{
-		{Key: "model", Label: "Model", Type: "select", Options: []string{"", "fable", "opus", "sonnet", "haiku"},
-			Custom: true, Live: true, Help: "An alias or a full model name. Empty uses Claude Code's default."},
-		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: []string{"", "low", "medium", "high", "xhigh", "max"}},
+		{Key: "model", Label: "Model", Type: "select", Options: append([]string{""}, names...),
+			Custom: true, Live: true, Help: modelHelp + "."},
+		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: append([]string{""}, efforts...)},
 		{Key: "permission_mode", Label: "Permission mode", Type: "select",
 			Options: []string{"default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"}, Live: true,
 			Help: "default asks you before each tool that needs permission."},

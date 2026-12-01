@@ -35,7 +35,7 @@ func fakeClaude() {
 		fmt.Println("9.9.9 (Fake Claude)")
 		return
 	}
-	if f := os.Getenv("FAKE_CLAUDE_ARGS"); f != "" {
+	if f := os.Getenv("FAKE_CLAUDE_ARGS"); f != "" && !slices.Contains(os.Args, "--no-session-persistence") {
 		os.WriteFile(f, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
 	}
 	if i := slices.Index(os.Args, "--resume"); i > 0 && os.Args[i+1] == "missing-session" {
@@ -59,6 +59,14 @@ func fakeClaude() {
 			case "set_model":
 				fakeModel = "claude-" + cmp.Or(msg.Request.Model, "default") + "-9-9"
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{"model": fakeModel}}})
+			case "initialize":
+				effort := []string{"low", "high"}
+				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{"models": []any{
+					map[string]any{"value": "default", "resolvedModel": "claude-fake-2-0", "supportedEffortLevels": effort},
+					map[string]any{"value": "fake", "resolvedModel": "claude-fake-2-0", "supportedEffortLevels": effort},
+					map[string]any{"value": "claude-fake-1-0", "resolvedModel": "claude-fake-1-0", "supportedEffortLevels": []string{"max"}},
+					map[string]any{"value": "claude-old-0-1"},
+				}}}})
 			case "set_permission_mode", "interrupt":
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{}}})
 			default:
@@ -331,5 +339,25 @@ func TestClaudeSessions(t *testing.T) {
 	}
 	if got := claudeProject("/tmp/claude-1000/x.y_z"); got != filepath.Join(home, "projects", "-tmp-claude-1000-x-y-z") {
 		t.Errorf("claudeProject = %q", got)
+	}
+}
+
+// The model list comes from what Claude Code tells a client that initializes
+// it, with full model names.
+func TestClaudeModels(t *testing.T) {
+	useFakeClaude(t)
+	l := fetchClaudeModels()
+	if want := []string{"claude-fake-2-0", "claude-fake-1-0", "claude-old-0-1"}; !slices.Equal(l.names, want) {
+		t.Errorf("names = %v, want %v", l.names, want)
+	}
+	if want := []string{"low", "high", "max"}; !slices.Equal(l.efforts, want) {
+		t.Errorf("efforts = %v, want %v", l.efforts, want)
+	}
+	if l.def != "claude-fake-2-0" {
+		t.Errorf("default = %q", l.def)
+	}
+	t.Setenv("CHIT_CLAUDE", filepath.Join(t.TempDir(), "missing"))
+	if l := fetchClaudeModels(); len(l.names) != 0 {
+		t.Errorf("without claude: %v", l)
 	}
 }
