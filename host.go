@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -354,9 +355,15 @@ type hubMessage struct {
 	ID     string          `json:"id"`
 	Allow  bool            `json:"allow"`
 	Note   string          `json:"note"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Hub    struct {
+	// In answer: allow for the session, the answers to questions, and the
+	// permission mode to carry out a plan in.
+	Session bool                `json:"session"`
+	Answers map[string][]string `json:"answers"`
+	Mode    string              `json:"mode"`
+	Steer   bool                `json:"steer"` // in deliver: into the turn under way
+	Method  string              `json:"method"`
+	Params  json.RawMessage     `json:"params"`
+	Hub     struct {
 		Version  string `json:"version"`
 		Protocol int    `json:"protocol"`
 	} `json:"hub"` // in sync: the hub's release
@@ -421,7 +428,7 @@ func (h *host) handle(m hubMessage) {
 		}
 	case "deliver":
 		if a := h.agent(id); a != nil {
-			a.do(func() { a.deliver(m.Text) })
+			a.do(func() { a.deliver(m.Text, m.Steer) })
 		}
 	case "action":
 		if a := h.agent(id); a != nil {
@@ -429,7 +436,9 @@ func (h *host) handle(m hubMessage) {
 		}
 	case "answer":
 		if a := h.agent(id); a != nil {
-			a.do(func() { a.answer(m.ID, m.Allow, m.Note) })
+			a.do(func() {
+				a.answer(m.ID, Answer{Allow: m.Allow, Note: m.Note, Session: m.Session, Answers: m.Answers, Mode: m.Mode})
+			})
 		}
 	case "rpc":
 		go func() {
@@ -628,9 +637,13 @@ type agent struct {
 	session   string
 	restart   bool // a setting changed that needs a new process
 	idleTimer *time.Timer
-	approvals map[string]map[string]any // outstanding, to send again after reconnecting
-	lastText  string                    // the last message sent, to send again if resuming fails
-	model     string                    // the model's full name, as the runtime last reported it
+	approvals map[string]map[string]any // outstanding, by the hub's ID, to send again after reconnecting
+	// The runtime's ID of each outstanding approval, by the hub's ID. A
+	// runtime's IDs can repeat (Codex numbers its requests afresh in each
+	// process), so the hub gets IDs of its own, which never do.
+	approvalIDs map[string]string
+	lastText    string // the last message sent, to send again if resuming fails
+	model       string // the model's full name, as the runtime last reported it
 }
 
 func newAgent(h *host, cfg agentConfig) *agent {
@@ -700,6 +713,7 @@ func (a *agent) Status(status, sessionID string) {
 	}
 	if status == "idle" {
 		a.approvals = map[string]map[string]any{}
+		a.approvalIDs = map[string]string{}
 		stopNow = a.restart
 		if a.idleTimer != nil {
 			a.idleTimer.Stop()
@@ -726,10 +740,22 @@ func (a *agent) Model(name string) {
 	a.h.send(map[string]any{"type": "model", "agent": a.cfg.ID, "model": name})
 }
 
-func (a *agent) Approval(id, tool string, input json.RawMessage) {
-	msg := map[string]any{"type": "approval", "agent": a.cfg.ID, "id": id, "tool": tool, "input": input}
+func (a *agent) Approval(r ApprovalRequest) {
+	id := "ap-" + rand.Text()
+	msg := map[string]any{"type": "approval", "agent": a.cfg.ID, "id": id, "tool": r.Tool, "input": r.Input,
+		"kind": cmp.Or(r.Kind, "tool"), "session": r.Session}
+	if len(r.Questions) > 0 {
+		msg["questions"] = r.Questions
+	}
+	if r.Plan != "" {
+		msg["plan"] = r.Plan
+	}
 	a.mu.Lock()
 	a.approvals[id] = msg
+	if a.approvalIDs == nil {
+		a.approvalIDs = map[string]string{}
+	}
+	a.approvalIDs[id] = r.ID
 	a.mu.Unlock()
 	a.h.send(msg)
 }
@@ -800,7 +826,7 @@ func (a *agent) watch(p Process) {
 		a.mu.Unlock()
 		a.Output("error", fmt.Sprintf("Session %s wasn't found on this machine, so this agent starts a new session.", old))
 		if busy && text != "" {
-			a.do(func() { a.deliver(text) })
+			a.do(func() { a.deliver(text, false) })
 			return
 		}
 	}
@@ -814,7 +840,19 @@ func (a *agent) watch(p Process) {
 	a.report()
 }
 
-func (a *agent) deliver(text string) {
+// deliver gives the agent messages. With steer, they go into the turn under
+// way, if there is one, instead of starting the next.
+func (a *agent) deliver(text string, steer bool) {
+	a.mu.Lock()
+	running := a.proc != nil && (a.status == "working" || a.status == "approval")
+	p := a.proc
+	a.mu.Unlock()
+	if steer && running {
+		if err := p.Steer(text); err != nil {
+			a.Output("error", "Couldn't pass the message on: "+err.Error())
+		}
+		return
+	}
 	p, err := a.ensureRunning()
 	if err != nil {
 		a.fail(err.Error())
@@ -861,13 +899,18 @@ func (a *agent) action(name string) {
 	}
 }
 
-func (a *agent) answer(id string, allow bool, note string) {
+func (a *agent) answer(id string, ans Answer) {
 	a.mu.Lock()
 	p := a.proc
+	rid, ok := a.approvalIDs[id]
 	delete(a.approvals, id)
+	delete(a.approvalIDs, id)
 	a.mu.Unlock()
+	if !ok {
+		return // a request of a process that has since ended
+	}
 	if p != nil {
-		if err := p.Answer(id, allow, note); err != nil {
+		if err := p.Answer(rid, ans); err != nil {
 			a.Output("error", "Couldn't pass on the answer: "+err.Error())
 		}
 	}
@@ -938,6 +981,7 @@ func (a *agent) stopProcess() {
 	a.mu.Lock()
 	a.status = "stopped"
 	a.approvals = map[string]map[string]any{}
+	a.approvalIDs = map[string]string{}
 	a.mu.Unlock()
 	a.report()
 }

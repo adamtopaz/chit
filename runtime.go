@@ -78,19 +78,60 @@ type Events interface {
 	// Output reports text the agent wrote ("text"), a tool it used ("tool"),
 	// or a problem ("error").
 	Output(kind, text string)
-	// Approval asks the human whether the agent may use a tool.
-	Approval(id, tool string, input json.RawMessage)
+	// Approval asks the human something: whether the agent may use a tool,
+	// a question, or whether its plan is good.
+	Approval(r ApprovalRequest)
 	// Model reports the model the agent runs, by its full name, such as
 	// claude-opus-5-5, which settings may name by an alias, such as opus.
 	Model(name string)
 }
 
+// ApprovalRequest is something an agent waits for the human to decide.
+type ApprovalRequest struct {
+	ID    string
+	Tool  string          // the tool it wants to use
+	Input json.RawMessage // the tool's input
+	// Kind is "tool" (may it use the tool?), "question" (it asks the human
+	// Questions) or "plan" (is its Plan good, and may it go ahead?).
+	Kind      string
+	Session   bool // the human may allow it for the rest of the session
+	Questions []Question
+	Plan      string // Markdown
+}
+
+// Question is one question an agent asks. The answer to it is one or more of
+// its options' labels, or, if Other, text of the human's own.
+type Question struct {
+	ID       string   `json:"id"`
+	Header   string   `json:"header,omitempty"`
+	Question string   `json:"question"`
+	Options  []Option `json:"options,omitempty"`
+	Multi    bool     `json:"multi,omitempty"`  // several options may be chosen
+	Other    bool     `json:"other,omitempty"`  // the human may write their own answer
+	Secret   bool     `json:"secret,omitempty"` // the answer is a secret, such as a password
+}
+
+type Option struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// Answer is the human's decision on an ApprovalRequest.
+type Answer struct {
+	Allow   bool
+	Note    string              // why, when denying, or the human's feedback
+	Session bool                // allow it for the rest of the session
+	Answers map[string][]string // a question's ID -> its answer
+	Mode    string              // for a plan: the permission mode to carry it out in
+}
+
 // A Process is a running agent.
 type Process interface {
-	Send(text string) error // a user message; the runtime queues it during a turn
-	Interrupt() error       // ends the current turn
+	Send(text string) error  // a user message; the runtime queues it during a turn
+	Steer(text string) error // a user message for the turn under way, if there is one
+	Interrupt() error        // ends the current turn
 	SetLive(key, value string) error
-	Answer(approvalID string, allow bool, note string) error
+	Answer(approvalID string, a Answer) error
 	Stop()                 // ends the process, waiting a little for it to finish
 	Done() <-chan struct{} // closed when the process has ended
 	Err() string           // why it ended, if it failed

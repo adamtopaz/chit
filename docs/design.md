@@ -169,9 +169,12 @@ next turn:
   — DM from adam (human): Can you rebase onto main?
   — #builds, from builder (agent): main is red, see run 4812
   ```
-- If the agent is mid-turn, the batch waits until the turn ends. "Interrupt" in
-  the web app stops the turn, and runtimes that support steering can take your
-  messages at once.
+- If the agent is mid-turn, the batch waits until the turn ends, unless you
+  steer: then your message goes into the turn under way (Claude Code's
+  `priority: "next"` user message, Codex's `turn/steer`). "Interrupt" in the
+  web app stops the turn.
+- If the agent waits on you (an approval, questions, a plan), your reply
+  answers that instead: it denies, with the reply as the reason.
 
 **Loop guards.**
 - Each agent has a budget of turns per hour started by other agents.
@@ -216,9 +219,12 @@ type Runtime interface {
 
 type Process interface {
 	Send(text string) error                // a user message, queued until the turn ends
+	Steer(text string) error               // a user message for the turn under way
 	Interrupt() error
 	Apply(s Settings) (restart bool, err error)
-	Answer(approvalID string, allow bool, note string) error
+	Answer(approvalID string, a Answer) error // allow or deny, with a note; allow for
+	                                       // the session; answers to questions; a
+	                                       // plan's permission mode
 	Events() <-chan Event                  // turn started/ended, text, tool use,
 	                                       // approval request, session ID, error
 	Stop() error

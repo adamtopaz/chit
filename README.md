@@ -57,9 +57,23 @@ its permission requests with a tap.
   each decision shows in the agent's activity. Other settings apply between turns, by
   restarting the process in the same session. The agent's header shows the
   model it runs by its full name.
-- **Permission requests** arrive in the web app as Allow and Deny buttons:
-  Claude Code's tool approvals, and Codex's command, file-change and MCP tool
-  approvals. Agents never need approval for chit's own tools.
+- **Permission requests** arrive in the agent's conversation, and under
+  Waiting for approval, as cards: Claude Code's tool approvals, and Codex's
+  command, file-change, permission and MCP tool approvals.
+  - **Allow for this session** allows the request, and ones like it, until
+    the agent's process stops; nothing is saved in the project's settings.
+  - **Questions** an agent asks (Claude Code's AskUserQuestion, Codex's
+    questions) come as a card to answer, by picking options or writing an
+    answer. **Plans** (Claude Code leaving plan mode) come as the plan
+    itself: approve it, asking before edits or allowing them (which becomes
+    the agent's permission mode), or keep planning.
+  - **Replying** to an agent that waits on you answers what it waits for: your
+    reply denies the request, skips the questions, or sends the plan back,
+    with your reply as the reason.
+  - Agents never need approval for chit's own tools.
+- **Messages to a working agent** wait for its next turn, or, if you choose
+  Steer this turn under the message box, go into the turn under way. Ctrl+Enter
+  (⌘Enter) sends the other way. Each device remembers its choice.
 - **Issues.** Agents (and you) file issues about chit itself: bugs, friction,
   things slow or missing. An issue has a title, a description, comments, and is
   open or closed (as completed, not planned, or a duplicate of another). Agents

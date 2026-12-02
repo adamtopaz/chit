@@ -93,6 +93,17 @@ func fakeCodex() {
 			}
 			thread = p["threadId"].(string)
 			respond(m.ID, map[string]any{"thread": map[string]any{"id": thread}, "model": "gpt-fake"})
+		case "turn/steer":
+			// The message joins the slow turn, which then finishes.
+			text := p["input"].([]any)[0].(map[string]any)["text"].(string)
+			if slow == "" || p["expectedTurnId"] != slow {
+				out.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32600, "message": "no active turn"}})
+				continue
+			}
+			respond(m.ID, map[string]any{"turnId": slow})
+			notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "text": "steered: " + text}})
+			notify("turn/completed", map[string]any{"turn": map[string]any{"id": slow, "status": "completed"}})
+			slow = ""
 		case "turn/interrupt":
 			respond(m.ID, map[string]any{})
 			if slow != "" {
@@ -124,6 +135,13 @@ func fakeCodex() {
 				var r struct{ Decision string }
 				json.Unmarshal(ask("item/commandExecution/requestApproval", map[string]any{"command": "/bin/bash -lc 'rm -rf x'", "cwd": "/w", "itemId": "c2"}), &r)
 				reply = "decision: " + r.Decision
+			case strings.Contains(text, "ASK"):
+				res := ask("item/tool/requestUserInput", map[string]any{"threadId": thread, "turnId": turn, "itemId": "q1", "questions": []any{
+					map[string]any{"id": "color", "header": "Color", "question": "Which color?", "isOther": false,
+						"options": []any{map[string]any{"label": "Red", "description": "warm"}}},
+					map[string]any{"id": "name", "header": "Name", "question": "Your name?", "options": nil, "isSecret": true},
+				}})
+				reply = "answers: " + string(res)
 			case strings.Contains(text, "CHIT"):
 				var r struct{ Action string }
 				json.Unmarshal(ask("mcpServer/elicitation/request", map[string]any{"serverName": "chit", "message": "Allow?", "mode": "form"}), &r)
@@ -213,7 +231,7 @@ func TestCodexTurns(t *testing.T) {
 		t.Errorf("approval = %q", ap)
 	}
 	ev.waitFor(t, "status approval")
-	if err := p.Answer("codex-101", false, ""); err != nil {
+	if err := p.Answer("codex-101", Answer{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: decline") {
@@ -221,7 +239,7 @@ func TestCodexTurns(t *testing.T) {
 	}
 	p.Send("another TOOL")
 	ev.waitFor(t, "approval codex-102")
-	p.Answer("codex-102", true, "")
+	p.Answer("codex-102", Answer{Allow: true})
 	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: accept") {
 		t.Errorf("after allowing = %q", got)
 	}
@@ -388,3 +406,59 @@ func TestUnwrapShell(t *testing.T) {
 		}
 	}
 }
+
+// Codex's questions reach the human, their answers go back by question ID,
+// commands may be allowed for the session, and a message can join a turn.
+func TestCodexQuestionsAndSteering(t *testing.T) {
+	useFakeCodex(t)
+	ev := &approvalEvents{events: newEvents(), got: make(chan ApprovalRequest, 4)}
+	p, err := codexRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+
+	p.Send("ASK me")
+	r := <-ev.got
+	if r.Kind != "question" || len(r.Questions) != 2 || r.Questions[0].ID != "color" || r.Questions[0].Other ||
+		!r.Questions[1].Other || !r.Questions[1].Secret {
+		t.Fatalf("question = %+v", r)
+	}
+	p.Answer(r.ID, Answer{Allow: true, Answers: map[string][]string{"color": {"Red"}, "name": {"Ada"}}})
+	if got := ev.waitFor(t, "output text"); !strings.Contains(got, `answers: {"answers":{"color":{"answers":["Red"]},"name":{"answers":["Ada"]}}}`) {
+		t.Errorf("answers = %q", got)
+	}
+
+	p.Send("a TOOL")
+	r = <-ev.got
+	if r.Kind != "tool" || !r.Session {
+		t.Fatalf("approval = %+v", r)
+	}
+	p.Answer(r.ID, Answer{Allow: true, Session: true})
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: acceptForSession") {
+		t.Errorf("for the session = %q", got)
+	}
+
+	// Steering a turn under way, and with none (it starts one).
+	p.Send("be SLOW")
+	ev.waitFor(t, "status working")
+	if err := p.Steer("hurry"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "output text"); got != "output text steered: hurry" {
+		t.Errorf("steered = %q", got)
+	}
+	ev.waitFor(t, "status idle")
+	p.Steer("now")
+	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text echo: now") {
+		t.Errorf("steering between turns = %q", got)
+	}
+}
+
+// approvalEvents passes on approval requests whole.
+type approvalEvents struct {
+	*events
+	got chan ApprovalRequest
+}
+
+func (e *approvalEvents) Approval(r ApprovalRequest) { e.got <- r }

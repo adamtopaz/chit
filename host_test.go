@@ -444,3 +444,36 @@ func mustJSON(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
 }
+
+// The hub gets an ID of its own for each approval, so a runtime's repeating
+// IDs (the fake claude's are always req-1) never pass for an answered one.
+func TestApprovalIDsAreUnique(t *testing.T) {
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHost(t, root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "a1", Name: "x", Runtime: "claude", Dir: root, Token: "tok"}}})
+	raw, _ := json.Marshal("a1")
+	seen := map[string]bool{}
+	for n := range 2 {
+		h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "use a TOOL"})
+		ap := next(t, h, "approval")
+		id, _ := ap["id"].(string)
+		if !strings.HasPrefix(id, "ap-") || seen[id] {
+			t.Fatalf("approval %d has ID %q", n, id)
+		}
+		seen[id] = true
+		// An unknown ID is ignored; the right one reaches Claude as its own.
+		h.handle(hubMessage{Type: "answer", Agent: raw, ID: "req-1", Allow: true})
+		h.handle(hubMessage{Type: "answer", Agent: raw, ID: id, Note: "no"})
+		for {
+			o := next(t, h, "output")
+			if o["kind"] == "text" {
+				if o["text"] != "deny The human denied this, and said:\nno" {
+					t.Errorf("reply = %v", o["text"])
+				}
+				break
+			}
+		}
+	}
+	h.stopAll()
+}

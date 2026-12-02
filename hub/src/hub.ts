@@ -321,6 +321,11 @@ export class Hub extends DurableObject<Env> {
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'maintainer'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN maintainer INTEGER NOT NULL DEFAULT 0`);
     }
+    // What an approval asks (a tool, questions or a plan) and its details.
+    if (!this.row(`SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'kind'`)) {
+      this.sql.exec(`ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'tool'`);
+      this.sql.exec(`ALTER TABLE approvals ADD COLUMN meta TEXT`);
+    }
     // Keep-alive pings from hosts and browsers are answered without waking us.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.secret = this.loadSecret();
@@ -648,11 +653,16 @@ export class Hub extends DurableObject<Env> {
   }
 
   private approvalView(a: Row) {
+    const meta = a.meta ? JSON.parse(a.meta as string) : {};
     return {
       id: a.id,
       agent_id: a.agent_id,
       agent_name: this.partyName(a.agent_id as string),
       tool: a.tool,
+      kind: a.kind ?? "tool", // tool, question or plan
+      session: !!meta.session, // it may be allowed for the rest of the session
+      questions: meta.questions ?? [],
+      plan: meta.plan ?? "",
       input: JSON.parse(a.input as string),
       status: a.status,
       note: a.note,
@@ -785,7 +795,7 @@ export class Hub extends DurableObject<Env> {
 
   // ---------- messages, wake rules and deliveries ----------
 
-  private post(m: { conv: string; sender: string; kind: string; body: string; reply_to?: number | null; meta?: unknown }) {
+  private post(m: { conv: string; sender: string; kind: string; body: string; reply_to?: number | null; meta?: unknown }, route = true) {
     const now = Date.now();
     const id = this.row<{ id: number }>(
       `INSERT INTO messages (conv, sender, kind, body, reply_to, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
@@ -800,8 +810,24 @@ export class Hub extends DurableObject<Env> {
     const row = this.row<MessageRow>(`SELECT * FROM messages WHERE id = ?`, id)!;
     const view = this.messageView(row);
     this.broadcast({ type: "message", message: view });
-    if (m.kind === "message") this.route(row);
+    if (m.kind === "message" && route) this.route(row);
     return view;
+  }
+
+  // steer sends a message from the human into an agent's turn under way,
+  // instead of holding it for the next turn. An agent between turns already
+  // got it, as the start of one.
+  private steer(agentId: string, messageId: number) {
+    const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, agentId);
+    if (!a || !["starting", "working"].includes(a.status) || !this.machineOnline(a.machine_id)) return;
+    const m = this.row<MessageRow>(
+      `SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.agent_id = ? AND d.message_id = ? AND d.dispatched = 0`,
+      agentId,
+      messageId,
+    );
+    if (!m) return;
+    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m]), steer: true })) return;
+    this.sql.exec(`UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id = ?`, agentId, messageId);
   }
 
   // Decides which agents get a message, by their wake rules, and starts the
@@ -1075,7 +1101,22 @@ export class Hub extends DurableObject<Env> {
       }
       if (conv.startsWith("board:")) this.ensureBoard(conv.slice(6));
       const reply = i.reply_to == null ? null : Number(i.reply_to);
-      return json(this.post({ conv, sender: "human", kind: "message", body: body(i.body), reply_to: reply }), 201);
+      const text = body(i.body);
+      const agentId = conv.startsWith("dm:") ? conv.slice(3).split(":").find((p) => p !== "human") : undefined;
+      if (agentId) {
+        // A reply to an agent that waits on the human answers what it waits
+        // for: it denies the request, or sends back the plan or the
+        // questions, with the reply as the reason.
+        const waiting = this.rows(`SELECT * FROM approvals WHERE agent_id = ? AND status = 'pending' ORDER BY created_at`, agentId);
+        if (waiting.length) {
+          const v = this.post({ conv, sender: "human", kind: "message", body: text, reply_to: reply }, false);
+          for (const ap of waiting) await this.answerApproval(ap, { allow: false, note: text });
+          return json(v, 201);
+        }
+      }
+      const v = this.post({ conv, sender: "human", kind: "message", body: text, reply_to: reply });
+      if (agentId && i.steer === true) this.steer(agentId, v.id);
+      return json(v, 201);
     }
 
     if (path === "/api/machines" && method === "POST") {
@@ -1226,24 +1267,62 @@ export class Hub extends DurableObject<Env> {
       const ap = this.row(`SELECT * FROM approvals WHERE id = ?`, m[1]);
       if (!ap) throw new HttpError(404, "no such approval");
       if (ap.status !== "pending") throw new HttpError(409, `already ${ap.status}`);
-      const i = await input();
-      const allow = i.allow === true;
-      const note = typeof i.note === "string" ? i.note.slice(0, 2000) : "";
-      this.sql.exec(
-        `UPDATE approvals SET status = ?, note = ?, resolved_at = ? WHERE id = ?`,
-        allow ? "allowed" : "denied",
-        note,
-        Date.now(),
-        ap.id,
-      );
-      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, ap.agent_id as string);
-      if (a) this.toHost(a.machine_id, { type: "answer", agent: a.id, id: ap.id, allow, note });
-      const view = this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, ap.id)!);
-      this.broadcast({ type: "approval", approval: view });
-      return json(view);
+      return json(await this.answerApproval(ap, await input()));
     }
 
     throw new HttpError(404, "not found");
+  }
+
+  // answerApproval passes the human's decision to the agent's host: allow or
+  // deny, with a note; allow for the session; answers to questions; and for a
+  // plan, the permission mode to carry it out in, which becomes the agent's.
+  private async answerApproval(ap: Row, i: Record<string, unknown>) {
+    const allow = i.allow === true;
+    const note = typeof i.note === "string" ? i.note.slice(0, 4000) : "";
+    const meta = ap.meta ? JSON.parse(ap.meta as string) : {};
+    const session = allow && i.session === true && !!meta.session;
+    let answers: Record<string, string[]> | undefined;
+    if (allow && ap.kind === "question") {
+      answers = {};
+      const given = (i.answers && typeof i.answers === "object" ? i.answers : {}) as Record<string, unknown>;
+      for (const q of (meta.questions ?? []) as { id: string }[]) {
+        const v = given[q.id];
+        const list = (Array.isArray(v) ? v : v == null ? [] : [v]).map((x) => String(x).slice(0, 4000)).filter((x) => x.trim());
+        if (list.length) answers[q.id] = list.slice(0, 20);
+      }
+    }
+    const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, ap.agent_id as string);
+    let mode = "";
+    if (allow && ap.kind === "plan" && typeof i.mode === "string" && a) {
+      const m = this.row(`SELECT info FROM machines WHERE id = ?`, a.machine_id);
+      const rt = ((m ? JSON.parse(m.info as string) : {}).runtimes ?? []).find((r: { name: string }) => r.name === a.runtime);
+      const modes = rt?.settings?.find((s: { key: string }) => s.key === "permission_mode")?.options ?? [];
+      if (!modes.includes(i.mode) || i.mode === "plan") throw new HttpError(400, "unknown permission mode");
+      mode = i.mode;
+    }
+    const given = { session, answers, mode };
+    this.sql.exec(
+      `UPDATE approvals SET status = ?, note = ?, meta = ?, resolved_at = ? WHERE id = ?`,
+      allow ? "allowed" : "denied",
+      note,
+      JSON.stringify({ ...meta, answer: given }),
+      Date.now(),
+      ap.id,
+    );
+    if (a) {
+      this.toHost(a.machine_id, { type: "answer", agent: a.id, id: ap.id, allow, note, ...given });
+      if (mode) {
+        // The agent left plan mode for this mode; record it as its setting.
+        const settings = { ...JSON.parse(a.settings), permission_mode: mode };
+        this.sql.exec(`UPDATE agents SET settings = ? WHERE id = ?`, JSON.stringify(settings), a.id);
+        const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!;
+        await this.upsertToHost(fresh);
+        this.broadcast({ type: "agent", agent: this.agentView(fresh) });
+      }
+    }
+    const view = this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, ap.id)!);
+    this.broadcast({ type: "approval", approval: view });
+    return view;
   }
 
   private convFromUi(c: string): string {
@@ -1668,16 +1747,26 @@ export class Hub extends DurableObject<Env> {
         const existing = this.row(`SELECT * FROM approvals WHERE id = ?`, id);
         if (existing) {
           if (existing.status === "allowed" || existing.status === "denied") {
-            this.toHost(machine, { type: "answer", agent: a.id, id, allow: existing.status === "allowed", note: existing.note ?? "" });
+            // Answered while the host was away: answer again, the same way.
+            const given = existing.meta ? (JSON.parse(existing.meta as string).answer ?? {}) : {};
+            this.toHost(machine, { type: "answer", agent: a.id, id, allow: existing.status === "allowed", note: existing.note ?? "", ...given });
           }
           return;
         }
+        const kind = ["tool", "question", "plan"].includes(String(msg.kind)) ? String(msg.kind) : "tool";
+        const meta = {
+          session: msg.session === true,
+          questions: Array.isArray(msg.questions) ? msg.questions.slice(0, 20) : undefined,
+          plan: typeof msg.plan === "string" ? msg.plan.slice(0, 100_000) : undefined,
+        };
         this.sql.exec(
-          `INSERT INTO approvals (id, agent_id, tool, input, created_at) VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO approvals (id, agent_id, tool, input, kind, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
           id,
           a.id,
           String(msg.tool ?? "?"),
           JSON.stringify(msg.input ?? {}),
+          kind,
+          JSON.stringify(meta),
           Date.now(),
         );
         this.setStatus(a, "approval");

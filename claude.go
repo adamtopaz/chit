@@ -220,7 +220,7 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		stdin:     stdin,
 		ev:        ev,
 		session:   spec.SessionID,
-		approvals: map[string]json.RawMessage{},
+		approvals: map[string]claudeRequest{},
 		waiting:   map[string]chan string{},
 		done:      make(chan struct{}),
 		stderr:    &tailBuffer{max: 4096},
@@ -256,8 +256,8 @@ type claudeProcess struct {
 
 	mu        sync.Mutex
 	session   string
-	approvals map[string]json.RawMessage // pending permission requests, with the tool input
-	waiting   map[string]chan string     // our control requests, awaiting an answer ("" or an error)
+	approvals map[string]claudeRequest // pending permission requests
+	waiting   map[string]chan string   // our control requests, awaiting an answer ("" or an error)
 	seq       int
 	interrupt bool   // the current turn was interrupted
 	model     string // the model's full name, as last reported
@@ -285,6 +285,81 @@ func (p *claudeProcess) Send(text string) error {
 		"message":            map[string]any{"role": "user", "content": text},
 		"parent_tool_use_id": nil,
 	})
+}
+
+// Steer sends a message into the turn under way: Claude reads it at its next
+// step, after the tool it's running, and the turn goes on. Between turns, it
+// starts one.
+func (p *claudeProcess) Steer(text string) error {
+	return p.write(map[string]any{
+		"type":               "user",
+		"message":            map[string]any{"role": "user", "content": text},
+		"parent_tool_use_id": nil,
+		"priority":           "next",
+	})
+}
+
+// claudeRequest is a permission request Claude waits on.
+type claudeRequest struct {
+	tool        string
+	input       json.RawMessage
+	suggestions json.RawMessage // permission updates Claude suggests for allowing it from now on
+}
+
+// approvalFor describes Claude's request to the human. AskUserQuestion is a
+// question, and ExitPlanMode a plan to review; anything else asks whether
+// Claude may use the tool.
+func approvalFor(id, tool string, input json.RawMessage) ApprovalRequest {
+	r := ApprovalRequest{ID: id, Tool: tool, Input: input, Kind: "tool", Session: true}
+	switch tool {
+	case "AskUserQuestion":
+		var in struct {
+			Questions []struct {
+				Question, Header string
+				MultiSelect      bool `json:"multiSelect"`
+				Options          []Option
+			}
+		}
+		json.Unmarshal(input, &in)
+		for _, q := range in.Questions {
+			if strings.TrimSpace(q.Question) == "" {
+				continue
+			}
+			// Claude takes answers by the question's text, and lets the
+			// human write their own.
+			r.Questions = append(r.Questions, Question{ID: q.Question, Header: q.Header, Question: q.Question,
+				Options: q.Options, Multi: q.MultiSelect, Other: true})
+		}
+		if len(r.Questions) > 0 {
+			r.Kind, r.Session = "question", false
+		}
+	case "ExitPlanMode":
+		var in struct{ Plan string }
+		json.Unmarshal(input, &in)
+		r.Kind, r.Session, r.Plan = "plan", false, in.Plan
+	}
+	return r
+}
+
+// sessionPermissions are the permission updates that allow a request for the
+// rest of the session: what Claude suggests, kept to the session (Claude may
+// suggest saving a rule in the project's settings), or else the whole tool.
+func sessionPermissions(tool string, suggestions json.RawMessage) []map[string]any {
+	var sug []map[string]any
+	json.Unmarshal(suggestions, &sug)
+	var out []map[string]any
+	for _, s := range sug {
+		if s["type"] == "setMode" {
+			continue // allowing one request shouldn't change the permission mode
+		}
+		s["destination"] = "session"
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		out = []map[string]any{{"type": "addRules", "rules": []any{map[string]any{"toolName": tool}},
+			"behavior": "allow", "destination": "session"}}
+	}
+	return out
 }
 
 // control sends a control request and waits for Claude's answer.
@@ -337,18 +412,54 @@ func (p *claudeProcess) SetLive(key, value string) error {
 	return fmt.Errorf("%s can't change while claude runs", key)
 }
 
-func (p *claudeProcess) Answer(id string, allow bool, note string) error {
+func (p *claudeProcess) Answer(id string, a Answer) error {
 	p.mu.Lock()
-	input, ok := p.approvals[id]
+	req, ok := p.approvals[id]
 	delete(p.approvals, id)
 	session := p.session
 	p.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no pending approval %s", id)
 	}
-	decision := map[string]any{"behavior": "deny", "message": cmp.Or(note, "The human denied this.")}
-	if allow {
-		decision = map[string]any{"behavior": "allow", "updatedInput": input}
+	note := strings.TrimSpace(a.Note)
+	decision := map[string]any{"behavior": "deny", "message": "The human denied this."}
+	if note != "" {
+		decision["message"] = "The human denied this, and said:\n" + note
+	}
+	switch {
+	case req.tool == "AskUserQuestion" && a.Allow:
+		// Claude reads the answers by each question's text; several are
+		// joined with commas.
+		var in map[string]any
+		json.Unmarshal(req.input, &in)
+		if in == nil {
+			in = map[string]any{}
+		}
+		answers := map[string]string{}
+		for q, as := range a.Answers {
+			answers[q] = strings.Join(as, ", ")
+		}
+		in["answers"] = answers
+		decision = map[string]any{"behavior": "allow", "updatedInput": in}
+	case req.tool == "AskUserQuestion":
+		decision["message"] = "The human didn't answer your questions."
+		if note != "" {
+			decision["message"] = "The human didn't answer your questions, and said:\n" + note
+		}
+	case req.tool == "ExitPlanMode" && a.Allow:
+		// Approving the plan leaves plan mode, for the mode the human chose.
+		decision = map[string]any{"behavior": "allow", "updatedInput": req.input, "updatedPermissions": []any{
+			map[string]any{"type": "setMode", "mode": cmp.Or(a.Mode, "default"), "destination": "session"}}}
+	case req.tool == "ExitPlanMode":
+		decision["message"] = "The human wants you to keep planning."
+		if note != "" {
+			decision["message"] = "The human wants you to keep planning, and said:\n" + note
+		}
+	case a.Allow:
+		decision = map[string]any{"behavior": "allow", "updatedInput": req.input}
+		if a.Session {
+			decision["updatedPermissions"] = sessionPermissions(req.tool, req.suggestions)
+		}
 	}
 	if err := p.write(controlResponse(id, decision, "")); err != nil {
 		return err
@@ -415,9 +526,10 @@ type claudeEvent struct {
 	Tasks     []json.RawMessage `json:"tasks"` // in background_tasks_changed
 	RequestID string            `json:"request_id"`
 	Request   struct {
-		Subtype  string          `json:"subtype"`
-		ToolName string          `json:"tool_name"`
-		Input    json.RawMessage `json:"input"`
+		Subtype     string          `json:"subtype"`
+		ToolName    string          `json:"tool_name"`
+		Input       json.RawMessage `json:"input"`
+		Suggestions json.RawMessage `json:"permission_suggestions"`
 	} `json:"request"`
 	Response struct {
 		Subtype   string `json:"subtype"`
@@ -506,9 +618,9 @@ func (p *claudeProcess) handle(line []byte) {
 			return
 		}
 		p.mu.Lock()
-		p.approvals[e.RequestID] = e.Request.Input
+		p.approvals[e.RequestID] = claudeRequest{tool: e.Request.ToolName, input: e.Request.Input, suggestions: e.Request.Suggestions}
 		p.mu.Unlock()
-		p.ev.Approval(e.RequestID, e.Request.ToolName, e.Request.Input)
+		p.ev.Approval(approvalFor(e.RequestID, e.Request.ToolName, e.Request.Input))
 		p.ev.Status("approval", session)
 	case "control_response":
 		p.mu.Lock()

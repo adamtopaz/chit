@@ -580,7 +580,28 @@ func (p *codexProcess) SetLive(key, value string) error {
 	return fmt.Errorf("%s can't change while codex runs", key)
 }
 
-func (p *codexProcess) Answer(id string, allow bool, note string) error {
+// Steer adds a message to the turn under way, or starts a turn if there's
+// none.
+func (p *codexProcess) Steer(text string) error {
+	p.mu.Lock()
+	turn := p.turn
+	p.mu.Unlock()
+	if turn == "" {
+		return p.Send(text)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	err := p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
+		"input": []any{map[string]any{"type": "text", "text": text}}}, nil)
+	if err != nil {
+		// The turn may have just ended: the message starts the next one.
+		return p.Send(text)
+	}
+	return nil
+}
+
+func (p *codexProcess) Answer(id string, a Answer) error {
+	allow, note := a.Allow, a.Note
 	p.mu.Lock()
 	ap, ok := p.approvals[id]
 	delete(p.approvals, id)
@@ -592,15 +613,31 @@ func (p *codexProcess) Answer(id string, allow bool, note string) error {
 	var result any
 	switch ap.method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-		result = map[string]any{"decision": map[bool]string{true: "accept", false: "decline"}[allow]}
+		decision := "decline"
+		switch {
+		case allow && a.Session:
+			decision = "acceptForSession"
+		case allow:
+			decision = "accept"
+		}
+		result = map[string]any{"decision": decision}
 	case "item/permissions/requestApproval":
 		var r struct{ Permissions json.RawMessage }
 		json.Unmarshal(ap.params, &r)
 		if allow {
-			result = map[string]any{"permissions": r.Permissions, "scope": "turn"}
+			result = map[string]any{"permissions": r.Permissions, "scope": map[bool]string{true: "session", false: "turn"}[a.Session]}
 		} else {
 			result = map[string]any{"permissions": map[string]any{}}
 		}
+	case "item/tool/requestUserInput":
+		// Unanswered questions get no answers; a note goes to the turn below.
+		answers := map[string]any{}
+		if allow {
+			for q, as := range a.Answers {
+				answers[q] = map[string]any{"answers": as}
+			}
+		}
+		result = map[string]any{"answers": answers}
 	case "mcpServer/elicitation/request":
 		result = map[string]any{"action": map[bool]string{true: "accept", false: "decline"}[allow]}
 	default:
@@ -614,7 +651,9 @@ func (p *codexProcess) Answer(id string, allow bool, note string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
-			"input": []any{map[string]any{"type": "text", "text": "[chit] The human denied that: " + note}}}, nil)
+			"input": []any{map[string]any{"type": "text", "text": map[bool]string{
+				true:  "[chit] The human didn't answer your questions, and said: ",
+				false: "[chit] The human denied that, and said: "}[ap.method == "item/tool/requestUserInput"] + note}}}, nil)
 	}
 	p.ev.Status("working", p.thread)
 	return nil
@@ -790,13 +829,19 @@ func unwrapShell(cmd string) string {
 // MCP tools are approved at once, and anything chit can't answer is refused.
 func (p *codexProcess) request(m codexMessage) {
 	id := "codex-" + strings.Trim(string(m.ID), `"`)
-	approve := func(tool string, input any) {
-		b, _ := json.Marshal(input)
+	ask := func(r ApprovalRequest) {
+		r.ID = id
 		p.mu.Lock()
 		p.approvals[id] = codexApproval{id: m.ID, method: m.Method, params: m.Params}
 		p.mu.Unlock()
-		p.ev.Approval(id, tool, b)
+		p.ev.Approval(r)
 		p.ev.Status("approval", p.thread)
+	}
+	approve := func(tool string, input any) {
+		b, _ := json.Marshal(input)
+		// Commands, file changes and permissions may be allowed for the rest
+		// of the session.
+		ask(ApprovalRequest{Tool: tool, Input: b, Kind: "tool", Session: m.Method != "mcpServer/elicitation/request"})
 	}
 	switch m.Method {
 	case "item/commandExecution/requestApproval":
@@ -847,10 +892,22 @@ func (p *codexProcess) request(m codexMessage) {
 		}
 		approve("MCP "+r.ServerName, in)
 	case "item/tool/requestUserInput":
-		var r struct{ Questions json.RawMessage }
+		var r struct {
+			Questions []struct {
+				ID, Header, Question string
+				IsOther, IsSecret    bool
+				Options              []Option
+			}
+		}
 		json.Unmarshal(m.Params, &r)
-		p.c.respond(m.ID, map[string]any{"answers": map[string]any{}})
-		p.ev.Output("error", "Codex asked questions that chit can't pass on yet, so they went unanswered: "+truncate(string(r.Questions), 500))
+		var qs []Question
+		for _, q := range r.Questions {
+			// A question without options takes a written answer.
+			qs = append(qs, Question{ID: q.ID, Header: q.Header, Question: q.Question, Options: q.Options,
+				Other: q.IsOther || len(q.Options) == 0, Secret: q.IsSecret})
+		}
+		in, _ := json.Marshal(map[string]any{"questions": r.Questions})
+		ask(ApprovalRequest{Tool: "Questions", Input: in, Kind: "question", Questions: qs})
 	default:
 		p.c.respondError(m.ID, "chit doesn't handle "+m.Method)
 	}

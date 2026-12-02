@@ -51,6 +51,7 @@ func fakeClaude() {
 			RequestID string `json:"request_id"`
 			Request   struct{ Subtype, Model string }
 			Message   struct{ Content string }
+			Priority  string
 		}
 		json.Unmarshal(in.Bytes(), &msg)
 		switch msg.Type {
@@ -92,17 +93,47 @@ func fakeClaude() {
 			}
 			out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
 			reply := "echo: " + text
-			if strings.Contains(text, "TOOL") {
+			if msg.Priority != "" {
+				reply = "echo (" + msg.Priority + "): " + text
+			}
+			// A request for permission, as Claude Code sends: to use a tool,
+			// to ask the human questions, or to leave plan mode with a plan.
+			request := func(tool string, input map[string]any) string {
 				out.Encode(map[string]any{"type": "control_request", "request_id": "req-1", "request": map[string]any{
-					"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": "echo hi"}}})
+					"subtype": "can_use_tool", "tool_name": tool, "input": input,
+					"permission_suggestions": []any{map[string]any{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+						"rules": []any{map[string]any{"toolName": tool, "ruleContent": "echo hi"}}}}}})
 				in.Scan()
 				var resp struct {
 					Response struct {
-						Response struct{ Behavior, Message string }
+						Response struct {
+							Behavior, Message  string
+							UpdatedInput       map[string]any  `json:"updatedInput"`
+							UpdatedPermissions json.RawMessage `json:"updatedPermissions"`
+						}
 					}
 				}
 				json.Unmarshal(in.Bytes(), &resp)
-				reply = resp.Response.Response.Behavior + " " + resp.Response.Response.Message
+				r := resp.Response.Response
+				reply := r.Behavior + " " + r.Message
+				if r.UpdatedInput["answers"] != nil {
+					b, _ := json.Marshal(r.UpdatedInput["answers"])
+					reply += "answers " + string(b)
+				}
+				if len(r.UpdatedPermissions) > 0 {
+					reply += "permissions " + string(r.UpdatedPermissions)
+				}
+				return reply
+			}
+			switch {
+			case strings.Contains(text, "TOOL"):
+				reply = request("Bash", map[string]any{"command": "echo hi"})
+			case strings.Contains(text, "ASK"):
+				reply = request("AskUserQuestion", map[string]any{"questions": []any{
+					map[string]any{"question": "Which color?", "header": "Color", "multiSelect": false,
+						"options": []any{map[string]any{"label": "Red", "description": "warm"}, map[string]any{"label": "Blue"}}}}})
+			case strings.Contains(text, "PLAN"):
+				reply = request("ExitPlanMode", map[string]any{"plan": "# Plan\n1. Do it."})
 			}
 			out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
 				map[string]any{"type": "tool_use", "name": "Read", "input": map[string]any{"file_path": "/x/y.go"}},
@@ -130,7 +161,8 @@ func newEvents() *events { return &events{ch: make(chan string, 100)} }
 func (e *events) Status(s, session string) { e.ch <- "status " + s + " " + session }
 func (e *events) Model(name string)        { e.ch <- "model " + name }
 func (e *events) Output(kind, text string) { e.ch <- "output " + kind + " " + text }
-func (e *events) Approval(id, tool string, in json.RawMessage) {
+func (e *events) Approval(r ApprovalRequest) {
+	id, tool, in := r.ID, r.Tool, r.Input
 	e.ch <- "approval " + id + " " + tool + " " + string(in)
 }
 
@@ -182,16 +214,16 @@ func TestClaudeTurns(t *testing.T) {
 		t.Errorf("approval = %q", got)
 	}
 	ev.waitFor(t, "status approval")
-	if err := p.Answer("req-1", false, "not now"); err != nil {
+	if err := p.Answer("req-1", Answer{Note: "not now"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := ev.waitFor(t, "output text"); got != "output text deny not now" {
+	if got := ev.waitFor(t, "output text"); got != "output text deny The human denied this, and said:\nnot now" {
 		t.Errorf("after denying = %q", got)
 	}
 	ev.waitFor(t, "status idle")
 	p.Send("another TOOL")
 	ev.waitFor(t, "approval")
-	p.Answer("req-1", true, "")
+	p.Answer("req-1", Answer{Allow: true})
 	if got := ev.waitFor(t, "output text"); got != "output text allow" {
 		t.Errorf("after allowing = %q", got)
 	}
@@ -359,5 +391,65 @@ func TestClaudeModels(t *testing.T) {
 	t.Setenv("CHIT_CLAUDE", filepath.Join(t.TempDir(), "missing"))
 	if l := fetchClaudeModels(); len(l.names) != 0 {
 		t.Errorf("without claude: %v", l)
+	}
+}
+
+// Questions, plans and allowing for the session reach Claude as Claude Code
+// expects them, and Steer marks a message for the turn under way.
+func TestClaudeQuestionsAndPlans(t *testing.T) {
+	useFakeClaude(t)
+	ev := newEvents()
+	p, err := claudeRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	// A tool, allowed for the session: Claude's suggestion, kept to the session.
+	p.Send("use a TOOL")
+	ev.waitFor(t, "approval req-1 Bash")
+	p.Answer("req-1", Answer{Allow: true, Session: true})
+	if r := ev.waitFor(t, "output text"); !strings.Contains(r, `"destination":"session"`) || strings.Contains(r, "localSettings") {
+		t.Errorf("allowed for the session = %q", r)
+	}
+	// A question: answered by its text.
+	p.Send("ASK me")
+	ev.waitFor(t, "approval req-1 AskUserQuestion")
+	p.Answer("req-1", Answer{Allow: true, Answers: map[string][]string{"Which color?": {"Red", "Blue"}}})
+	if r := ev.waitFor(t, "output text"); r != `output text allow answers {"Which color?":"Red, Blue"}` {
+		t.Errorf("answered = %q", r)
+	}
+	// A plan: approved for a mode, or sent back.
+	p.Send("PLAN it")
+	ev.waitFor(t, "approval req-1 ExitPlanMode")
+	p.Answer("req-1", Answer{Allow: true, Mode: "acceptEdits"})
+	if r := ev.waitFor(t, "output text"); !strings.Contains(r, `{"destination":"session","mode":"acceptEdits","type":"setMode"}`) {
+		t.Errorf("plan approved = %q", r)
+	}
+	p.Send("PLAN again")
+	ev.waitFor(t, "approval req-1 ExitPlanMode")
+	p.Answer("req-1", Answer{Note: "more tests"})
+	if r := ev.waitFor(t, "output text"); r != "output text deny The human wants you to keep planning, and said:\nmore tests" {
+		t.Errorf("plan sent back = %q", r)
+	}
+	p.Steer("and this")
+	if r := ev.waitFor(t, "output text"); r != "output text echo (next): and this" {
+		t.Errorf("steered = %q", r)
+	}
+}
+
+func TestApprovalFor(t *testing.T) {
+	q := approvalFor("r", "AskUserQuestion", json.RawMessage(`{"questions":[{"question":"Which?","header":"H","multiSelect":true,"options":[{"label":"A"}]}]}`))
+	if q.Kind != "question" || q.Session || len(q.Questions) != 1 || q.Questions[0].ID != "Which?" || !q.Questions[0].Multi || !q.Questions[0].Other {
+		t.Errorf("question = %+v", q)
+	}
+	pl := approvalFor("r", "ExitPlanMode", json.RawMessage(`{"plan":"# P"}`))
+	if pl.Kind != "plan" || pl.Plan != "# P" {
+		t.Errorf("plan = %+v", pl)
+	}
+	if tl := approvalFor("r", "Bash", json.RawMessage(`{}`)); tl.Kind != "tool" || !tl.Session {
+		t.Errorf("tool = %+v", tl)
+	}
+	if got := sessionPermissions("Bash", nil); len(got) != 1 || got[0]["type"] != "addRules" {
+		t.Errorf("without suggestions = %v", got)
 	}
 }

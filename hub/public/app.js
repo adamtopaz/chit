@@ -389,6 +389,10 @@ async function load() {
     issue: () => true,
   };
   if (saved && exists[saved.type]?.(saved)) S.view = saved;
+  // After a reconnection, conversations loaded before it may lack what came
+  // meanwhile: forget them, so each loads afresh when it's next opened. The
+  // one on screen reloads now.
+  for (const conv of [...S.messages.keys()]) if (conv !== convOf(S.view)) S.messages.delete(conv);
   render();
   if (convOf(S.view)) loadMessages(convOf(S.view));
 }
@@ -464,7 +468,7 @@ function apply(ev) {
     case "approval":
       if (ev.approval.status === "pending") {
         S.approvals.set(ev.approval.id, ev.approval);
-        notify(`${ev.approval.agent_name} asks to use ${ev.approval.tool}`);
+        notify(`${ev.approval.agent_name} ${approvalAsks(ev.approval)}`);
       } else S.approvals.delete(ev.approval.id);
       break;
   }
@@ -827,7 +831,7 @@ function renderHome(main) {
       el("div", { class: "rows" }, aps.slice(0, 5).map((ap) =>
         el("div", { class: "row-item", onclick: () => go({ type: "agent", id: ap.agent_id }) },
           el("span", { class: "dot approval" }),
-          el("span", { class: "name" }, el("b", {}, ap.agent_name), ` wants to use ${ap.tool}`),
+          el("span", { class: "name" }, el("b", {}, ap.agent_name), ` ${approvalAsks(ap)}`),
           el("span", { class: "sub when" }, ago(ap.created_at)))))));
   }
   const recent = S.recent.filter((m) => !m.conv.startsWith("agent:") || S.agents.has(m.conv.slice(6)));
@@ -915,12 +919,45 @@ function rebuildComposer() {
 // agentControls are the agent's model and effort, under the composer, as its
 // runtime declares them. Changing one saves it as the settings dialog does:
 // at once if the runtime can change it live, otherwise from the next turn.
+// What a message to a working agent does: "queue" holds it for its next turn,
+// "steer" sends it into the turn under way. Each device remembers its choice;
+// Ctrl+Enter (⌘Enter) sends the other way.
+const sendMode = () => (localStorage.getItem("chit-send-mode") === "steer" ? "steer" : "queue");
+const SEND_MODES = { queue: "Queue for next turn", steer: "Steer this turn" };
+
+const pendingFor = (agentId) => [...S.approvals.values()].filter((ap) => ap.agent_id === agentId);
+
+// composerHint is the composer's placeholder: what sending will do.
+function composerHint(a) {
+  const waiting = pendingFor(a.id);
+  if (waiting.some((ap) => ap.kind === "plan")) return "Reply to send the plan back, with what to change";
+  if (waiting.some((ap) => ap.kind === "question")) return "Reply instead of answering";
+  if (waiting.length) return "Reply to deny, with your reason";
+  if (["working", "starting"].includes(agentStatus(a))) return sendMode() === "steer" ? "Message (steers this turn)" : "Message (queued for its next turn)";
+  return "Message";
+}
+
 function agentControls(a) {
   const rt = (S.machines.get(a.machine_id)?.info?.runtimes ?? []).find((r) => r.name === a.runtime);
   const decls = ["model", "effort"].map((k) => rt?.settings?.find((s) => s.key === k && s.type === "select")).filter(Boolean);
-  if (!decls.length) return null;
+  const busy = ["working", "starting"].includes(agentStatus(a)) && !pendingFor(a.id).length;
+  if (!decls.length && !busy) return null;
   const OTHER = "\u0000other";
-  const box = el("div", { class: "controls", "data-key": JSON.stringify([decls, a.settings?.model, a.settings?.effort, a.model]) });
+  const box = el("div", { class: "controls", "data-key": JSON.stringify([decls, a.settings?.model, a.settings?.effort, a.model, busy, sendMode()]) });
+  if (busy) {
+    const text = el("span", { class: "t" }, SEND_MODES[sendMode()]);
+    const sel = el("select", {
+      "aria-label": "While it works, messages",
+      title: "While it works: queue messages for its next turn, or steer the turn under way (Ctrl+Enter sends the other way)",
+      onchange: () => {
+        localStorage.setItem("chit-send-mode", sel.value);
+        text.textContent = SEND_MODES[sel.value];
+        const ta = document.querySelector(".composer textarea");
+        if (ta) ta.placeholder = composerHint(a);
+      },
+    }, Object.entries(SEND_MODES).map(([v, l]) => el("option", { value: v, selected: v === sendMode() }, l)));
+    box.append(el("label", { class: "chip send-mode set" }, text, icon("down"), sel));
+  }
   for (const s of decls) {
     const value = a.settings?.[s.key] ?? "";
     const options = [...s.options];
@@ -968,6 +1005,8 @@ function agentControls(a) {
 function refreshControls(main, a) {
   const box = main.querySelector(".composer");
   if (!box || !a) return;
+  const ta = box.querySelector("textarea");
+  if (ta) ta.placeholder = composerHint(a);
   const old = box.querySelector(".controls");
   const fresh = agentControls(a);
   if ((old?.dataset.key ?? "") === (fresh?.dataset.key ?? "")) return;
@@ -995,13 +1034,19 @@ function composerFor(conv) {
   const ta = el("textarea", {
     rows: 1,
     enterkeyhint: "send",
-    placeholder: S.view.type === "board" ? `Post to #${S.view.id}` : "Message",
+    placeholder: S.view.type === "board" ? `Post to #${S.view.id}` : S.view.type === "agent" && S.agents.has(S.view.id) ? composerHint(S.agents.get(S.view.id)) : "Message",
     oninput: (e) => {
       S.drafts.set(conv, e.target.value);
       growTextarea(e.target);
     },
     onkeydown: (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
+      if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+      if (e.ctrlKey || e.metaKey) {
+        // Sends the other way: steer instead of queue, or the reverse.
+        e.preventDefault();
+        e.target.form.dataset.other = "1";
+        e.target.form.requestSubmit();
+      } else if (matchMedia("(pointer: fine)").matches) {
         e.preventDefault();
         e.target.form.requestSubmit();
       }
@@ -1020,13 +1065,16 @@ function composerFor(conv) {
         growTextarea(ta);
         S.drafts.delete(conv);
         const replying = S.replyTo;
+        const other = e.target.dataset.other === "1";
+        delete e.target.dataset.other;
+        const steer = S.view.type === "agent" && (sendMode() === "steer") !== other;
         // The message shows at once, faded, until the hub has it.
         const mine = { body };
         sending.set(conv, [...(sending.get(conv) ?? []), mine]);
         renderMessages(false);
         const done = () => sending.set(conv, (sending.get(conv) ?? []).filter((x) => x !== mine));
         try {
-          const m = await api("POST", "/api/messages", { conv, body, reply_to: replying });
+          const m = await api("POST", "/api/messages", { conv, body, reply_to: replying, steer });
           done();
           const list = S.messages.get(conv);
           if (list && !list.some((x) => x.id === m.id)) list.push(m);
@@ -1158,9 +1206,9 @@ function workingRow(list) {
   if (st === "working" || st === "starting") {
     const last = list[list.length - 1];
     const doing = last?.kind === "activity" ? last.body : "";
-    return el("div", { class: "working" }, el("span", { class: "dot working" }), el("span", { class: "t" }, doing ? `Working · ${doing}` : st === "starting" ? "Starting…" : "Working…"));
+    return el("div", { class: "working-row" }, el("span", { class: "dot working" }), el("span", { class: "t" }, doing ? `Working · ${doing}` : st === "starting" ? "Starting…" : "Working…"));
   }
-  if (st === "background") return el("div", { class: "working" }, el("span", { class: "dot background" }), el("span", { class: "t" }, "Background tasks are running"));
+  if (st === "background") return el("div", { class: "working-row" }, el("span", { class: "dot background" }), el("span", { class: "t" }, "Background tasks are running"));
   return null;
 }
 
@@ -1460,35 +1508,119 @@ function approvalBody(tool, input) {
 
 const approvalNotes = new Map(); // approval id -> the note being typed, across renders
 
+// What an approval asks, after the agent's name: "wants to use Bash", "has a
+// question for you", "has a plan for you to review".
+function approvalAsks(ap) {
+  if (ap.kind === "question") return ap.questions.length > 1 ? `has ${ap.questions.length} questions for you` : "has a question for you";
+  if (ap.kind === "plan") return "has a plan for you to review";
+  return `wants to use ${ap.tool}`;
+}
+
+// The human's choices on a question card, by question, kept across renders.
+const questionDrafts = new Map(); // approval id -> { [question id]: { picked: Set, other: string } }
+
+function questionForm(ap) {
+  const draft = questionDrafts.get(ap.id) ?? {};
+  questionDrafts.set(ap.id, draft);
+  return ap.questions.map((q, n) => {
+    const d = (draft[q.id] ??= { picked: new Set(), other: "" });
+    const name = `q-${ap.id}-${n}`;
+    const opts = (q.options ?? []).map((o) =>
+      el("label", { class: "q-option" },
+        el("input", {
+          type: q.multi ? "checkbox" : "radio",
+          name,
+          checked: d.picked.has(o.label),
+          onchange: (e) => {
+            if (!q.multi) d.picked.clear();
+            if (e.target.checked) d.picked.add(o.label);
+            else d.picked.delete(o.label);
+          },
+        }),
+        el("span", {}, el("b", {}, o.label), o.description && o.description !== o.label ? el("span", { class: "sub" }, ` ${o.description}`) : null)));
+    const other = q.other
+      ? el("input", {
+          type: q.secret ? "password" : "text",
+          autocomplete: "off",
+          placeholder: q.options?.length ? "Or write your own answer" : "Your answer",
+          value: d.other,
+          oninput: (e) => (d.other = e.target.value),
+        })
+      : null;
+    return el("div", { class: "q-block" },
+      q.header && q.header !== q.question ? el("div", { class: "q-header" }, q.header) : null,
+      el("div", { class: "q-text" }, q.question),
+      opts.length ? el("div", { class: "q-options" }, ...opts) : null,
+      other);
+  });
+}
+
 function approvalCard(ap, withAgent) {
   const note = el("input", {
-    placeholder: "Reason, if you deny (optional)",
+    placeholder: ap.kind === "plan" ? "What to change, if you send it back (optional)" : ap.kind === "question" ? "Why, if you skip them (optional)" : "Reason, if you deny (optional)",
     value: approvalNotes.get(ap.id) ?? "",
     oninput: (e) => approvalNotes.set(ap.id, e.target.value),
   });
   const buttons = [];
-  const answer = async (allow) => {
+  const answer = async (body) => {
     for (const b of buttons) b.disabled = true;
     try {
-      await api("POST", `/api/approvals/${ap.id}`, { allow, note: note.value });
+      await api("POST", `/api/approvals/${ap.id}`, { note: note.value, ...body });
       approvalNotes.delete(ap.id);
+      questionDrafts.delete(ap.id);
     } catch (err) {
       for (const b of buttons) b.disabled = false;
       alert(err.message);
     }
   };
-  buttons.push(
-    el("button", { type: "button", class: "danger", onclick: () => answer(false) }, "Deny"),
-    el("button", { type: "button", class: "primary", onclick: () => answer(true) }, "Allow"));
+  const button = (label, cls, body, title) => el("button", { type: "button", class: cls, title, onclick: () => answer(body) }, label);
+  let body;
+  if (ap.kind === "question") {
+    body = questionForm(ap);
+    buttons.push(
+      button("Skip", "danger", { allow: false }, "Don't answer; the agent goes on without your answers"),
+      el("button", {
+        type: "button",
+        class: "primary",
+        onclick: () => {
+          const draft = questionDrafts.get(ap.id) ?? {};
+          const answers = {};
+          for (const q of ap.questions) {
+            const d = draft[q.id];
+            const list = d ? [...d.picked] : [];
+            if (d?.other?.trim()) list.push(d.other.trim());
+            if (list.length) answers[q.id] = list;
+          }
+          const missing = ap.questions.filter((q) => !answers[q.id]).length;
+          if (missing && !confirm(`${missing === ap.questions.length ? "You haven't answered." : `${missing} unanswered.`} Send anyway?`)) return;
+          answer({ allow: true, answers });
+        },
+      }, "Answer"));
+  } else if (ap.kind === "plan") {
+    body = [el("div", { class: "plan-body md", html: markdown(ap.plan || "(The agent didn't include its plan.)") })];
+    buttons.push(
+      button("Keep planning", "", { allow: false }, "Send the plan back, with your note"),
+      button("Approve", "", { allow: true, mode: "default" }, "Go ahead, asking before each edit"),
+      button("Approve, allow edits", "primary", { allow: true, mode: "acceptEdits" }, "Go ahead, making edits without asking"));
+  } else {
+    body = approvalBody(ap.tool, ap.input);
+    buttons.push(button("Deny", "danger", { allow: false }));
+    if (ap.session) buttons.push(button("Allow for this session", "", { allow: true, session: true }, "Allow this, and requests like it, until the agent's process stops"));
+    buttons.push(button("Allow", "primary", { allow: true }));
+  }
   const who = withAgent
     ? el("a", { href: "#", title: `Open ${ap.agent_name}'s conversation`, onclick: (e) => { e.preventDefault(); go({ type: "agent", id: ap.agent_id }); } }, ap.agent_name)
     : ap.agent_name;
-  return el("div", { class: "card approval", "data-id": ap.id },
+  const asks = approvalAsks(ap);
+  const title = ap.kind === "tool"
+    ? [...(withAgent ? [el("b", {}, who), " wants to use "] : ["Wants to use "]), el("b", {}, ap.tool)]
+    : withAgent ? [el("b", {}, who), ` ${asks}`] : [asks[0].toUpperCase() + asks.slice(1)];
+  return el("div", { class: `card approval ${ap.kind}`, "data-id": ap.id },
     el("div", { class: "ap-head" },
       el("span", { class: "dot approval" }),
-      el("span", { class: "ap-title" }, ...(withAgent ? [el("b", {}, who), " wants to use "] : ["Wants to use "]), el("b", {}, ap.tool)),
+      el("span", { class: "ap-title" }, ...title),
       el("span", { class: "ap-time", title: clock(ap.created_at) }, when(ap.created_at))),
-    el("div", { class: "ap-body" }, ...approvalBody(ap.tool, ap.input)),
+    el("div", { class: "ap-body" }, ...body),
     el("div", { class: "ap-answer" }, note, el("div", { class: "ap-buttons" }, ...buttons)));
 }
 
