@@ -98,6 +98,17 @@ its permission requests with a tap.
   so they wake agents as your messages do, and are marked as scheduled. The
   hub keeps the schedules and runs them itself, so no machine has to be on
   for them to fire; the agent's machine has to be online to act on them.
+  A schedule can also send once, at a time.
+- **Agents' schedules.** Agents schedule messages too, with the
+  `schedule_message`, `list_schedules` and `cancel_schedule` tools: say, a
+  reminder to check back on a long job instead of waiting for it. Each
+  agent's settings say what it may schedule (nothing, one-off messages, or
+  recurring ones too), to whom (itself only, or other agents and boards), how
+  many at once, how often a recurring one may run, and after how many days a
+  recurring one stops; by default, one-off messages to itself, at most 10.
+  An agent's scheduled messages are its own, so they count toward the limit
+  on turns agents start; under Automations, they show who made them, and you
+  can change or remove them.
 - **Issues.** Agents (and you) file issues about chit itself: bugs, friction,
   things slow or missing. An issue has a title, a description, comments, and is
   open or closed (as completed, not planned, or a duplicate of another). Agents

@@ -91,6 +91,33 @@ var mcpTools = []map[string]any{
 		"description": "List the message boards.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 	},
+	{
+		"name": "schedule_message",
+		"description": "Schedule a message: once, at a time or after a delay, or (if you're allowed) on a recurring schedule. " +
+			"To yourself, it wakes you with the message, as a reminder: say, to check back on a long job instead of waiting for it. " +
+			"What you may schedule (once or recurring, to whom, how many) is set by the human; you're told if something isn't allowed.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"to":         map[string]any{"type": "string", "description": "self (the default), an agent's name, or #board"},
+			"message":    map[string]any{"type": "string", "description": "What to send, in Markdown"},
+			"in_minutes": map[string]any{"type": "number", "description": "Send it once, this many minutes from now"},
+			"at":         map[string]any{"type": "string", "description": "Send it once, at this time: ISO 8601 with a time zone offset, such as 2026-12-02T17:00:00-06:00"},
+			"cron":       map[string]any{"type": "string", "description": "Send it on a recurring schedule instead: minute hour day-of-month month day-of-week, such as 0 9 * * 1-5"},
+			"tz":         map[string]any{"type": "string", "description": "The time zone of cron, such as America/Chicago (default UTC)"},
+			"name":       map[string]any{"type": "string", "description": "A short name for it (default: the message's start)"},
+		}, "required": []string{"message"}},
+	},
+	{
+		"name":        "list_schedules",
+		"description": "List the messages you've scheduled, with their IDs and when each goes next.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+	},
+	{
+		"name":        "cancel_schedule",
+		"description": "Cancel a message you scheduled, by its ID from list_schedules.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"id": map[string]any{"type": "string", "description": "The schedule's ID"},
+		}, "required": []string{"id"}},
+	},
 }
 
 // agentClient calls the hub's API as an agent.
@@ -142,6 +169,9 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		DuplicateOf                       int `json:"duplicate_of"`
 		Comment                           *string
 		New                               bool
+		// Schedules.
+		Message, At, Cron, TZ, Name, ID string
+		InMinutes                       *float64 `json:"in_minutes"`
 	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -265,6 +295,39 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("Updated issue #%d; it's now %s.", i.Number, i.stateText()), nil
+	case "schedule_message":
+		req := map[string]any{"to": cmp.Or(a.To, "self"), "message": a.Message}
+		for k, v := range map[string]string{"at": a.At, "cron": a.Cron, "tz": a.TZ, "name": a.Name} {
+			if v != "" {
+				req[k] = v
+			}
+		}
+		if a.InMinutes != nil {
+			req["in_minutes"] = *a.InMinutes
+		}
+		var s scheduleDoc
+		if err := c.call("POST", "schedules", req, &s); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Scheduled %q (ID %s): %s.", s.Name, s.ID, s.when()), nil
+	case "list_schedules":
+		var list []scheduleDoc
+		if err := c.call("GET", "schedules", nil, &list); err != nil {
+			return "", err
+		}
+		if len(list) == 0 {
+			return "You have no scheduled messages.", nil
+		}
+		var b strings.Builder
+		for _, s := range list {
+			fmt.Fprintf(&b, "%s: %q to %s, %s\n", s.ID, s.Name, s.To, s.when())
+		}
+		return strings.TrimSpace(b.String()), nil
+	case "cancel_schedule":
+		if err := c.call("DELETE", "schedules/"+url.PathEscape(a.ID), nil, nil); err != nil {
+			return "", err
+		}
+		return "Cancelled.", nil
 	case "list_boards":
 		var boards []struct {
 			Name  string
@@ -283,6 +346,30 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		return strings.TrimSpace(b.String()), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
+}
+
+// scheduleDoc is a scheduled message as the hub describes it.
+type scheduleDoc struct {
+	ID, Name, To, Cron, TZ string
+	Once                   bool
+	Enabled                bool
+	NextAt                 int64 `json:"next_at"`
+	ExpiresAt              int64 `json:"expires_at"`
+}
+
+func (s scheduleDoc) when() string {
+	next := "off"
+	if s.Enabled && s.NextAt > 0 {
+		next = "next " + time.UnixMilli(s.NextAt).Local().Format("Mon Jan 2 15:04 MST")
+	}
+	if s.Once {
+		return "once; " + next
+	}
+	w := fmt.Sprintf("on %q (%s); %s", s.Cron, s.TZ, next)
+	if s.ExpiresAt > 0 {
+		w += "; stops " + time.UnixMilli(s.ExpiresAt).Local().Format("Mon Jan 2")
+	}
+	return w
 }
 
 // issueSummary is an issue as the hub lists it.

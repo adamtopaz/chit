@@ -130,6 +130,34 @@ CREATE TABLE IF NOT EXISTS approvals (
 `;
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+
+// Automation is whether and how an agent may schedule messages: not at all,
+// one-off messages, or recurring ones too; to itself only, or to any agent or
+// board; with how many at once, how often a recurring one may run (minutes),
+// and after how many days a recurring one stops (0: never).
+interface Automation {
+  mode: "none" | "once" | "recurring";
+  targets: "self" | "any";
+  max: number;
+  min_interval: number;
+  expire_days: number;
+}
+
+const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7 };
+
+function parseAutomation(v: unknown): Automation {
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const int = (x: unknown, lo: number, hi: number, d: number) =>
+    typeof x === "number" && Number.isFinite(x) ? Math.max(lo, Math.min(hi, Math.round(x))) : d;
+  const d = DEFAULT_AUTOMATION;
+  return {
+    mode: o.mode === "none" || o.mode === "once" || o.mode === "recurring" ? o.mode : d.mode,
+    targets: o.targets === "any" || o.targets === "self" ? o.targets : d.targets,
+    max: int(o.max, 1, 100, d.max),
+    min_interval: int(o.min_interval, 5, 10080, d.min_interval),
+    expire_days: int(o.expire_days, 0, 365, d.expire_days),
+  };
+}
 const MAX_BODY = 64 * 1024;
 const WAKE_VALUES = ["wake", "inbox", "off"];
 const DEFAULT_WAKE: Wake = { dm_human: "wake", dm_agents: "wake", mentions: "wake", boards: {} };
@@ -196,6 +224,7 @@ interface AgentRow {
   maintainer: number; // 1 if the agent may close, reopen and edit any issue
   paused: number; // 1 after the human stopped or interrupted it: its messages wait for them
   usage: string | null; // JSON: how full its context is, and its account's limits, as last reported
+  automation: string | null; // JSON: whether and how it may schedule messages (see parseAutomation)
   status: string;
   token_gen: number;
   created_at: number;
@@ -347,6 +376,16 @@ export class Hub extends DurableObject<Env> {
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'maintainer'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN maintainer INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'automation'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN automation TEXT`);
+    }
+    // Who made a schedule (the human, or an agent's ID), whether it runs once,
+    // and when an agent's recurring schedule stops.
+    if (!this.row(`SELECT 1 FROM pragma_table_info('schedules') WHERE name = 'created_by'`)) {
+      this.sql.exec(`ALTER TABLE schedules ADD COLUMN created_by TEXT NOT NULL DEFAULT 'human'`);
+      this.sql.exec(`ALTER TABLE schedules ADD COLUMN once INTEGER NOT NULL DEFAULT 0`);
+      this.sql.exec(`ALTER TABLE schedules ADD COLUMN expires_at INTEGER`);
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'usage'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN usage TEXT`);
@@ -630,6 +669,7 @@ export class Hub extends DurableObject<Env> {
       session_id: a.session_id,
       model: a.model,
       maintainer: !!a.maintainer,
+      automation: parseAutomation(a.automation ? JSON.parse(a.automation) : null),
       paused: !!a.paused,
       // { context: {used, max, at}, limits: {windows: [{name, used_percent, resets_at, blocked}], at} }
       usage: a.usage ? JSON.parse(a.usage) : null,
@@ -789,11 +829,11 @@ export class Hub extends DurableObject<Env> {
       settings: JSON.parse(a.settings),
       session_id: a.session_id,
       token: await this.agentToken(a),
-      instructions: this.instructions(a.name, wake, !!a.maintainer),
+      instructions: this.instructions(a.name, wake, !!a.maintainer, parseAutomation(a.automation ? JSON.parse(a.automation) : null)),
     };
   }
 
-  private instructions(agent: string, wake: Wake, maintainer = false): string {
+  private instructions(agent: string, wake: Wake, maintainer = false, auto: Automation = DEFAULT_AUTOMATION): string {
     const h = this.humanName();
     const boards = Object.keys(wake.boards);
     return [
@@ -804,6 +844,12 @@ export class Hub extends DurableObject<Env> {
       boards.length ? `You follow these boards: ${boards.map((b) => "#" + b).join(", ")}.` : "",
       `If chit itself gets in your way (a bug, friction, something slow or missing), report it as an issue: search_issues first, and comment on an existing issue rather than filing a duplicate; otherwise file_issue, saying what you were doing, what happened and how to reproduce it. Only real problems with chit, and no secrets.`,
       maintainer ? `You are a maintainer of chit's issues: you may edit, close and reopen any issue with update_issue, for example to close duplicates.` : "",
+      auto.mode === "none"
+        ? ""
+        : `You may schedule messages with schedule_message: ${auto.mode === "recurring" ? "once, at a time or after a delay, or on a recurring cron schedule" : "once, at a time or after a delay"}, ` +
+          `${auto.targets === "self" ? "to yourself only" : "to yourself, another agent or a board"}; for example, to check back on something later instead of waiting for it. ` +
+          `At most ${auto.max} at once${auto.mode === "recurring" ? `; a recurring one runs at most every ${auto.min_interval} minutes${auto.expire_days ? ` and stops after ${auto.expire_days} days` : ""}` : ""}. ` +
+          `list_schedules shows yours, and cancel_schedule removes one. ${h} sees them, and can change or remove them.`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -997,7 +1043,7 @@ export class Hub extends DurableObject<Env> {
       }
     }
 
-    const text = this.batchText(pending);
+    const text = this.batchText(pending, agentId);
     const sent = this.toHost(a.machine_id, { type: "deliver", agent: agentId, text });
     if (!sent) return;
     this.sql.exec(
@@ -1010,13 +1056,16 @@ export class Hub extends DurableObject<Env> {
     this.setStatus(a, "working");
   }
 
-  private batchText(msgs: MessageRow[]): string {
+  private batchText(msgs: MessageRow[], forAgent?: string): string {
     const h = this.humanName();
     const parts = msgs.map((m) => {
       const sched = m.meta ? (JSON.parse(m.meta).schedule as { name?: string } | undefined) : undefined;
-      const from = m.sender === "human" ? (sched ? `${h} (human), sent on a schedule ("${sched.name}")` : `${h} (human)`) : this.partyName(m.sender);
+      const who = m.sender === "human" ? `${h} (human)` : this.partyName(m.sender);
+      const from = sched ? `${who}, sent on a schedule ("${sched.name}")` : who;
       let where: string;
-      if (m.conv.startsWith("board:")) {
+      if (sched && m.sender === forAgent) {
+        where = `a message you scheduled ("${sched.name}")`;
+      } else if (m.conv.startsWith("board:")) {
         where = `#${m.conv.slice(6)}, posted by ${from}`;
       } else {
         where = `direct message from ${from}`;
@@ -1284,7 +1333,7 @@ export class Hub extends DurableObject<Env> {
       }
       const id = crypto.randomUUID();
       this.sql.exec(
-        `INSERT INTO agents (id, name, machine_id, runtime, dir, settings, wake, session_id, maintainer, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents (id, name, machine_id, runtime, dir, settings, wake, session_id, maintainer, automation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         n,
         machine.id as string,
@@ -1294,6 +1343,7 @@ export class Hub extends DurableObject<Env> {
         JSON.stringify(parseWake(i.wake)),
         session,
         i.maintainer === true ? 1 : 0,
+        JSON.stringify(parseAutomation(i.automation)),
         Date.now(),
       );
       const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, id)!;
@@ -1323,6 +1373,7 @@ export class Hub extends DurableObject<Env> {
         if (i.settings !== undefined) this.sql.exec(`UPDATE agents SET settings = ? WHERE id = ?`, JSON.stringify(settingsMap(i.settings)), a.id);
         if (i.wake !== undefined) this.sql.exec(`UPDATE agents SET wake = ? WHERE id = ?`, JSON.stringify(parseWake(i.wake)), a.id);
         if (i.maintainer !== undefined) this.sql.exec(`UPDATE agents SET maintainer = ? WHERE id = ?`, i.maintainer === true ? 1 : 0, a.id);
+        if (i.automation !== undefined) this.sql.exec(`UPDATE agents SET automation = ? WHERE id = ?`, JSON.stringify(parseAutomation(i.automation)), a.id);
         const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!;
         await this.upsertToHost(fresh);
         this.broadcast({ type: "agent", agent: this.agentView(fresh) });
@@ -1363,26 +1414,15 @@ export class Hub extends DurableObject<Env> {
       const i = await input();
       const nm = str(i.name, "name", 100).trim();
       if (!nm) throw new HttpError(400, "a schedule needs a name");
-      const cron = str(i.cron, "cron", 200).trim();
+      const target = this.checkTarget(i.target);
+      const text = body(i.body);
       const tz = str(i.tz, "tz", 100);
+      if (i.at !== undefined) {
+        return json(this.insertSchedule({ name: nm, target, body: text, cron: "", tz, next: this.onceAt(i.at, undefined), once: true, by: "human", expires: null, enabled: i.enabled !== false }), 201);
+      }
+      const cron = str(i.cron, "cron", 200).trim();
       const runs = this.checkSchedule(cron, tz);
-      const id = crypto.randomUUID();
-      this.sql.exec(
-        `INSERT INTO schedules (id, name, target, body, cron, tz, enabled, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id,
-        nm,
-        this.checkTarget(i.target),
-        body(i.body),
-        cron,
-        tz,
-        i.enabled === false ? 0 : 1,
-        runs[0],
-        Date.now(),
-      );
-      this.armAlarm();
-      const v = this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, id)!);
-      this.broadcast({ type: "schedule", schedule: v });
-      return json(v, 201);
+      return json(this.insertSchedule({ name: nm, target, body: text, cron, tz, next: runs[0], once: false, by: "human", expires: null, enabled: i.enabled !== false }), 201);
     }
     if ((m = path.match(/^\/api\/schedules\/([^/]+)(\/run)?$/))) {
       const s = this.row(`SELECT * FROM schedules WHERE id = ?`, m[1]);
@@ -1396,20 +1436,29 @@ export class Hub extends DurableObject<Env> {
         return json({ ok: true });
       } else if (!m[2] && method === "PATCH") {
         const i = await input();
-        const cron = i.cron !== undefined ? str(i.cron, "cron", 200).trim() : (s.cron as string);
         const tz = i.tz !== undefined ? str(i.tz, "tz", 100) : (s.tz as string);
-        const runs = this.checkSchedule(cron, tz);
+        // A one-off schedule (or one made one-off) has a time; others, cron.
+        const once = i.at !== undefined || (!!s.once && i.cron === undefined);
+        const cron = once ? "" : i.cron !== undefined ? str(i.cron, "cron", 200).trim() : (s.cron as string);
+        let next: number | null;
+        if (once) next = i.at !== undefined ? this.onceAt(i.at, undefined) : (s.next_at as number | null);
+        else next = this.checkSchedule(cron, tz)[0];
         const nm = i.name !== undefined ? str(i.name, "name", 100).trim() : (s.name as string);
         if (!nm) throw new HttpError(400, "a schedule needs a name");
+        const enabled = i.enabled !== undefined ? (i.enabled === true ? 1 : 0) : (s.enabled as number);
+        // Turned on by the human, an agent's expired schedule is theirs to keep.
+        const expires = i.enabled === true ? null : s.expires_at;
         this.sql.exec(
-          `UPDATE schedules SET name = ?, target = ?, body = ?, cron = ?, tz = ?, enabled = ?, next_at = ? WHERE id = ?`,
+          `UPDATE schedules SET name = ?, target = ?, body = ?, cron = ?, tz = ?, enabled = ?, next_at = ?, once = ?, expires_at = ? WHERE id = ?`,
           nm,
           i.target !== undefined ? this.checkTarget(i.target) : s.target,
           i.body !== undefined ? body(i.body) : s.body,
           cron,
           tz,
-          i.enabled !== undefined ? (i.enabled === true ? 1 : 0) : s.enabled,
-          runs[0],
+          enabled,
+          next,
+          once ? 1 : 0,
+          expires,
           s.id,
         );
         this.armAlarm();
@@ -1492,6 +1541,9 @@ export class Hub extends DurableObject<Env> {
       enabled: !!s.enabled,
       next_at: s.next_at,
       last_at: s.last_at,
+      created_by: s.created_by ?? "human",
+      once: !!s.once,
+      expires_at: s.expires_at ?? null,
       created_at: s.created_at,
     };
   }
@@ -1531,6 +1583,79 @@ export class Hub extends DurableObject<Env> {
     throw new HttpError(400, "target must be agent:<id> or board:<name>");
   }
 
+  // when reads a one-off schedule's time: at (ms, or an ISO date), or in
+  // minutes from now. It's to be within 30 days.
+  private onceAt(at: unknown, inMinutes: unknown): number {
+    let t: number;
+    if (typeof inMinutes === "number" && Number.isFinite(inMinutes)) t = Date.now() + inMinutes * 60_000;
+    else if (typeof at === "number") t = at;
+    else if (typeof at === "string" && !Number.isNaN(Date.parse(at))) t = Date.parse(at);
+    else throw new HttpError(400, "say when: at (a time) or in_minutes");
+    if (t < Date.now() + 30_000) throw new HttpError(400, "that time has passed, or is under a minute away");
+    if (t > Date.now() + 30 * 86400_000) throw new HttpError(400, "a one-off message may be at most 30 days away");
+    return t;
+  }
+
+  private insertSchedule(s: { name: string; target: string; body: string; cron: string; tz: string; next: number; once: boolean; by: string; expires: number | null; enabled?: boolean }) {
+    const id = crypto.randomUUID();
+    this.sql.exec(
+      `INSERT INTO schedules (id, name, target, body, cron, tz, enabled, next_at, created_at, created_by, once, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      s.name,
+      s.target,
+      s.body,
+      s.cron,
+      s.tz,
+      s.enabled === false ? 0 : 1,
+      s.next,
+      Date.now(),
+      s.by,
+      s.once ? 1 : 0,
+      s.expires,
+    );
+    this.armAlarm();
+    const v = this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, id)!);
+    this.broadcast({ type: "schedule", schedule: v });
+    return v;
+  }
+
+  // agentSchedule is an agent's request to schedule a message, checked
+  // against what the human allows it.
+  private agentSchedule(me: AgentRow, i: Record<string, unknown>) {
+    const h = this.humanName();
+    const pol = parseAutomation(me.automation ? JSON.parse(me.automation) : null);
+    if (pol.mode === "none") throw new HttpError(403, `You may not schedule messages; ${h} can allow it in your settings in chit.`);
+    const to = String(i.to ?? "self").trim().toLowerCase();
+    let target: string;
+    if (to === "self" || to === "me" || to === me.name) target = `agent:${me.id}`;
+    else if (to.startsWith("#")) target = `board:${name(to.slice(1), "the board name")}`;
+    else {
+      const a = this.row<AgentRow>(`SELECT id FROM agents WHERE name = ?`, to);
+      if (!a) throw new HttpError(404, `no agent named ${to}`);
+      target = `agent:${a.id}`;
+    }
+    if (pol.targets === "self" && target !== `agent:${me.id}`) {
+      throw new HttpError(403, `You may schedule messages only to yourself; ${h} can allow more in your settings in chit.`);
+    }
+    const n = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM schedules WHERE created_by = ?`, me.id)!.n;
+    if (n >= pol.max) throw new HttpError(429, `You have ${n} schedules, the most you may; cancel one first (list_schedules, cancel_schedule).`);
+    const text = body(i.message);
+    const nm = (typeof i.name === "string" && i.name.trim() ? i.name.trim() : text.replace(/\s+/g, " ")).slice(0, 60);
+    if (typeof i.cron === "string" && i.cron.trim()) {
+      if (pol.mode !== "recurring") throw new HttpError(403, `You may schedule one-off messages only, not recurring ones; ${h} can allow them in your settings in chit.`);
+      const cron = i.cron.trim();
+      const tz = typeof i.tz === "string" && i.tz ? i.tz : "UTC";
+      const runs = this.checkSchedule(cron, tz);
+      for (let k = 1; k < runs.length; k++) {
+        if (runs[k] - runs[k - 1] < pol.min_interval * 60_000) throw new HttpError(403, `A recurring message of yours may run at most every ${pol.min_interval} minutes.`);
+      }
+      const expires = pol.expire_days ? Date.now() + pol.expire_days * 86400_000 : null;
+      return this.insertSchedule({ name: nm, target, body: text, cron, tz, next: runs[0], once: false, by: me.id, expires });
+    }
+    const t = this.onceAt(i.at, i.in_minutes);
+    return this.insertSchedule({ name: nm, target, body: text, cron: "", tz: "UTC", next: t, once: true, by: me.id, expires: null });
+  }
+
   // armAlarm sets the object's alarm for the next schedule due.
   private armAlarm() {
     const next = this.row<{ t: number | null }>(`SELECT MIN(next_at) AS t FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL`)?.t;
@@ -1538,12 +1663,24 @@ export class Hub extends DurableObject<Env> {
     else this.ctx.storage.deleteAlarm();
   }
 
-  // runSchedule sends a schedule's message, as the human's, marked scheduled.
+  // runSchedule sends a schedule's message, marked scheduled, from whoever
+  // made it: the human's go as theirs; an agent's as its own, so they count
+  // toward its turn limit. An agent's message to itself lands in its
+  // conversation with the human, and wakes it.
   private runSchedule(s: Row) {
     const target = s.target as string;
-    const conv = target.startsWith("agent:") ? dmConv(target.slice(6), "human") : target;
+    const by = (s.created_by as string) || "human";
+    const meta = { schedule: { id: s.id, name: s.name } };
     if (target.startsWith("board:")) this.ensureBoard(target.slice(6));
-    this.post({ conv, sender: "human", kind: "message", body: s.body as string, meta: { schedule: { id: s.id, name: s.name } } });
+    if (by !== "human" && target === `agent:${by}`) {
+      const v = this.post({ conv: dmConv(by, "human"), sender: by, kind: "message", body: s.body as string, meta }, false);
+      this.sql.exec(`INSERT OR IGNORE INTO deliveries (agent_id, message_id, wake) VALUES (?, ?, 1)`, by, v.id);
+      this.dispatch(by);
+      this.broadcastAgent(by);
+    } else {
+      const conv = target.startsWith("agent:") ? dmConv(target.slice(6), by) : target;
+      this.post({ conv, sender: by, kind: "message", body: s.body as string, meta });
+    }
     this.sql.exec(`UPDATE schedules SET last_at = ? WHERE id = ?`, Date.now(), s.id);
   }
 
@@ -1553,16 +1690,27 @@ export class Hub extends DurableObject<Env> {
     const now = Date.now();
     for (const s of this.rows(`SELECT * FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL AND next_at <= ?`, now + 1000)) {
       let next: number | null = null;
-      try {
-        next = nextRun(parseCron(s.cron as string), s.tz as string, now);
-      } catch {
-        next = null;
+      if (!s.once) {
+        try {
+          next = nextRun(parseCron(s.cron as string), s.tz as string, now);
+        } catch {
+          next = null;
+        }
       }
-      this.sql.exec(`UPDATE schedules SET next_at = ? WHERE id = ?`, next, s.id);
+      // An agent's recurring schedule stops when it expires.
+      const expired = next !== null && s.expires_at !== null && next > (s.expires_at as number);
+      this.sql.exec(`UPDATE schedules SET next_at = ?, enabled = ? WHERE id = ?`, expired ? null : next, expired ? 0 : 1, s.id);
       const target = s.target as string;
-      if (target.startsWith("agent:") && !this.row(`SELECT 1 FROM agents WHERE id = ?`, target.slice(6))) continue;
-      this.runSchedule(s);
-      this.broadcast({ type: "schedule", schedule: this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, s.id)!) });
+      const gone = (target.startsWith("agent:") && !this.row(`SELECT 1 FROM agents WHERE id = ?`, target.slice(6))) ||
+        (s.created_by !== "human" && !this.row(`SELECT 1 FROM agents WHERE id = ?`, s.created_by));
+      if (!gone) this.runSchedule(s);
+      if (s.once) {
+        // Sent: a one-off schedule is done.
+        this.sql.exec(`DELETE FROM schedules WHERE id = ?`, s.id);
+        this.broadcast({ type: "schedule_removed", id: s.id });
+      } else {
+        this.broadcast({ type: "schedule", schedule: this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, s.id)!) });
+      }
     }
     this.armAlarm();
   }
@@ -1638,7 +1786,7 @@ export class Hub extends DurableObject<Env> {
   }
 
   private deleteAgent(a: AgentRow) {
-    for (const s of this.rows(`SELECT id FROM schedules WHERE target = ?`, `agent:${a.id}`)) {
+    for (const s of this.rows(`SELECT id FROM schedules WHERE target = ? OR created_by = ?`, `agent:${a.id}`, a.id)) {
       this.sql.exec(`DELETE FROM schedules WHERE id = ?`, s.id);
       this.broadcast({ type: "schedule_removed", id: s.id });
     }
@@ -1846,6 +1994,24 @@ export class Hub extends DurableObject<Env> {
           status: this.machineOnline(a.machine_id) ? a.status : "offline",
         })),
       );
+    }
+    if (op === "schedules" && req.method === "GET") {
+      return json(this.rows(`SELECT * FROM schedules WHERE created_by = ? ORDER BY next_at`, me.id).map((s) => ({
+        ...this.scheduleView(s),
+        to: (s.target as string) === `agent:${me.id}` ? "yourself" : (s.target as string).startsWith("board:") ? `#${(s.target as string).slice(6)}` : this.partyName((s.target as string).slice(6)),
+      })));
+    }
+    if (op === "schedules" && req.method === "POST") {
+      return json(this.agentSchedule(me, await input()), 201);
+    }
+    const sm = op.match(/^schedules\/([^/]+)$/);
+    if (sm && req.method === "DELETE") {
+      const s = this.row(`SELECT * FROM schedules WHERE id = ? AND created_by = ?`, sm[1], me.id);
+      if (!s) throw new HttpError(404, "no schedule of yours with that ID");
+      this.sql.exec(`DELETE FROM schedules WHERE id = ?`, s.id);
+      this.armAlarm();
+      this.broadcast({ type: "schedule_removed", id: s.id });
+      return json({ ok: true });
     }
     if (op === "issues" && req.method === "GET") {
       const limit = Math.min(Number(url.searchParams.get("limit") || 20), 100);

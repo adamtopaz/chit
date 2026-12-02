@@ -491,3 +491,42 @@ func TestSteerWithoutTurn(t *testing.T) {
 	}
 	h.stopAll()
 }
+
+func TestMCPSchedules(t *testing.T) {
+	var seen []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		switch {
+		case r.URL.Path == "/api/agent/schedules" && r.Method == "POST" && strings.Contains(string(b), "cron"):
+			w.WriteHeader(403)
+			w.Write([]byte(`{"error":"You may schedule one-off messages only, not recurring ones; adam can allow them in your settings in chit."}`))
+		case r.URL.Path == "/api/agent/schedules" && r.Method == "POST":
+			w.Write([]byte(`{"id":"s1","name":"check CI","once":true,"enabled":true,"next_at":1796233800000}`))
+		case r.URL.Path == "/api/agent/schedules":
+			w.Write([]byte(`[{"id":"s1","name":"check CI","to":"yourself","once":true,"enabled":true,"next_at":1796233800000},` +
+				`{"id":"s2","name":"standup","to":"#builds","cron":"0 9 * * 1-5","tz":"UTC","enabled":true,"next_at":1796233800000,"expires_at":1796833800000}]`))
+		case r.URL.Path == "/api/agent/schedules/s1" && r.Method == "DELETE":
+			w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "t", http: hub.Client()}
+	s, err := c.tool("schedule_message", json.RawMessage(`{"message":"check CI","in_minutes":30}`))
+	if err != nil || !strings.HasPrefix(s, `Scheduled "check CI" (ID s1): once; next `) {
+		t.Errorf("schedule = %q, %v", s, err)
+	}
+	if want := `POST /api/agent/schedules {"in_minutes":30,"message":"check CI","to":"self"}`; seen[0] != want {
+		t.Errorf("hub saw %q, want %q", seen[0], want)
+	}
+	if _, err := c.tool("schedule_message", json.RawMessage(`{"message":"x","cron":"0 9 * * *"}`)); err == nil || !strings.Contains(err.Error(), "one-off messages only") {
+		t.Errorf("recurring refused: %v", err)
+	}
+	s, _ = c.tool("list_schedules", nil)
+	if !strings.Contains(s, `s1: "check CI" to yourself, once; next`) || !strings.Contains(s, `s2: "standup" to #builds, on "0 9 * * 1-5" (UTC); next`) || !strings.Contains(s, "; stops ") {
+		t.Errorf("list = %q", s)
+	}
+	if s, err := c.tool("cancel_schedule", json.RawMessage(`{"id":"s1"}`)); s != "Cancelled." || err != nil {
+		t.Errorf("cancel = %q, %v", s, err)
+	}
+}

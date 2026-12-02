@@ -1271,7 +1271,8 @@ const pad2 = (n) => String(n).padStart(2, "0");
 const clockTime = (h, m) => new Date(2000, 0, 1, Number(h), Number(m)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 // describeCron says a schedule in words, for the presets the dialog offers.
-function describeCron(cron) {
+function describeCron(cron, s) {
+  if (s?.once) return s.next_at ? `Once, ${runTime(s.next_at)}` : "Once";
   let m;
   if ((m = /^(\d+) (\d+) \* \* \*$/.exec(cron))) return `Every day at ${clockTime(m[2], m[1])}`;
   if ((m = /^(\d+) (\d+) \* \* 1-5$/.exec(cron))) return `Every weekday at ${clockTime(m[2], m[1])}`;
@@ -1306,11 +1307,13 @@ function renderAutomations(main) {
       el("div", { class: "card-head" },
         el("label", { class: "switch", title: "On or off" }, toggle, el("span", {})),
         el("h3", {}, s.name),
-        el("span", { class: "sub" }, `to ${targetName(s.target)}`)),
-      el("div", { class: "when" }, describeCron(s.cron), el("span", { class: "sub" }, ` · ${s.tz}`)),
+        el("span", { class: "sub" }, `to ${s.created_by !== "human" && s.target === `agent:${s.created_by}` ? "itself" : targetName(s.target)}`),
+        s.created_by !== "human" ? el("span", { class: "pill by-agent", title: "An agent scheduled this" }, `by ${S.agents.get(s.created_by)?.name ?? "a deleted agent"}`) : null),
+      el("div", { class: "when" }, describeCron(s.cron, s), s.once ? null : el("span", { class: "sub" }, ` · ${s.tz}`)),
       el("div", { class: "sub" },
-        s.enabled && s.next_at ? `Next: ${runTime(s.next_at)}` : s.enabled ? "Won't run again" : "Off",
-        s.last_at ? ` · last sent ${ago(s.last_at)}` : ""),
+        s.once ? "" : s.enabled && s.next_at ? `Next: ${runTime(s.next_at)}` : s.enabled ? "Won't run again" : s.expires_at && s.expires_at < Date.now() ? "Expired: turn it on to keep it" : "Off",
+        !s.once && s.expires_at && s.expires_at > Date.now() ? ` · stops ${new Date(s.expires_at).toLocaleDateString([], { month: "short", day: "numeric" })}` : "",
+        s.last_at ? `${s.once ? "" : " · "}last sent ${ago(s.last_at)}` : ""),
       el("div", { class: "sched-body md", html: markdown(s.body) }),
       el("div", { class: "row actions" },
         el("button", { onclick: async () => { if (confirm(`Send "${s.name}" now?`)) await api("POST", `/api/schedules/${s.id}/run`).catch((e) => alert(e.message)); } }, icon("play"), "Send now"),
@@ -1342,7 +1345,13 @@ function scheduleDialog(s) {
   // When: a preset, or cron.
   let preset = "weekdays", hh = "09", mm = "00", dow = "1", cronText = s?.cron ?? "";
   let m;
-  if (s) {
+  const localInput = (t) => {
+    const d = new Date(t);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  };
+  const onceAt = el("input", { type: "datetime-local", value: localInput(s?.once && s.next_at ? s.next_at : Date.now() + 3600_000), style: "width:auto" });
+  if (s?.once) preset = "once";
+  else if (s) {
     if ((m = /^(\d+) (\d+) \* \* \*$/.exec(s.cron))) [preset, mm, hh] = ["daily", m[1], m[2]];
     else if ((m = /^(\d+) (\d+) \* \* 1-5$/.exec(s.cron))) [preset, mm, hh] = ["weekdays", m[1], m[2]];
     else if ((m = /^(\d+) (\d+) \* \* ([0-6])$/.exec(s.cron))) [preset, mm, hh, dow] = ["weekly", m[1], m[2], m[3]];
@@ -1350,7 +1359,7 @@ function scheduleDialog(s) {
     else preset = "cron";
   }
   const kind = el("select", {},
-    [["daily", "Every day"], ["weekdays", "Every weekday"], ["weekly", "Every week"], ["hourly", "Every hour"], ["cron", "Custom (cron)"]]
+    [["once", "Once"], ["daily", "Every day"], ["weekdays", "Every weekday"], ["weekly", "Every week"], ["hourly", "Every hour"], ["cron", "Custom (cron)"]]
       .map(([v, l]) => el("option", { value: v, selected: v === preset }, l)));
   const time = el("input", { type: "time", value: `${pad2(hh)}:${pad2(mm)}`, style: "width:auto" });
   const minute = el("input", { type: "number", min: 0, max: 59, value: Number(mm), style: "width:5em" });
@@ -1373,9 +1382,15 @@ function scheduleDialog(s) {
   let previewTimer;
   const refresh = () => {
     const k = kind.value;
-    timing.replaceChildren(...(k === "cron" ? [cron] : k === "hourly" ? [el("span", {}, "at minute"), minute] : k === "weekly" ? [el("span", {}, "on"), day, el("span", {}, "at"), time] : [el("span", {}, "at"), time]));
+    timing.replaceChildren(...(k === "once" ? [el("span", {}, "on"), onceAt] : k === "cron" ? [cron] : k === "hourly" ? [el("span", {}, "at minute"), minute] : k === "weekly" ? [el("span", {}, "on"), day, el("span", {}, "at"), time] : [el("span", {}, "at"), time]));
     if (k === "cron" && !cron.value.trim()) cron.value = cronOf() || "0 9 * * 1-5";
     clearTimeout(previewTimer);
+    if (k === "once") {
+      const t = new Date(onceAt.value).getTime();
+      preview.textContent = Number.isNaN(t) ? "" : t < Date.now() ? "That time has passed." : `Sends once, ${runTime(t)}, then it's gone.`;
+      preview.classList.toggle("error-text", !Number.isNaN(t) && t < Date.now());
+      return;
+    }
     previewTimer = setTimeout(async () => {
       try {
         const r = await api("POST", "/api/schedules/preview", { cron: cronOf(), tz: tz.value.trim() });
@@ -1387,7 +1402,7 @@ function scheduleDialog(s) {
       }
     }, 300);
   };
-  for (const x of [kind, time, minute, day, cron, tz]) x.addEventListener("input", refresh);
+  for (const x of [kind, time, minute, day, cron, tz, onceAt]) x.addEventListener("input", refresh);
   kind.addEventListener("change", refresh);
   day.addEventListener("change", refresh);
   refresh();
@@ -1395,7 +1410,9 @@ function scheduleDialog(s) {
     onsubmit: async (e) => {
       e.preventDefault();
       err.textContent = "";
-      const body = { name: name.value.trim(), target: target.value, body: message.value, cron: cronOf(), tz: tz.value.trim() };
+      const body = { name: name.value.trim(), target: target.value, body: message.value, tz: tz.value.trim() };
+      if (kind.value === "once") body.at = new Date(onceAt.value).getTime();
+      else body.cron = cronOf();
       try {
         if (s) await api("PATCH", `/api/schedules/${s.id}`, body);
         else await api("POST", "/api/schedules", body);
@@ -2366,11 +2383,11 @@ async function agentDialog({ machine, agent }) {
     for (const [b, s] of boardRules) if (s.value !== "off") wake.boards[b] = s.value;
     try {
       if (editing) {
-        await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), dir, settings, wake, maintainer: maintainer.checked });
+        await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), dir, settings, wake, maintainer: maintainer.checked, automation: automationOf() });
         closeDialog();
       } else {
         if (!dir) throw new Error("Choose a folder.");
-        const a = await api("POST", "/api/agents", { name: name.value.trim(), machine_id: machine.id, runtime: runtime.value, dir, session_id: session || null, settings, wake, maintainer: maintainer.checked });
+        const a = await api("POST", "/api/agents", { name: name.value.trim(), machine_id: machine.id, runtime: runtime.value, dir, session_id: session || null, settings, wake, maintainer: maintainer.checked, automation: automationOf() });
         closeDialog();
         go({ type: "agent", id: a.id });
       }
@@ -2391,6 +2408,27 @@ async function agentDialog({ machine, agent }) {
     field("@mentions on boards", wMentions),
     [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
   const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
+  // What it may schedule (see Automations).
+  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7 };
+  const auMode = el("select", {}, [["none", "Nothing"], ["once", "One-off messages (reminders)"], ["recurring", "One-off and recurring messages"]].map(([v, l]) => el("option", { value: v, selected: v === au.mode }, l)));
+  const auTargets = el("select", {}, [["self", "Only to itself"], ["any", "To itself, other agents and boards"]].map(([v, l]) => el("option", { value: v, selected: v === au.targets }, l)));
+  const num = (v, min, max) => el("input", { type: "number", min, max, value: v, style: "width:7em" });
+  const auMax = num(au.max, 1, 100);
+  const auInterval = num(au.min_interval, 5, 10080);
+  const auExpire = num(au.expire_days, 0, 365);
+  const recurringOnly = el("div", {},
+    field("A recurring message runs at most every (minutes)", auInterval),
+    field("Recurring messages stop after (days)", auExpire, "0: never. You can turn one back on under Automations; then it's yours to keep."));
+  const showRecurring = () => (recurringOnly.hidden = auMode.value !== "recurring");
+  auMode.addEventListener("change", showRecurring);
+  showRecurring();
+  const auSummary = { none: "can't schedule", once: "one-off messages", recurring: "one-off and recurring" }[au.mode];
+  const automation = folded("Automations", `${auSummary}${au.mode === "none" ? "" : au.targets === "self" ? ", to itself" : ", to anyone"}`,
+    field("It may schedule", auMode, "With the schedule_message tool: for example, a reminder to check back on a long job."),
+    field("To", auTargets),
+    field("At most this many at once", auMax),
+    recurringOnly);
+  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value) });
   const danger = editing
     ? el("div", { class: "danger-zone" },
         el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),
@@ -2406,12 +2444,12 @@ async function agentDialog({ machine, agent }) {
       ...(editing
         ? [section("Settings", settingsBox),
             folded("Folder", agent.dir, pathEl, browser),
-            wake, issues, danger]
+            wake, automation, issues, danger]
         : [field("Runtime", runtime),
             section("Folder", pathEl, browser),
             section("Session", sessionsEl),
             section("Settings", settingsBox),
-            wake, issues]),
+            wake, automation, issues]),
       err,
       el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Create agent"))),
   );
