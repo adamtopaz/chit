@@ -155,6 +155,8 @@ const ICONS = {
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   clip: '<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  terminal: '<path d="M4 17l6-5-6-5M12 19h8"/>',
+  agent: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
 };
@@ -1897,6 +1899,56 @@ function eventEl(m, last) {
 }
 
 // working says what the open agent is doing, at the end of its conversation.
+// ---------- what the agent is doing ----------
+
+const elapsedText = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+};
+
+// taskRow is a background command or a subagent: what it is, how long it's
+// run or how it ended, and what it's doing.
+function taskRow(t) {
+  const running = t.status === "running";
+  const mark = running ? el("span", { class: "dot working" }) : el("span", { class: `task-mark ${t.status}` }, t.status === "completed" ? "✓" : t.status === "failed" ? "✗" : "■");
+  const time = running
+    ? el("span", { class: "elapsed sub", "data-started": t.started }, elapsedText(Date.now() - t.started))
+    : el("span", { class: "sub" }, t.ended && t.started ? `${t.status} after ${elapsedText(t.ended - t.started)}` : t.status);
+  const what = t.kind === "agent" ? (t.background ? "Subagent, in the background" : "Subagent") : t.kind === "shell" ? (t.background ? "Background command" : "Command") : "Task";
+  const detail = running ? t.progress : t.summary;
+  return el("div", { class: `task ${t.status}`, title: [t.description, detail].filter(Boolean).join("\n\n") },
+    mark,
+    icon(t.kind === "agent" ? "agent" : "terminal"),
+    el("div", { class: "task-body" },
+      el("div", { class: "task-head" }, el("span", { class: "task-what" }, what), el("span", { class: "task-desc" }, t.description || "(no description)"), time),
+      detail ? el("div", { class: "task-detail" }, detail) : null));
+}
+
+// liveEl shows, at the end of an agent's conversation, its todo list and its
+// tasks, as the agent keeps them.
+function liveEl(a) {
+  const live = a?.live;
+  if (!live || (!live.todos?.length && !live.tasks?.length)) return null;
+  const kids = [];
+  if (live.todos?.length) {
+    const done = live.todos.filter((t) => t.status === "completed").length;
+    const all = done === live.todos.length;
+    const box = el("details", { class: "todos", open: !all },
+      el("summary", {}, el("b", {}, "Todo list"), el("span", { class: "sub" }, all ? `all ${done} done` : `${done} of ${live.todos.length} done`)),
+      el("ul", {}, live.todos.map((t) => el("li", { class: t.status },
+        el("span", { class: "todo-mark" }, t.status === "completed" ? "✓" : t.status === "in_progress" ? "◐" : "○"),
+        el("span", {}, t.text)))));
+    kids.push(box);
+  }
+  if (live.tasks?.length) kids.push(el("div", { class: "tasks" }, live.tasks.map(taskRow)));
+  return el("div", { class: "live" }, ...kids);
+}
+
+// The running tasks' times tick.
+setInterval(() => {
+  for (const e of document.querySelectorAll(".task .elapsed[data-started]")) e.textContent = elapsedText(Date.now() - Number(e.dataset.started));
+}, 1000);
+
 function workingRow(list) {
   if (S.view.type !== "agent") return null;
   const a = S.agents.get(S.view.id);
@@ -1906,7 +1958,9 @@ function workingRow(list) {
     const doing = last?.kind === "activity" ? last.body : "";
     return el("div", { class: "working-row" }, el("span", { class: "dot working" }), el("span", { class: "t" }, doing ? `Working · ${doing}` : st === "starting" ? "Starting…" : "Working…"));
   }
-  if (st === "background") return el("div", { class: "working-row" }, el("span", { class: "dot background" }), el("span", { class: "t" }, "Background tasks are running"));
+  if (st === "background" && !a.live?.tasks?.some((t) => t.status === "running")) {
+    return el("div", { class: "working-row" }, el("span", { class: "dot background" }), el("span", { class: "t" }, "Background tasks are running"));
+  }
   return null;
 }
 
@@ -1971,6 +2025,8 @@ function renderMessages(keepScroll) {
     prev = m;
   });
   for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, attachments: p.attachments, created_at: Date.now() }, { sending: true }));
+  const live = liveEl(agent);
+  if (live) kids.push(live);
   const working = workingRow(list);
   if (agent?.paused && agent.waiting > 0) {
     kids.push(el("div", { class: "paused-row" },

@@ -113,7 +113,7 @@ func fakeClaude() {
 					map[string]any{"value": "claude-fake-1-0", "resolvedModel": "claude-fake-1-0", "supportedEffortLevels": []string{"max"}},
 					map[string]any{"value": "claude-old-0-1"},
 				}}}})
-			case "set_permission_mode", "interrupt":
+			case "set_permission_mode", "interrupt", "apply_flag_settings":
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{}}})
 			default:
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": msg.RequestID, "error": "unsupported"}})
@@ -178,6 +178,34 @@ func fakeClaude() {
 						break
 					}
 				}
+				continue
+			}
+			if strings.Contains(text, "TODOS") {
+				// Todos with Claude Code's todo tools, a background command and a
+				// subagent, as the stream reports them.
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
+				use := func(id, name string, input any) {
+					out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+						map[string]any{"type": "tool_use", "id": id, "name": name, "input": input}}}})
+				}
+				result := func(id, text string) {
+					out.Encode(map[string]any{"type": "user", "message": map[string]any{"content": []any{
+						map[string]any{"type": "tool_result", "tool_use_id": id, "content": text}}}})
+				}
+				use("t1", "TaskCreate", map[string]any{"subject": "alpha"})
+				result("t1", "Task #1 created successfully: alpha")
+				use("t2", "TaskCreate", map[string]any{"subject": "beta"})
+				result("t2", "Task #2 created successfully: beta")
+				use("t3", "TaskUpdate", map[string]any{"taskId": "1", "status": "completed"})
+				use("t4", "TaskUpdate", map[string]any{"taskId": "2", "status": "in_progress"})
+				sys := func(m map[string]any) { m["type"] = "system"; out.Encode(m) }
+				sys(map[string]any{"subtype": "task_started", "task_id": "b1", "task_type": "local_bash", "description": "Run the tests", "is_backgrounded": true})
+				sys(map[string]any{"subtype": "task_started", "task_id": "a1", "task_type": "local_agent", "description": "Review the diff", "is_backgrounded": false})
+				sys(map[string]any{"subtype": "task_progress", "task_id": "a1", "description": "Reading hub.ts", "last_tool_name": "Read"})
+				sys(map[string]any{"subtype": "task_started", "task_id": "s1", "task_type": "local_bash", "description": "a subagent's own", "owned_by_subagent": true})
+				sys(map[string]any{"subtype": "task_notification", "task_id": "a1", "status": "completed", "summary": "Looks fine."})
+				out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "planned"}}}})
+				out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
 				continue
 			}
 			if strings.Contains(text, "LIMITED") || strings.Contains(text, "RETRY") {
@@ -286,6 +314,10 @@ func (e *events) Status(s, session string) { e.ch <- "status " + s + " " + sessi
 func (e *events) Model(name string)        { e.ch <- "model " + name }
 func (e *events) Output(kind, text string) { e.ch <- "output " + kind + " " + text }
 func (e *events) Undelivered(tag string)   { e.ch <- "undelivered " + tag }
+func (e *events) Live(l Live) {
+	b, _ := json.Marshal(l)
+	e.ch <- "live " + string(b)
+}
 func (e *events) Usage(u Usage) {
 	b, _ := json.Marshal(u)
 	e.ch <- "usage " + string(b)
@@ -370,8 +402,8 @@ func TestClaudeTurns(t *testing.T) {
 	if err := p.SetLive("permission_mode", "acceptEdits"); err != nil {
 		t.Errorf("set permission mode: %v", err)
 	}
-	if err := p.SetLive("effort", "high"); err == nil {
-		t.Error("effort changed live")
+	if err := p.SetLive("effort", "high"); err != nil {
+		t.Errorf("set effort: %v", err)
 	}
 	if err := p.Interrupt(); err != nil {
 		t.Errorf("interrupt: %v", err)
@@ -666,5 +698,51 @@ func TestClaudeProbeLimits(t *testing.T) {
 	b, _ := json.Marshal(l)
 	if string(b) != `{"runtime":"claude","account":"ada@example.com","plan":"Claude Max","limits":[{"name":"5-hour","used_percent":18,"resets_at":1796233799},{"name":"Weekly","used_percent":40.5,"resets_at":1796353199}]}` {
 		t.Errorf("probe = %s", b)
+	}
+}
+
+// Todos from Claude Code's todo tools, and its tasks: background commands
+// and subagents, but not a subagent's own; and the effort changes live.
+func TestClaudeLive(t *testing.T) {
+	useFakeClaude(t)
+	ev := newEvents()
+	p, err := claudeRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	p.Send("TODOS please", nil)
+	var last string
+	for {
+		got := ev.waitFor(t, "")
+		if strings.HasPrefix(got, "live ") {
+			last = got
+		}
+		if got == "output text planned" {
+			break
+		}
+	}
+	var l Live
+	json.Unmarshal([]byte(strings.TrimPrefix(last, "live ")), &l)
+	if len(l.Todos) != 2 || l.Todos[0] != (Todo{"alpha", "completed"}) || l.Todos[1] != (Todo{"beta", "in_progress"}) {
+		t.Errorf("todos = %+v", l.Todos)
+	}
+	if len(l.Tasks) != 2 || l.Tasks[0].Kind != "shell" || !l.Tasks[0].Background || l.Tasks[0].Status != "running" ||
+		l.Tasks[1].Kind != "agent" || l.Tasks[1].Status != "completed" || l.Tasks[1].Progress != "Reading hub.ts · Read" || l.Tasks[1].Summary != "Looks fine." {
+		t.Errorf("tasks = %+v", l.Tasks)
+	}
+	// The next turn drops tasks that ended.
+	ev.waitFor(t, "status idle")
+	p.Send("hi", nil)
+	got := ev.waitFor(t, "live")
+	json.Unmarshal([]byte(strings.TrimPrefix(got, "live ")), &l)
+	if len(l.Tasks) != 1 || l.Tasks[0].ID != "b1" || len(l.Todos) != 2 {
+		t.Errorf("next turn = %s", got)
+	}
+	if err := p.SetLive("effort", "high"); err != nil {
+		t.Errorf("effort live: %v", err)
+	}
+	if err := p.SetLive("effort", ""); err == nil {
+		t.Error("clearing the effort should take a restart")
 	}
 }

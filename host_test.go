@@ -428,14 +428,22 @@ func TestSettingsReachTheRuntime(t *testing.T) {
 		t.Error("a live change restarted the process")
 	}
 
-	// The effort isn't: the process restarts with it, in the same session.
+	// So is the effort.
 	cfg.Settings = map[string]string{"model": "sonnet", "effort": "high"}
+	h.handle(hubMessage{Type: "upsert", Agent: mustJSON(cfg)})
+	turn()
+	if h.agent("a1").proc != pid {
+		t.Error("a live effort change restarted the process")
+	}
+
+	// Clearing it isn't: the process restarts without it, in the same session.
+	cfg.Settings = map[string]string{"model": "sonnet"}
 	h.handle(hubMessage{Type: "upsert", Agent: mustJSON(cfg)})
 	for next(t, h, "status")["status"] != "stopped" {
 	}
 	turn()
-	if a := args(); !strings.Contains(a, "--effort high") || !strings.Contains(a, "--model sonnet") || !strings.Contains(a, "--resume fake-session") {
-		t.Errorf("after an effort change: %s", a)
+	if a := args(); strings.Contains(a, "--effort") || !strings.Contains(a, "--model sonnet") || !strings.Contains(a, "--resume fake-session") {
+		t.Errorf("after clearing the effort: %s", a)
 	}
 	h.stopAll()
 }

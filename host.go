@@ -659,6 +659,8 @@ type agent struct {
 	restart   bool // a setting changed that needs a new process
 	idleTimer *time.Timer
 	approvals map[string]map[string]any // outstanding, by the hub's ID, to send again after reconnecting
+	live      *Live                     // what it's doing, last reported
+	liveTimer bool                      // a report of it is on its way
 	// The runtime's ID of each outstanding approval, by the hub's ID. A
 	// runtime's IDs can repeat (Codex numbers its requests afresh in each
 	// process), so the hub gets IDs of its own, which never do.
@@ -767,6 +769,34 @@ func (a *agent) Notice(kind, text string, until int64) {
 		meta["until"] = until
 	}
 	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": "notice", "text": text, "meta": meta})
+}
+
+// Live passes what the agent is doing on to the hub, at most every half
+// second: subagents report progress often.
+func (a *agent) Live(l Live) {
+	a.mu.Lock()
+	a.live = &l
+	pending := a.liveTimer
+	if !pending {
+		a.liveTimer = true
+	}
+	a.mu.Unlock()
+	if pending {
+		return
+	}
+	time.AfterFunc(500*time.Millisecond, func() {
+		a.mu.Lock()
+		l := a.live
+		a.liveTimer = false
+		a.mu.Unlock()
+		if l.Todos == nil {
+			l.Todos = []Todo{}
+		}
+		if l.Tasks == nil {
+			l.Tasks = []Task{}
+		}
+		a.h.send(map[string]any{"type": "live", "agent": a.cfg.ID, "todos": l.Todos, "tasks": l.Tasks})
+	})
 }
 
 func (a *agent) Undelivered(tag string) {

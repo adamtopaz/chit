@@ -49,8 +49,9 @@ its permission requests with a tap.
   start a new session or pick one of that folder's existing sessions to resume
   (Claude Code sessions, or Codex threads).
 - **Settings.** Each runtime declares its own, and the web app shows them for
-  each agent. For Claude Code, the model and permission mode change on the
-  running agent; for Codex, the model, reasoning effort, approval policy,
+  each agent. For Claude Code, the model, reasoning effort and permission mode
+  change on the running agent (clearing the effort, back to the default,
+  restarts it); for Codex, the model, reasoning effort, approval policy,
   approvals reviewer and sandbox apply from the next turn. Setting a Codex
   agent's reviewer to `auto_review` is Codex's "Approve for me": a reviewer
   model decides its requests in your place (with the `on-request` policy), and
@@ -91,6 +92,11 @@ its permission requests with a tap.
   - After you stop or interrupt an agent, messages for it are held until you
     send it a message, start it, or press Resume, instead of starting a turn
     at once.
+- **What agents are doing.** At the end of an agent's conversation, the web app
+  shows its todo list (Claude Code's todo tools, which chit turns on, or
+  Codex's plan), and its tasks: commands running in the background and
+  subagents, with how long each has run and what it's doing, or how it
+  ended. Tasks that ended go when the agent's next turn starts.
 - **Usage.** Each agent's header shows how full its context is after its last
   turn. The Usage page shows each account's usage limits (Claude Code's
   5-hour and weekly windows, Codex's) and when each resets, once per account

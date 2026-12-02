@@ -93,6 +93,9 @@ type Events interface {
 	// Usage reports how full the agent's context is, or its account's usage
 	// limits, whichever it has news of.
 	Usage(u Usage)
+	// Live reports what the agent is doing beside its replies, whole, when it
+	// changes: its todo list, and its tasks (background commands, subagents).
+	Live(l Live)
 	// Notice tells the human something that isn't an error: a usage limit
 	// reached (until when, in Unix seconds), or the provider's API failing
 	// for a while ("limit" or "retry").
@@ -112,6 +115,32 @@ type AccountLimits struct {
 // without an agent running.
 type LimitsProber interface {
 	ProbeLimits(ctx context.Context) (AccountLimits, error)
+}
+
+// Live is what an agent is doing beside its replies.
+type Live struct {
+	Todos []Todo `json:"todos"`
+	Tasks []Task `json:"tasks"`
+}
+
+// Todo is an item of the agent's own todo list.
+type Todo struct {
+	Text   string `json:"text"`
+	Status string `json:"status"` // pending, in_progress or completed
+}
+
+// Task is work beside the agent's turn: a command in the background, or a
+// subagent.
+type Task struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"` // shell, agent or other
+	Description string `json:"description"`
+	Background  bool   `json:"background"`
+	Status      string `json:"status"`             // running, completed, failed or stopped
+	Progress    string `json:"progress,omitempty"` // what it's doing now
+	Summary     string `json:"summary,omitempty"`  // how it ended
+	Started     int64  `json:"started"`            // Unix ms
+	Ended       int64  `json:"ended,omitempty"`
 }
 
 // Usage is what an agent reports of its context and its account's limits.

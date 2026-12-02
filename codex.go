@@ -913,6 +913,18 @@ func (p *codexProcess) handle(m codexMessage) {
 			p.mu.Unlock()
 			p.ev.Model(n.ToModel)
 		}
+	case "turn/plan/updated":
+		// Codex's plan for the turn: its todo list.
+		var n struct {
+			Plan []struct{ Step, Status string }
+		}
+		json.Unmarshal(m.Params, &n)
+		var todos []Todo
+		for _, s := range n.Plan {
+			status := map[string]string{"inProgress": "in_progress", "in_progress": "in_progress", "completed": "completed"}[s.Status]
+			todos = append(todos, Todo{Text: truncate(s.Step, 200), Status: cmp.Or(status, "pending")})
+		}
+		p.ev.Live(Live{Todos: todos})
 	case "account/rateLimits/updated":
 		var n struct{ RateLimits json.RawMessage }
 		json.Unmarshal(m.Params, &n)

@@ -261,6 +261,7 @@ interface AgentRow {
   paused: number; // 1 after the human stopped or interrupted it: its messages wait for them
   usage: string | null; // JSON: how full its context is, and its account's limits, as last reported
   automation: string | null; // JSON: whether and how it may schedule messages (see parseAutomation)
+  live: string | null; // JSON: what it's doing beside its replies: {todos, tasks}, as its host last said
   status: string;
   token_gen: number;
   created_at: number;
@@ -443,6 +444,9 @@ export class Hub extends DurableObject<Env> {
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'maintainer'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN maintainer INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'live'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN live TEXT`);
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'automation'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN automation TEXT`);
@@ -737,6 +741,7 @@ export class Hub extends DurableObject<Env> {
       model: a.model,
       maintainer: !!a.maintainer,
       automation: parseAutomation(a.automation ? JSON.parse(a.automation) : null),
+      live: a.live ? JSON.parse(a.live) : { todos: [], tasks: [] },
       paused: !!a.paused,
       // { context: {used, max, at}, limits: {windows: [{name, used_percent, resets_at, blocked}], at} }
       usage: a.usage ? JSON.parse(a.usage) : null,
@@ -2569,6 +2574,32 @@ export class Hub extends DurableObject<Env> {
         if (Array.isArray(msg.limits)) this.setLimits(machine, a.runtime, msg.limits);
         delete usage.limits;
         this.sql.exec(`UPDATE agents SET usage = ? WHERE id = ?`, JSON.stringify(usage), a.id);
+        this.broadcastAgent(a.id);
+        return;
+      }
+      case "live": {
+        // What the agent is doing beside its replies: its todo list, and its
+        // background commands and subagents.
+        const a = agentOf(msg.agent);
+        if (!a) return;
+        const s = (v: unknown, n: number) => String(v ?? "").slice(0, n);
+        const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+        const todos = (Array.isArray(msg.todos) ? msg.todos : []).slice(0, 50).map((t: Record<string, unknown>) => ({
+          text: s(t.text, 200),
+          status: ["pending", "in_progress", "completed"].includes(String(t.status)) ? String(t.status) : "pending",
+        }));
+        const tasks = (Array.isArray(msg.tasks) ? msg.tasks : []).slice(0, 30).map((t: Record<string, unknown>) => ({
+          id: s(t.id, 64),
+          kind: ["shell", "agent"].includes(String(t.kind)) ? String(t.kind) : "other",
+          description: s(t.description, 200),
+          background: t.background === true,
+          status: ["running", "completed", "failed", "stopped"].includes(String(t.status)) ? String(t.status) : "running",
+          progress: s(t.progress, 200),
+          summary: s(t.summary, 300),
+          started: num(t.started),
+          ended: num(t.ended),
+        }));
+        this.sql.exec(`UPDATE agents SET live = ? WHERE id = ?`, JSON.stringify({ todos, tasks }), a.id);
         this.broadcastAgent(a.id);
         return;
       }

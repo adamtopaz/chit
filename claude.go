@@ -148,7 +148,7 @@ func (claudeRuntime) Settings() []Setting {
 	return []Setting{
 		{Key: "model", Label: "Model", Type: "select", Options: append([]string{""}, names...),
 			Custom: true, Live: true, Help: modelHelp + "."},
-		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: append([]string{""}, efforts...)},
+		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: append([]string{""}, efforts...), Live: true},
 		{Key: "permission_mode", Label: "Permission mode", Type: "select",
 			Options: []string{"default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"}, Live: true,
 			Help: "default asks you before each tool that needs permission."},
@@ -212,7 +212,9 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 	cmd := exec.Command(claudeCommand(), claudeArgs(spec)...)
 	cmd.Dir = spec.Dir
 	// The agent gets none of chit's own settings, such as the machine's token.
-	cmd.Env = envWithout(os.Environ(), "CHIT_")
+	// It gets Claude Code's todo tools (TaskCreate, TaskUpdate), whose lists
+	// the web app shows.
+	cmd.Env = append(envWithout(os.Environ(), "CHIT_"), "CLAUDE_CODE_ENABLE_TODO_TOOLS=1")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -226,7 +228,7 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		stdin:     stdin,
 		ev:        ev,
 		session:   spec.SessionID,
-		approvals: map[string]claudeRequest{}, steers: map[string]string{}, foreground: map[string]bool{},
+		approvals: map[string]claudeRequest{}, steers: map[string]string{}, foreground: map[string]bool{}, newTodos: map[string]string{},
 		waiting: map[string]chan controlResult{},
 		done:    make(chan struct{}),
 		stderr:  &tailBuffer{max: 4096},
@@ -239,6 +241,14 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 	go func() {
 		p.read(stdout)
 		p.dropSteers() // the process ended: steers it hadn't taken in wait for the next turn
+		// Its tasks ended with it.
+		p.mu.Lock()
+		had := len(p.liveTasks) > 0
+		p.liveTasks = nil
+		p.mu.Unlock()
+		if had {
+			p.sendLive()
+		}
 		close(read)
 	}()
 	go p.fetchLimits()
@@ -276,7 +286,14 @@ type claudeProcess struct {
 	model      string // the model's full name, as last reported
 	inTurn     bool   // between a turn's init and its result
 	blocked    *Limit // the usage limit that stops requests, while Claude says one does
-	tasks      int    // background tasks (shell commands, subagents) still running
+	// What it's doing beside its replies (see Live): its todos, by number
+	// (from TaskCreate) or from a TodoWrite, its tasks, and todos created
+	// but not yet numbered, by their tool use's ID.
+	todos     []Todo
+	todoIDs   []string
+	newTodos  map[string]string
+	liveTasks []Task
+	tasks     int // background tasks (shell commands, subagents) still running
 }
 
 func (p *claudeProcess) Done() <-chan struct{} { return p.done }
@@ -357,6 +374,150 @@ func (p *claudeProcess) Steer(text, tag string, images []string) error {
 		p.mu.Unlock()
 	}
 	return err
+}
+
+// sendLive reports what the agent is doing beside its replies. Call it
+// without p.mu.
+func (p *claudeProcess) sendLive() {
+	p.mu.Lock()
+	l := Live{Todos: append([]Todo{}, p.todos...), Tasks: append([]Task{}, p.liveTasks...)}
+	p.mu.Unlock()
+	p.ev.Live(l)
+}
+
+// task finds a task by its ID, adding it if new. Call it with p.mu held.
+func (p *claudeProcess) task(id string) *Task {
+	for i := range p.liveTasks {
+		if p.liveTasks[i].ID == id {
+			return &p.liveTasks[i]
+		}
+	}
+	p.liveTasks = append(p.liveTasks, Task{ID: id, Status: "running", Started: time.Now().UnixMilli()})
+	return &p.liveTasks[len(p.liveTasks)-1]
+}
+
+// taskEvent follows Claude's task events: a background command or subagent
+// starting, progressing and ending.
+func (p *claudeProcess) taskEvent(e claudeEvent) {
+	if e.TaskID == "" || e.OwnedBySubagent {
+		return
+	}
+	p.mu.Lock()
+	t := p.task(e.TaskID)
+	switch e.Subtype {
+	case "task_started":
+		t.Kind = map[string]string{"local_bash": "shell", "local_agent": "agent"}[e.TaskType]
+		if t.Kind == "" {
+			t.Kind = "other"
+		}
+		t.Description = truncate(e.Description, 200)
+		t.Background = e.IsBackgrounded
+	case "task_progress":
+		progress := e.Description
+		if e.LastToolName != "" {
+			progress += " · " + e.LastToolName
+		}
+		t.Progress = truncate(progress, 200)
+	case "task_updated":
+		var patch struct {
+			Status         string
+			IsBackgrounded *bool `json:"is_backgrounded"`
+		}
+		json.Unmarshal(e.Patch, &patch)
+		if patch.IsBackgrounded != nil {
+			t.Background = *patch.IsBackgrounded
+		}
+		if patch.Status != "" && patch.Status != "running" && patch.Status != "pending" {
+			t.Status = taskEnd(patch.Status)
+		}
+	case "task_notification":
+		t.Status = taskEnd(e.Status)
+		t.Summary = truncate(e.Summary, 300)
+	}
+	if t.Status != "running" && t.Ended == 0 {
+		t.Ended = time.Now().UnixMilli()
+	}
+	p.mu.Unlock()
+	p.sendLive()
+}
+
+func taskEnd(status string) string {
+	switch status {
+	case "completed", "failed":
+		return status
+	}
+	return "stopped"
+}
+
+// todoTool follows Claude's todo tools: TaskCreate, numbered by its result;
+// TaskUpdate, by number; and TodoWrite, the whole list. It reports whether
+// the list changed.
+func (p *claudeProcess) todoTool(name, id string, input json.RawMessage) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch name {
+	case "TaskCreate":
+		var in struct{ Subject string }
+		json.Unmarshal(input, &in)
+		p.newTodos[id] = in.Subject
+		return false
+	case "TaskUpdate":
+		var in struct {
+			TaskID          json.RawMessage `json:"taskId"`
+			Status, Subject string
+		}
+		json.Unmarshal(input, &in)
+		num := strings.Trim(string(in.TaskID), `"`)
+		for i, n := range p.todoIDs {
+			if n != num {
+				continue
+			}
+			if in.Status == "deleted" {
+				p.todos = append(p.todos[:i:i], p.todos[i+1:]...)
+				p.todoIDs = append(p.todoIDs[:i:i], p.todoIDs[i+1:]...)
+				return true
+			}
+			if in.Status != "" {
+				p.todos[i].Status = in.Status
+			}
+			if in.Subject != "" {
+				p.todos[i].Text = truncate(in.Subject, 200)
+			}
+			return true
+		}
+	case "TodoWrite":
+		var in struct {
+			Todos []struct{ Content, Status string }
+		}
+		json.Unmarshal(input, &in)
+		p.todos, p.todoIDs = nil, nil
+		for _, t := range in.Todos {
+			p.todos = append(p.todos, Todo{Text: truncate(t.Content, 200), Status: t.Status})
+			p.todoIDs = append(p.todoIDs, "")
+		}
+		return true
+	}
+	return false
+}
+
+var todoCreated = regexp.MustCompile(`^Task #(\w+) created`)
+
+// todoResult numbers a todo TaskCreate made, from its result.
+func (p *claudeProcess) todoResult(toolUseID, result string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	subject, ok := p.newTodos[toolUseID]
+	if !ok {
+		return false
+	}
+	delete(p.newTodos, toolUseID)
+	m := todoCreated.FindStringSubmatch(strings.TrimSpace(result))
+	if m == nil {
+		return false
+	}
+	p.todos = append(p.todos, Todo{Text: truncate(subject, 200), Status: "pending"})
+	p.todoIDs = append(p.todoIDs, m[1])
+	return true
 }
 
 // fetchLimits asks Claude Code for the account's usage limits, as its /usage
@@ -628,6 +789,12 @@ func (p *claudeProcess) Interrupt() error {
 
 func (p *claudeProcess) SetLive(key, value string) error {
 	switch key {
+	case "effort":
+		if value == "" {
+			// Back to the default, which only a new process is sure to have.
+			return errors.New("clearing the effort needs a restart")
+		}
+		return p.control(map[string]any{"subtype": "apply_flag_settings", "settings": map[string]any{"effortLevel": value}})
 	case "model":
 		req := map[string]any{"subtype": "set_model"}
 		if value != "" {
@@ -752,10 +919,21 @@ type claudeEvent struct {
 			ID        string          `json:"id"`          // of a tool use
 			ToolUseID string          `json:"tool_use_id"` // of a tool result
 			Input     json.RawMessage `json:"input"`
+			Content   json.RawMessage `json:"content"` // of a tool result
 		} `json:"content"`
 	} `json:"message"`
 	CommandUUID string `json:"command_uuid"` // in command_lifecycle: a message's uuid
 	State       string `json:"state"`        // in command_lifecycle: queued, started, completed, cancelled…
+	// In task_started, task_progress, task_updated and task_notification.
+	TaskID          string          `json:"task_id"`
+	TaskType        string          `json:"task_type"`
+	Description     string          `json:"description"`
+	IsBackgrounded  bool            `json:"is_backgrounded"`
+	OwnedBySubagent bool            `json:"owned_by_subagent"`
+	LastToolName    string          `json:"last_tool_name"`
+	Status          string          `json:"status"`
+	Summary         string          `json:"summary"`
+	Patch           json.RawMessage `json:"patch"`
 	// In api_retry: Claude Code retries a request that failed.
 	Attempt     int               `json:"attempt"`
 	MaxRetries  int               `json:"max_retries"`
@@ -828,8 +1006,22 @@ func (p *claudeProcess) handle(line []byte) {
 		case "init":
 			p.mu.Lock()
 			p.inTurn = true
+			// Tasks that ended before this turn are done with.
+			var running []Task
+			for _, t := range p.liveTasks {
+				if t.Status == "running" {
+					running = append(running, t)
+				}
+			}
+			dropped := len(running) != len(p.liveTasks)
+			p.liveTasks = running
 			p.mu.Unlock()
 			p.ev.Status("working", session)
+			if dropped {
+				p.sendLive()
+			}
+		case "task_started", "task_progress", "task_updated", "task_notification":
+			p.taskEvent(e)
 		case "api_retry":
 			// Said once, on the second attempt: a single retry is routine.
 			if e.Attempt == 2 {
@@ -875,16 +1067,23 @@ func (p *claudeProcess) handle(line []byte) {
 						p.mu.Unlock()
 					}
 				}
+				if e.ParentToolUseID == "" && p.todoTool(b.Name, b.ID, b.Input) {
+					p.sendLive()
+				}
 				p.ev.Output("tool", toolSummary(b.Name, b.Input))
 			}
 		}
 	case "user":
-		// A tool's result: a foreground subagent that returns is done.
+		// A tool's result: a foreground subagent that returns is done, and a
+		// todo created is numbered.
 		for _, b := range e.Message.Content {
 			if b.Type == "tool_result" {
 				p.mu.Lock()
 				delete(p.foreground, b.ToolUseID)
 				p.mu.Unlock()
+				if p.todoResult(b.ToolUseID, toolResultText(b.Content)) {
+					p.sendLive()
+				}
 			}
 		}
 	case "rate_limit_event":
@@ -947,6 +1146,21 @@ func (p *claudeProcess) handle(line []byte) {
 		p.mu.Unlock()
 		p.ev.Status(status, session)
 	}
+}
+
+// toolResultText is a tool result's text: a string, or text blocks.
+func toolResultText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct{ Type, Text string }
+	json.Unmarshal(raw, &blocks)
+	var b strings.Builder
+	for _, x := range blocks {
+		b.WriteString(x.Text)
+	}
+	return b.String()
 }
 
 // toolSummary describes a tool call on one line.

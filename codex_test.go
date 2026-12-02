@@ -144,6 +144,11 @@ func fakeCodex() {
 				var r struct{ Decision string }
 				json.Unmarshal(ask("item/commandExecution/requestApproval", map[string]any{"command": "/bin/bash -lc 'rm -rf x'", "cwd": "/w", "itemId": "c2"}), &r)
 				reply = "decision: " + r.Decision
+			case strings.Contains(text, "STEPS"):
+				notify("turn/plan/updated", map[string]any{"threadId": thread, "turnId": turn, "plan": []any{
+					map[string]any{"step": "Read the code", "status": "completed"},
+					map[string]any{"step": "Fix it", "status": "inProgress"},
+					map[string]any{"step": "Test", "status": "pending"}}})
 			case strings.Contains(text, "LIMIT"):
 				notify("account/rateLimits/updated", map[string]any{"rateLimits": map[string]any{
 					"primary": map[string]any{"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796233900}, "rateLimitReachedType": "rate_limit_reached"}})
@@ -518,5 +523,19 @@ func TestCodexProbeLimits(t *testing.T) {
 	b, _ := json.Marshal(l)
 	if string(b) != `{"runtime":"codex","account":"ada@example.com","plan":"pro","limits":[{"name":"5-hour","used_percent":25,"resets_at":1796233800},{"name":"Weekly","used_percent":60,"resets_at":1796353200}]}` {
 		t.Errorf("probe = %s", b)
+	}
+}
+
+func TestCodexPlan(t *testing.T) {
+	useFakeCodex(t)
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	p.Send("STEPS", nil)
+	if got := ev.waitFor(t, "live"); got != `live {"todos":[{"text":"Read the code","status":"completed"},{"text":"Fix it","status":"in_progress"},{"text":"Test","status":"pending"}],"tasks":null}` {
+		t.Errorf("plan = %s", got)
 	}
 }
