@@ -152,6 +152,8 @@ const ICONS = {
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  clip: '<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
 };
 
@@ -1063,6 +1065,139 @@ function replyingBar(conv) {
     el("button", { type: "button", class: "link x", "aria-label": "Cancel the reply", title: "Cancel the reply", onclick: () => { S.replyTo = null; rebuildComposer(); } }, icon("x")));
 }
 
+// ---------- attachments ----------
+
+const attachDrafts = new Map(); // conv -> files attached in the composer, being or already uploaded
+const MODEL_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const sizeText = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} bytes`);
+
+// canvasOf draws a decoded image at most max pixels on its longer side.
+function canvasOf(bitmap, max) {
+  const k = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(bitmap.width * k));
+  c.height = Math.max(1, Math.round(bitmap.height * k));
+  c.getContext("2d").drawImage(bitmap, 0, 0, c.width, c.height);
+  return c;
+}
+
+const blobOf = (canvas, type, quality) => new Promise((res) => canvas.toBlob(res, type, quality));
+
+// prepare readies a file to upload: an image gets a thumbnail, and one too
+// big for a model, or in a format it can't read (HEIC, say), is converted to
+// a JPEG at most 2048 pixels across.
+async function prepare(file) {
+  let bitmap = null;
+  if (file.type.startsWith("image/") && file.type !== "image/svg+xml") {
+    try {
+      bitmap = await createImageBitmap(file);
+    } catch {
+      bitmap = null;
+    }
+  }
+  if (!bitmap) return { blob: file, name: file.name || "file", type: file.type, thumb: null };
+  let thumb = canvasOf(bitmap, 320).toDataURL("image/jpeg", 0.75);
+  if (thumb.length > 150_000) thumb = canvasOf(bitmap, 200).toDataURL("image/jpeg", 0.6);
+  let blob = file, name = file.name || "image", type = file.type;
+  const big = Math.max(bitmap.width, bitmap.height) > 2048 || file.size > 3.5 * (1 << 20);
+  const readable = MODEL_IMAGE_TYPES.includes(file.type);
+  if (big || !readable) {
+    if (file.type === "image/gif" && !big) return { blob, name, type, thumb };
+    const png = file.type === "image/png" && readable;
+    const out = await blobOf(canvasOf(bitmap, 2048), png ? "image/png" : "image/jpeg", 0.85);
+    if (out && (!png || out.size <= 3.5 * (1 << 20))) {
+      blob = out;
+      type = out.type;
+    } else if (png) {
+      blob = await blobOf(canvasOf(bitmap, 2048), "image/jpeg", 0.85);
+      type = "image/jpeg";
+    }
+    if (type === "image/jpeg") name = name.replace(/\.[a-z0-9]+$/i, "") + ".jpg";
+  }
+  return { blob, name, type, thumb };
+}
+
+// attachFiles adds files to the composer of conv, an agent's conversation,
+// and uploads them.
+function attachFiles(conv, agentId, files) {
+  const list = attachDrafts.get(conv) ?? [];
+  attachDrafts.set(conv, list);
+  for (const file of files) {
+    if (list.length >= 10) {
+      alert("At most 10 attachments to a message.");
+      break;
+    }
+    if (file.size > 25 << 20) {
+      alert(`${file.name} is over 25 MB, the most an attachment may be.`);
+      continue;
+    }
+    const d = { key: Math.random().toString(36).slice(2), name: file.name || "file", size: file.size, mime: file.type, status: "uploading", thumbData: null };
+    list.push(d);
+    (async () => {
+      try {
+        const p = await prepare(file);
+        Object.assign(d, { name: p.name, mime: p.type, size: p.blob.size, thumbData: p.thumb });
+        drawDrafts(conv);
+        const form = new FormData();
+        form.append("file", p.blob, p.name);
+        form.append("name", p.name);
+        if (p.thumb) form.append("thumb", p.thumb);
+        const res = await fetch(`/api/agents/${agentId}/attachments`, { method: "POST", body: form, credentials: "same-origin" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        if (!list.includes(d)) {
+          // Removed while it uploaded: take it back.
+          api("DELETE", `/api/attachments/${data.id}`).catch(() => {});
+          return;
+        }
+        Object.assign(d, { id: data.id, mime: data.mime, size: data.size, status: "done" });
+      } catch (err) {
+        Object.assign(d, { status: "error", error: err.message });
+      }
+      drawDrafts(conv);
+    })();
+  }
+  drawDrafts(conv);
+}
+
+// drawDrafts shows the composer's attachments, if it's on screen.
+function drawDrafts(conv) {
+  const box = document.querySelector(".composer .att-drafts");
+  if (!box || convOf(S.view) !== conv) return;
+  const list = attachDrafts.get(conv) ?? [];
+  box.replaceChildren(...list.map((d) =>
+    el("div", { class: `att-chip ${d.status}`, title: d.status === "error" ? d.error : d.name },
+      d.thumbData || (d.id && d.thumb) ? el("img", { src: d.thumbData || `/api/attachments/${d.id}/thumb`, alt: "" }) : icon("file"),
+      el("span", { class: "n" }, d.name),
+      el("span", { class: "sub" }, d.status === "uploading" ? "Uploading…" : d.status === "error" ? "Failed" : sizeText(d.size)),
+      el("button", {
+        type: "button",
+        class: "link x",
+        "aria-label": `Remove ${d.name}`,
+        onclick: () => {
+          attachDrafts.set(conv, list.filter((x) => x !== d));
+          if (d.id) api("DELETE", `/api/attachments/${d.id}`).catch(() => {});
+          drawDrafts(conv);
+        },
+      }, icon("x")))));
+  box.hidden = !list.length;
+}
+
+// attachmentsEl shows a sent message's attachments: images as thumbnails,
+// which open in full; other files as links that download them.
+function attachmentsEl(atts) {
+  if (!atts?.length) return null;
+  return el("div", { class: "atts" }, atts.map((a) => {
+    const href = a.id ? `/api/attachments/${a.id}` : null;
+    if (a.thumbData || a.thumb) {
+      return el(href ? "a" : "span", { class: "att img", href, target: "_blank", rel: "noopener", title: `${a.name}, ${sizeText(a.size)}` },
+        el("img", { src: a.thumbData || `/api/attachments/${a.id}/thumb`, alt: a.name, loading: "lazy" }));
+    }
+    return el(href ? "a" : "span", { class: "att file", href, download: a.name, title: `Download ${a.name}` },
+      icon("file"), el("span", { class: "n" }, a.name), el("span", { class: "sub" }, sizeText(a.size)));
+  }));
+}
+
 function composerFor(conv) {
   const ta = el("textarea", {
     rows: 1,
@@ -1086,14 +1221,43 @@ function composerFor(conv) {
     },
   });
   ta.value = S.drafts.get(conv) || "";
+  const agentId = S.view.type === "agent" && S.agents.has(S.view.id) ? S.view.id : null;
+  const add = (files) => agentId && files.length && attachFiles(conv, agentId, files);
+  ta.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (files.length && agentId) {
+      e.preventDefault();
+      add(files);
+    }
+  });
+  const picker = agentId ? el("input", { type: "file", multiple: true, hidden: true, onchange: (e) => { add([...e.target.files]); e.target.value = ""; } }) : null;
   const form = el(
     "form",
     {
       class: "composer",
+      ondragover: (e) => {
+        if (!agentId || ![...(e.dataTransfer?.types ?? [])].includes("Files")) return;
+        e.preventDefault();
+        form.classList.add("drop");
+      },
+      ondragleave: (e) => {
+        if (!form.contains(e.relatedTarget)) form.classList.remove("drop");
+      },
+      ondrop: (e) => {
+        form.classList.remove("drop");
+        if (!agentId || !e.dataTransfer?.files?.length) return;
+        e.preventDefault();
+        add([...e.dataTransfer.files]);
+      },
       onsubmit: async (e) => {
         e.preventDefault();
         const body = ta.value;
-        if (!body.trim()) return;
+        const drafts = attachDrafts.get(conv) ?? [];
+        if (drafts.some((d) => d.status === "uploading")) return alert("Wait for the attachments to finish uploading.");
+        const atts = drafts.filter((d) => d.status === "done");
+        if (!body.trim() && !atts.length) return;
+        attachDrafts.delete(conv);
+        drawDrafts(conv);
         ta.value = "";
         growTextarea(ta);
         S.drafts.delete(conv);
@@ -1102,12 +1266,12 @@ function composerFor(conv) {
         delete e.target.dataset.other;
         const steer = S.view.type === "agent" && (sendMode() === "steer") !== other;
         // The message shows at once, faded, until the hub has it.
-        const mine = { body };
+        const mine = { body, attachments: atts };
         sending.set(conv, [...(sending.get(conv) ?? []), mine]);
         renderMessages(false);
         const done = () => sending.set(conv, (sending.get(conv) ?? []).filter((x) => x !== mine));
         try {
-          const m = await api("POST", "/api/messages", { conv, body, reply_to: replying, steer });
+          const m = await api("POST", "/api/messages", { conv, body, reply_to: replying, steer, attachments: atts.map((d) => d.id) });
           done();
           const list = S.messages.get(conv);
           if (list && !list.some((x) => x.id === m.id)) list.push(m);
@@ -1120,17 +1284,25 @@ function composerFor(conv) {
           if (convOf(S.view) === conv) renderMessages(true);
           ta.value = body;
           growTextarea(ta);
+          attachDrafts.set(conv, [...atts, ...(attachDrafts.get(conv) ?? [])]);
+          drawDrafts(conv);
           alert(err.message);
         }
       },
     },
+    picker ? el("button", { type: "button", class: "attach icon", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")) : null,
+    picker,
     el("div", { class: "box" },
       S.replyTo ? replyingBar(conv) : null,
+      agentId ? el("div", { class: "att-drafts", hidden: true }) : null,
       ta),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
     S.view.type === "agent" && S.agents.has(S.view.id) ? agentControls(S.agents.get(S.view.id)) : null,
   );
-  requestAnimationFrame(() => growTextarea(ta));
+  requestAnimationFrame(() => {
+    growTextarea(ta);
+    drawDrafts(conv);
+  });
   return form;
 }
 
@@ -1473,11 +1645,13 @@ function replyTo(m) {
 }
 
 // queueAction sends a queued message now, or takes it back.
-async function queueAction(agentId, m, action) {
+async function queueAction(agentId, m, action, extra = {}) {
   try {
-    await api("POST", `/api/agents/${agentId}/queue/${m.id}`, { action });
+    await api("POST", `/api/agents/${agentId}/queue/${m.id}`, { action, ...extra });
+    return true;
   } catch (err) {
     alert(err.message);
+    return false;
   }
 }
 
@@ -1495,11 +1669,15 @@ function queuedActions(agentId, m) {
       class: "link",
       title: "Take it back into the message box",
       onclick: async () => {
-        await queueAction(agentId, m, "remove");
+        if (!(await queueAction(agentId, m, "remove", { keep_attachments: true }))) return;
+        const conv = convOf(S.view);
+        const atts = (m.meta?.attachments ?? []).map((a) => ({ ...a, key: a.id, status: "done" }));
+        if (atts.length) attachDrafts.set(conv, [...atts, ...(attachDrafts.get(conv) ?? [])]);
+        drawDrafts(conv);
         const ta = document.querySelector(".composer textarea");
         if (ta) {
           ta.value = m.body + (ta.value.trim() ? `\n\n${ta.value}` : "");
-          S.drafts.set(convOf(S.view), ta.value);
+          S.drafts.set(conv, ta.value);
           growTextarea(ta);
           ta.focus();
         }
@@ -1520,7 +1698,8 @@ function messageEl(m, { cont, quoted, sending, queued }) {
       ? el("button", { type: "button", class: "quote", title: "Show the message it replies to", onclick: () => scrollToMessage(m.reply_to) },
           el("b", {}, quoted ? senderName(quoted) : `#${m.reply_to}`), quoted ? ` ${snippet(quoted.body)}` : " an earlier message")
       : null,
-    el("div", { class: "bubble md", html: markdown(m.body) }),
+    m.body?.trim() ? el("div", { class: "bubble md", html: markdown(m.body) }) : null,
+    attachmentsEl(m.meta?.attachments ?? m.attachments),
     queued ? queuedActions(S.view.id, m) : null,
     S.view.type === "board" && !sending ? el("button", { type: "button", class: "link reply", onclick: () => replyTo(m) }, "Reply") : null);
 }
@@ -1642,7 +1821,7 @@ function renderMessages(keepScroll) {
     kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null, queued: queuedIds.has(m.id) }));
     prev = m;
   });
-  for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, created_at: Date.now() }, { sending: true }));
+  for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, attachments: p.attachments, created_at: Date.now() }, { sending: true }));
   const working = workingRow(list);
   if (agent?.paused && agent.waiting > 0) {
     kids.push(el("div", { class: "paused-row" },

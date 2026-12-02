@@ -194,6 +194,7 @@ func (h *host) send(v any) {
 
 // run keeps the host connected to the hub until ctx ends.
 func (h *host) run(ctx context.Context) error {
+	go cleanAttachments()
 	backoff := time.Second
 	for {
 		start := time.Now()
@@ -362,8 +363,9 @@ type hubMessage struct {
 	Session bool                `json:"session"`
 	Answers map[string][]string `json:"answers"`
 	Mode    string              `json:"mode"`
-	Steer   bool                `json:"steer"` // in deliver: into the turn under way
-	Tag     string              `json:"tag"`   // in deliver: to report it undelivered by
+	Steer   bool                `json:"steer"`  // in deliver: into the turn under way
+	Images  []string            `json:"images"` // in deliver: paths of attached images the agent is to see
+	Tag     string              `json:"tag"`    // in deliver: to report it undelivered by
 	Method  string              `json:"method"`
 	Params  json.RawMessage     `json:"params"`
 	Hub     struct {
@@ -431,7 +433,7 @@ func (h *host) handle(m hubMessage) {
 		}
 	case "deliver":
 		if a := h.agent(id); a != nil {
-			a.do(func() { a.deliver(m.Text, m.Steer, m.Tag) })
+			a.do(func() { a.deliver(m.Text, m.Steer, m.Tag, m.Images) })
 		}
 	case "action":
 		if a := h.agent(id); a != nil {
@@ -518,6 +520,20 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 		}
 		log.Printf("the hub rotated this machine's credentials; saved them in %s", h.config().path)
 		return map[string]any{"saved": true}, nil
+	case "put_file", "get_file", "delete_file":
+		var f struct {
+			Agent, ID, Name, Data string
+			First, Last           bool
+			Offset, Length        int64
+		}
+		json.Unmarshal(params, &f)
+		switch method {
+		case "put_file":
+			return putFile(f.Agent, f.ID, f.Name, f.Data, f.First, f.Last)
+		case "get_file":
+			return getFile(f.Agent, f.ID, f.Offset, f.Length)
+		}
+		return deleteFile(f.Agent, f.ID)
 	case "list_dir":
 		return h.listDir(p.Path)
 	case "list_sessions":
@@ -818,8 +834,9 @@ func (a *agent) ensureRunning() (Process, error) {
 	if err != nil {
 		return nil, err
 	}
+	attach, _ := attachDir(cfg.ID)
 	spec := AgentSpec{ID: cfg.ID, Name: cfg.Name, Dir: dir, SessionID: session,
-		Instructions: cfg.Instructions, Settings: cfg.Settings, MCPConfig: mcp}
+		Instructions: cfg.Instructions, Settings: cfg.Settings, MCPConfig: mcp, AttachDir: attach}
 	p, err := rt.Start(spec, a)
 	if err != nil {
 		return nil, err
@@ -854,7 +871,7 @@ func (a *agent) watch(p Process) {
 		a.mu.Unlock()
 		a.Output("error", fmt.Sprintf("Session %s wasn't found on this machine, so this agent starts a new session.", old))
 		if busy && text != "" {
-			a.do(func() { a.deliver(text, false, "") })
+			a.do(func() { a.deliver(text, false, "", nil) })
 			return
 		}
 	}
@@ -871,13 +888,21 @@ func (a *agent) watch(p Process) {
 // deliver gives the agent messages. With steer, they go into the turn under
 // way; if there's none, or it doesn't take them, the hub is told, by tag, and
 // they wait for the next turn, which the hub starts.
-func (a *agent) deliver(text string, steer bool, tag string) {
+func (a *agent) deliver(text string, steer bool, tag string, images []string) {
+	// Only the agent's own attachments, whatever path the hub names.
+	var ok []string
+	for _, path := range images {
+		if inAttachDir(a.cfg.ID, path) {
+			ok = append(ok, path)
+		}
+	}
+	images = ok
 	if steer {
 		a.mu.Lock()
 		p := a.proc
 		running := p != nil && (a.status == "working" || a.status == "approval")
 		a.mu.Unlock()
-		if !running || p.Steer(text, tag) != nil {
+		if !running || p.Steer(text, tag, images) != nil {
 			a.Undelivered(tag)
 		}
 		return
@@ -895,7 +920,7 @@ func (a *agent) deliver(text string, steer bool, tag string) {
 	a.status = "working"
 	a.mu.Unlock()
 	a.report()
-	if err := p.Send(text); err != nil {
+	if err := p.Send(text, images); err != nil {
 		a.fail("couldn't send to the agent: " + err.Error())
 	}
 }
@@ -1018,6 +1043,9 @@ func (a *agent) stopProcess() {
 func (a *agent) remove() {
 	a.stopProcess()
 	os.Remove(mcpConfigPath(a.cfg.ID))
+	if dir, err := attachDir(a.cfg.ID); err == nil {
+		os.RemoveAll(dir)
+	}
 }
 
 // mcpConfigPath is where an agent's MCP configuration goes: a private,

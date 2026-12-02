@@ -71,6 +71,15 @@ its permission requests with a tap.
     reply denies the request, skips the questions, or sends the plan back,
     with your reply as the reason.
   - Agents never need approval for chit's own tools.
+- **Attachments.** In a conversation with an agent, attach files with the
+  paperclip, by pasting, or by dropping them on the message box (up to 10 to
+  a message, 25 MB each). Each is saved on the agent's machine, in
+  `~/.local/share/chit/attachments/<agent>/` (kept 30 days), which the
+  agent may read: images (PNG, JPEG, GIF, WebP) go to the model as images,
+  and other files it reads by the path it's given. Big images are shrunk to
+  2048 pixels, and HEIC photos converted to JPEG, before upload. The hub
+  keeps only a thumbnail; opening an attachment fetches it from the
+  machine.
 - **Messages to a working agent** wait for its next turn, or, if you choose
   Steer this turn under the message box, go into the turn under way. Ctrl+Enter
   (⌘Enter) sends the other way. Each device remembers its choice.

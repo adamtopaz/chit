@@ -71,6 +71,7 @@ type AgentSpec struct {
 	Instructions string // chit's, added to the system prompt
 	Settings     map[string]string
 	MCPConfig    string // path of an MCP configuration that gives the agent chit's tools
+	AttachDir    string // the folder of the human's attachments for the agent, which it may read
 }
 
 // Events receives what happens in a running agent.
@@ -178,11 +179,13 @@ type Answer struct {
 
 // A Process is a running agent.
 type Process interface {
-	Send(text string) error // a user message; the runtime queues it during a turn
+	// Send gives the agent a user message, with images (paths of files) it's
+	// to see; the runtime queues it during a turn.
+	Send(text string, images []string) error
 	// Steer gives a user message to the turn under way, or fails with
 	// errNoTurn. If the turn ends without taking it in, the runtime reports
 	// Undelivered(tag).
-	Steer(text, tag string) error
+	Steer(text, tag string, images []string) error
 	Interrupt() error // ends the current turn
 	SetLive(key, value string) error
 	Answer(approvalID string, a Answer) error

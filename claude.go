@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,6 +175,10 @@ func claudeArgs(spec AgentSpec) []string {
 	if spec.SessionID != "" {
 		args = append(args, "--resume", spec.SessionID)
 	}
+	if spec.AttachDir != "" {
+		// The human's attachments: Claude may read them without asking.
+		args = append(args, "--add-dir", spec.AttachDir)
+	}
 	for key, flag := range map[string]string{"model": "--model", "effort": "--effort", "permission_mode": "--permission-mode"} {
 		if v := strings.TrimSpace(s[key]); v != "" {
 			args = append(args, flag, v)
@@ -288,12 +293,28 @@ func (p *claudeProcess) write(v any) error {
 	return err
 }
 
-func (p *claudeProcess) Send(text string) error {
+func (p *claudeProcess) Send(text string, images []string) error {
 	return p.write(map[string]any{
 		"type":               "user",
-		"message":            map[string]any{"role": "user", "content": text},
+		"message":            map[string]any{"role": "user", "content": claudeContent(text, images)},
 		"parent_tool_use_id": nil,
 	})
+}
+
+// claudeContent is a user message's content: the text, and the images Claude
+// can read, inline.
+func claudeContent(text string, images []string) any {
+	var blocks []any
+	for _, path := range images {
+		if t, b := modelImage(path); t != "" {
+			blocks = append(blocks, map[string]any{"type": "image",
+				"source": map[string]any{"type": "base64", "media_type": t, "data": base64.StdEncoding.EncodeToString(b)}})
+		}
+	}
+	if len(blocks) == 0 {
+		return text
+	}
+	return append([]any{map[string]any{"type": "text", "text": text}}, blocks...)
 }
 
 // Steer sends a message into the turn under way: Claude reads it at its next
@@ -301,7 +322,7 @@ func (p *claudeProcess) Send(text string) error {
 // the tools in flight.) Subagents in the foreground move to the background
 // first, so the message needn't wait for them. Claude tells, by the message's
 // uuid, whether it took the message in or dropped it.
-func (p *claudeProcess) Steer(text, tag string) error {
+func (p *claudeProcess) Steer(text, tag string, images []string) error {
 	p.mu.Lock()
 	inTurn := p.inTurn
 	var fg []string
@@ -325,7 +346,7 @@ func (p *claudeProcess) Steer(text, tag string) error {
 	p.mu.Unlock()
 	err := p.write(map[string]any{
 		"type":               "user",
-		"message":            map[string]any{"role": "user", "content": text},
+		"message":            map[string]any{"role": "user", "content": claudeContent(text, images)},
 		"parent_tool_use_id": nil,
 		"priority":           "next",
 		"uuid":               uuid,

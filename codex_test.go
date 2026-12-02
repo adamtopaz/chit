@@ -122,6 +122,9 @@ func fakeCodex() {
 			respond(m.ID, map[string]any{"turn": map[string]any{"id": turn, "status": "inProgress"}})
 			notify("turn/started", map[string]any{"turn": map[string]any{"id": turn}})
 			text := p["input"].([]any)[0].(map[string]any)["text"].(string)
+			if n := len(p["input"].([]any)) - 1; n > 0 {
+				text += fmt.Sprintf(" [images=%d]", n)
+			}
 			notify("item/started", map[string]any{"item": map[string]any{"type": "commandExecution", "id": "c1", "command": "/bin/bash -lc 'echo hi'"}})
 			if strings.Contains(text, "SLOW") {
 				slow = turn
@@ -225,7 +228,7 @@ func TestCodexTurns(t *testing.T) {
 		t.Errorf("first status = %q", got)
 	}
 
-	p.Send("hello")
+	p.Send("hello", nil)
 	if got := ev.waitFor(t, "model"); got != "model gpt-a" {
 		t.Errorf("model for the first turn = %q", got)
 	}
@@ -239,7 +242,7 @@ func TestCodexTurns(t *testing.T) {
 	ev.waitFor(t, "status idle")
 
 	// Approvals go to the human; chit's own MCP tools don't.
-	p.Send("use a TOOL")
+	p.Send("use a TOOL", nil)
 	ap := ev.waitFor(t, "approval")
 	if ap != `approval codex-101 Shell {"command":"rm -rf x","cwd":"/w"}` {
 		t.Errorf("approval = %q", ap)
@@ -251,13 +254,13 @@ func TestCodexTurns(t *testing.T) {
 	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: decline") {
 		t.Errorf("after denying = %q", got)
 	}
-	p.Send("another TOOL")
+	p.Send("another TOOL", nil)
 	ev.waitFor(t, "approval codex-102")
 	p.Answer("codex-102", Answer{Allow: true})
 	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text decision: accept") {
 		t.Errorf("after allowing = %q", got)
 	}
-	p.Send("call a CHIT tool")
+	p.Send("call a CHIT tool", nil)
 	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text chit tool: accept") {
 		t.Errorf("chit tool = %q", got)
 	}
@@ -271,7 +274,7 @@ func TestCodexTurns(t *testing.T) {
 	if err := p.SetLive("instructions", "x"); err == nil {
 		t.Error("instructions changed live")
 	}
-	p.Send("again")
+	p.Send("again", nil)
 	if got := ev.waitFor(t, "model"); got != "model gpt-b" {
 		t.Errorf("model after switching = %q", got)
 	}
@@ -284,7 +287,7 @@ func TestCodexTurns(t *testing.T) {
 	// rather than keeping what the last turn used.
 	p.SetLive("model", "")
 	p.SetLive("effort", "")
-	p.Send("defaults")
+	p.Send("defaults", nil)
 	if got := ev.waitFor(t, "model"); got != "model gpt-config" {
 		t.Errorf("model after clearing = %q", got)
 	}
@@ -296,7 +299,7 @@ func TestCodexTurns(t *testing.T) {
 
 	// Codex's reviewer can decide approvals instead of the human.
 	p.SetLive("reviewer", "auto_review")
-	p.Send("REVIEW this")
+	p.Send("REVIEW this", nil)
 	if got := ev.waitFor(t, "output tool Auto-review"); got != "output tool Auto-review approved (low risk): touch x. Because." {
 		t.Errorf("approved review = %q", got)
 	}
@@ -309,9 +312,9 @@ func TestCodexTurns(t *testing.T) {
 	ev.waitFor(t, "status idle")
 
 	// A message during a turn waits for the next one; interrupting ends the turn.
-	p.Send("a SLOW one")
+	p.Send("a SLOW one", nil)
 	ev.waitFor(t, "output tool")
-	p.Send("queued")
+	p.Send("queued", nil)
 	if err := p.Interrupt(); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +344,7 @@ func TestCodexModelDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Stop()
-	p.Send("hi")
+	p.Send("hi", nil)
 	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text echo: hi [model=gpt-fake effort=low ") {
 		t.Errorf("reply = %q", got)
 	}
@@ -432,7 +435,7 @@ func TestCodexQuestionsAndSteering(t *testing.T) {
 	}
 	defer p.Stop()
 
-	p.Send("ASK me")
+	p.Send("ASK me", nil)
 	r := <-ev.got
 	if r.Kind != "question" || len(r.Questions) != 2 || r.Questions[0].ID != "color" || r.Questions[0].Other ||
 		!r.Questions[1].Other || !r.Questions[1].Secret {
@@ -443,7 +446,7 @@ func TestCodexQuestionsAndSteering(t *testing.T) {
 		t.Errorf("answers = %q", got)
 	}
 
-	p.Send("a TOOL")
+	p.Send("a TOOL", nil)
 	r = <-ev.got
 	if r.Kind != "tool" || !r.Session {
 		t.Fatalf("approval = %+v", r)
@@ -453,17 +456,20 @@ func TestCodexQuestionsAndSteering(t *testing.T) {
 		t.Errorf("for the session = %q", got)
 	}
 
-	// Steering a turn under way, and with none (it starts one).
-	p.Send("be SLOW")
-	ev.waitFor(t, "status working")
-	if err := p.Steer("hurry", "1"); err != nil {
+	// Steering a turn under way, and with none (it starts one). The slow
+	// turn is under way once its tool shows (a "working" status may be the
+	// last turn's).
+	ev.waitFor(t, "status idle")
+	p.Send("be SLOW", nil)
+	ev.waitFor(t, "output tool")
+	if err := p.Steer("hurry", "1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := ev.waitFor(t, "output text"); got != "output text steered: hurry" {
 		t.Errorf("steered = %q", got)
 	}
 	ev.waitFor(t, "status idle")
-	if err := p.Steer("now", "2"); err != errNoTurn {
+	if err := p.Steer("now", "2", nil); err != errNoTurn {
 		t.Errorf("steering between turns: %v", err)
 	}
 }
@@ -489,12 +495,12 @@ func TestCodexUsage(t *testing.T) {
 	if got := ev.waitFor(t, "usage"); got != `usage {"limits":[{"name":"5-hour","used_percent":25,"resets_at":1796233800},{"name":"Weekly","used_percent":60,"resets_at":1796353200}]}` {
 		t.Errorf("limits at start = %s", got)
 	}
-	p.Send("hi")
+	p.Send("hi", nil)
 	if got := ev.waitFor(t, "usage"); got != `usage {"context":{"used":51000,"max":272000}}` {
 		t.Errorf("context = %s", got)
 	}
 	ev.waitFor(t, "status idle")
-	p.Send("hit the LIMIT")
+	p.Send("hit the LIMIT", nil)
 	if got := ev.waitFor(t, "usage"); !strings.Contains(got, `{"name":"5-hour","used_percent":100,"resets_at":1796233900,"blocked":true}`) {
 		t.Errorf("limits updated = %s", got)
 	}

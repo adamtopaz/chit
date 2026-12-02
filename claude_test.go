@@ -80,11 +80,25 @@ func fakeClaude() {
 			Type      string
 			RequestID string `json:"request_id"`
 			Request   struct{ Subtype, Model string }
-			Message   struct{ Content string }
+			Message   struct{ Content json.RawMessage }
 			Priority  string
 			UUID      string
 		}
 		json.Unmarshal(in.Bytes(), &msg)
+		// The text of a user message, and how many images came with it.
+		text, images := "", 0
+		if json.Unmarshal(msg.Message.Content, &text) != nil {
+			var blocks []struct{ Type, Text string }
+			json.Unmarshal(msg.Message.Content, &blocks)
+			for _, b := range blocks {
+				switch b.Type {
+				case "text":
+					text += b.Text
+				case "image":
+					images++
+				}
+			}
+		}
 		switch msg.Type {
 		case "control_request":
 			switch msg.Request.Subtype {
@@ -105,7 +119,9 @@ func fakeClaude() {
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": msg.RequestID, "error": "unsupported"}})
 			}
 		case "user":
-			text := msg.Message.Content
+			if images > 0 {
+				text += fmt.Sprintf(" [images=%d]", images)
+			}
 			if strings.Contains(text, "HOLD") {
 				// A turn that stays open, running a foreground subagent, until a
 				// steered message finishes it or an interrupt stops it.
@@ -307,7 +323,7 @@ func TestClaudeTurns(t *testing.T) {
 	}
 	defer p.Stop()
 
-	if err := p.Send("hello"); err != nil {
+	if err := p.Send("hello", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := ev.waitFor(t, "model"); got != "model claude-fake-1-0" {
@@ -325,7 +341,7 @@ func TestClaudeTurns(t *testing.T) {
 	ev.waitFor(t, "status idle fake-session")
 
 	// Approvals go out and the answers come back in.
-	p.Send("use a TOOL")
+	p.Send("use a TOOL", nil)
 	if got := ev.waitFor(t, "approval"); got != `approval req-1 Bash {"command":"echo hi"}` {
 		t.Errorf("approval = %q", got)
 	}
@@ -337,7 +353,7 @@ func TestClaudeTurns(t *testing.T) {
 		t.Errorf("after denying = %q", got)
 	}
 	ev.waitFor(t, "status idle")
-	p.Send("another TOOL")
+	p.Send("another TOOL", nil)
 	ev.waitFor(t, "approval")
 	p.Answer("req-1", Answer{Allow: true})
 	if got := ev.waitFor(t, "output text"); got != "output text allow" {
@@ -380,7 +396,7 @@ func TestClaudeBackgroundTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Stop()
-	p.Send("start something in the BACKGROUND")
+	p.Send("start something in the BACKGROUND", nil)
 	var statuses []string
 	deadline := time.After(10 * time.Second)
 	for len(statuses) < 5 {
@@ -521,34 +537,34 @@ func TestClaudeQuestionsAndPlans(t *testing.T) {
 	}
 	defer p.Stop()
 	// A tool, allowed for the session: Claude's suggestion, kept to the session.
-	p.Send("use a TOOL")
+	p.Send("use a TOOL", nil)
 	ev.waitFor(t, "approval req-1 Bash")
 	p.Answer("req-1", Answer{Allow: true, Session: true})
 	if r := ev.waitFor(t, "output text"); !strings.Contains(r, `"destination":"session"`) || strings.Contains(r, "localSettings") {
 		t.Errorf("allowed for the session = %q", r)
 	}
 	// A question: answered by its text.
-	p.Send("ASK me")
+	p.Send("ASK me", nil)
 	ev.waitFor(t, "approval req-1 AskUserQuestion")
 	p.Answer("req-1", Answer{Allow: true, Answers: map[string][]string{"Which color?": {"Red", "Blue"}}})
 	if r := ev.waitFor(t, "output text"); r != `output text allow answers {"Which color?":"Red, Blue"}` {
 		t.Errorf("answered = %q", r)
 	}
 	// A plan: approved for a mode, or sent back.
-	p.Send("PLAN it")
+	p.Send("PLAN it", nil)
 	ev.waitFor(t, "approval req-1 ExitPlanMode")
 	p.Answer("req-1", Answer{Allow: true, Mode: "acceptEdits"})
 	if r := ev.waitFor(t, "output text"); !strings.Contains(r, `{"destination":"session","mode":"acceptEdits","type":"setMode"}`) {
 		t.Errorf("plan approved = %q", r)
 	}
-	p.Send("PLAN again")
+	p.Send("PLAN again", nil)
 	ev.waitFor(t, "approval req-1 ExitPlanMode")
 	p.Answer("req-1", Answer{Note: "more tests"})
 	if r := ev.waitFor(t, "output text"); r != "output text deny The human wants you to keep planning, and said:\nmore tests" {
 		t.Errorf("plan sent back = %q", r)
 	}
 	// Between turns there's nothing to steer.
-	if err := p.Steer("and this", "7"); err != errNoTurn {
+	if err := p.Steer("and this", "7", nil); err != errNoTurn {
 		t.Errorf("steering between turns: %v", err)
 	}
 }
@@ -581,10 +597,10 @@ func TestClaudeSteering(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Stop()
-	p.Send("HOLD on")
+	p.Send("HOLD on", nil)
 	ev.waitFor(t, "status working")
 	ev.waitFor(t, "output tool Agent")
-	if err := p.Steer("FINISH please", "5"); err != nil {
+	if err := p.Steer("FINISH please", "5", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := ev.waitFor(t, "output text"); got != "output text steered (next): FINISH please backgrounded=true" {
@@ -592,9 +608,9 @@ func TestClaudeSteering(t *testing.T) {
 	}
 	ev.waitFor(t, "status idle")
 
-	p.Send("HOLD again")
+	p.Send("HOLD again", nil)
 	ev.waitFor(t, "status working")
-	if err := p.Steer("later", "6"); err != nil {
+	if err := p.Steer("later", "6", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Interrupt(); err != nil {
@@ -619,18 +635,18 @@ func TestClaudeUsage(t *testing.T) {
 	if got := ev.waitFor(t, "usage"); got != `usage {"limits":[{"name":"5-hour","used_percent":18,"resets_at":1796233799},{"name":"Weekly","used_percent":40.5,"resets_at":1796353199}]}` {
 		t.Errorf("limits at start = %s", got)
 	}
-	p.Send("hi")
+	p.Send("hi", nil)
 	if got := ev.waitFor(t, "usage"); got != `usage {"context":{"used":28821,"max":1000000}}` {
 		t.Errorf("context = %s", got)
 	}
-	p.Send("LIMITED")
+	p.Send("LIMITED", nil)
 	if got := ev.waitFor(t, "usage"); !strings.Contains(got, `{"name":"5-hour","used_percent":100,"resets_at":1796233800,"blocked":true}`) {
 		t.Errorf("limits from the event = %s", got)
 	}
 	if got := ev.waitFor(t, "notice"); got != "notice limit Claude's 5-hour usage limit is reached. until=1796233800" {
 		t.Errorf("limit notice = %s", got)
 	}
-	p.Send("RETRY")
+	p.Send("RETRY", nil)
 	if got := ev.waitFor(t, "notice"); !strings.HasPrefix(got, "notice retry Claude's API is failing (overloaded, 529)") {
 		t.Errorf("retry notice = %s", got)
 	}

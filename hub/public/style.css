@@ -254,6 +254,30 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .chip select { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; opacity: 0; cursor: pointer;
   appearance: none; font-size: 16px; }
 .composer button.primary { height: 42px; min-width: 42px; }
+.composer button.attach { height: 42px; width: 42px; flex: none; color: var(--muted); }
+.composer.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
+/* Attachments in the composer, before sending. */
+.att-drafts { display: flex; gap: 6px; flex-wrap: wrap; }
+.att-chip { display: flex; align-items: center; gap: 6px; max-width: min(240px, calc(50% - 3px)); padding: 3px 4px 3px 3px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--bg); font-size: 12px; }
+.att-chip img, .att-chip > svg.i { width: 32px; height: 32px; object-fit: cover; border-radius: 5px; flex: none; }
+.att-chip > svg.i { padding: 6px; color: var(--muted); }
+.att-chip .n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-chip .sub { font-size: 11px; white-space: nowrap; }
+.att-chip.uploading { opacity: .7; }
+.att-chip.error { border-color: var(--error); }
+.att-chip.error .sub { color: var(--error); }
+.att-chip .x { padding: 2px; }
+.att-chip .x svg.i { width: 14px; height: 14px; }
+/* Attachments in a message. */
+.atts { display: flex; gap: 6px; flex-wrap: wrap; align-items: flex-start; max-width: 100%; }
+.msg.mine .atts { justify-content: flex-end; }
+.att.img img { display: block; max-width: 220px; max-height: 180px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); }
+.att.file { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--theirs); color: var(--text); text-decoration: none; max-width: 260px; font-size: 13px; }
+.att.file .n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att.file .sub { white-space: nowrap; font-size: 12px; }
+.att.file > svg.i { width: 18px; height: 18px; color: var(--muted); }
 
 /* Pages of cards (home, machines, issues, approvals): a centred column. */
 .cards { flex: 1; min-height: 0; padding: 16px calc(16px + var(--safe-r)) calc(16px + var(--safe-b)) 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }

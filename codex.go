@@ -358,10 +358,10 @@ type codexProcess struct {
 	defModel, defEffort string
 
 	mu        sync.Mutex
-	turn      string   // the turn in progress, if any
-	finished  string   // the last turn that completed
-	starting  bool     // a turn/start is on its way
-	queue     []string // messages for the next turn
+	turn      string       // the turn in progress, if any
+	finished  string       // the last turn that completed
+	starting  bool         // a turn/start is on its way
+	queue     []codexInput // messages for the next turn
 	model     string
 	approvals map[string]codexApproval // pending, by approval ID
 	files     map[string][]string      // paths of file changes, by item ID
@@ -479,23 +479,41 @@ func (p *codexProcess) Stop()                 { p.c.close() }
 
 // Send starts a turn with text, or queues it for the next turn if one is in
 // progress.
-func (p *codexProcess) Send(text string) error {
+// codexInput is a message for a turn: text, and images to see.
+type codexInput struct {
+	text   string
+	images []string
+}
+
+// items is the input of a turn: the text, then each image, by its path.
+func (in codexInput) items() []any {
+	items := []any{map[string]any{"type": "text", "text": in.text}}
+	for _, path := range in.images {
+		if t, _ := modelImage(path); t != "" {
+			items = append(items, map[string]any{"type": "localImage", "path": path})
+		}
+	}
+	return items
+}
+
+func (p *codexProcess) Send(text string, images []string) error {
+	in := codexInput{text, images}
 	p.mu.Lock()
 	if p.turn != "" || p.starting {
-		p.queue = append(p.queue, text)
+		p.queue = append(p.queue, in)
 		p.mu.Unlock()
 		return nil
 	}
 	p.starting = true
 	p.mu.Unlock()
-	return p.startTurn(text)
+	return p.startTurn(in)
 }
 
-func (p *codexProcess) startTurn(text string) error {
+func (p *codexProcess) startTurn(in codexInput) error {
 	p.mu.Lock()
 	params := map[string]any{
 		"threadId":          p.thread,
-		"input":             []any{map[string]any{"type": "text", "text": text}},
+		"input":             in.items(),
 		"approvalPolicy":    cmp.Or(p.settings["approval_policy"], "on-request"),
 		"approvalsReviewer": cmp.Or(p.settings["reviewer"], "user"),
 		"sandboxPolicy":     codexSandboxPolicy(p.settings),
@@ -706,7 +724,7 @@ func (p *codexProcess) limitReached() *codexWindow {
 // Steer adds a message to the turn under way. If there's none, or it ended
 // as the message arrived, Codex refuses it, and the message waits for the
 // next turn.
-func (p *codexProcess) Steer(text, tag string) error {
+func (p *codexProcess) Steer(text, tag string, images []string) error {
 	p.mu.Lock()
 	turn := p.turn
 	p.mu.Unlock()
@@ -716,7 +734,7 @@ func (p *codexProcess) Steer(text, tag string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
-		"input": []any{map[string]any{"type": "text", "text": text}}}, nil)
+		"input": codexInput{text, images}.items()}, nil)
 }
 
 func (p *codexProcess) Answer(id string, a Answer) error {
@@ -824,15 +842,21 @@ func (p *codexProcess) handle(m codexMessage) {
 		p.mu.Lock()
 		p.turn, p.finished = "", n.Turn.ID
 		p.approvals = map[string]codexApproval{}
-		next := ""
+		var next *codexInput
 		if len(p.queue) > 0 {
-			next = strings.Join(p.queue, "\n\n")
+			next = &codexInput{}
+			var texts []string
+			for _, q := range p.queue {
+				texts = append(texts, q.text)
+				next.images = append(next.images, q.images...)
+			}
+			next.text = strings.Join(texts, "\n\n")
 			p.queue = nil
 			p.starting = true
 		}
 		p.mu.Unlock()
-		if next != "" {
-			go p.startTurn(next)
+		if next != nil {
+			go p.startTurn(*next)
 		} else {
 			p.ev.Status("idle", p.thread)
 		}

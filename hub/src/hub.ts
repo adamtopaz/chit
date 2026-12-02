@@ -104,6 +104,19 @@ CREATE TABLE IF NOT EXISTS limits (
   at INTEGER NOT NULL,
   PRIMARY KEY (machine_id, runtime)
 );
+-- Files the human attaches to messages for an agent. The file itself is on
+-- the agent's machine; the hub keeps where, and a small thumbnail of an image.
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  message_id INTEGER,                    -- null until it's sent
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  path TEXT NOT NULL,                    -- on the agent's machine
+  thumb TEXT,                            -- a data: URL, for an image
+  created_at INTEGER NOT NULL
+);
 -- Messages the human sends on a schedule, to an agent or a board.
 CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY,
@@ -284,6 +297,28 @@ function b64url(bytes: ArrayBuffer | Uint8Array): string {
   const s = btoa(String.fromCharCode(...new Uint8Array(bytes)));
   return s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
+
+function sizeText(n: number): string {
+  return n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} bytes`;
+}
+
+function b64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function b64Bytes(s: string): Uint8Array {
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+// Attachments: at most this big, this many to a message, sent to a machine
+// in chunks this big. Images of these types, up to 5 MB, go to the model as
+// images; other files it reads by their path.
+const MAX_ATTACHMENT = 25 << 20;
+const MAX_ATTACHMENTS = 10;
+const ATTACH_CHUNK = 384 << 10;
+const MODEL_IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 function b64urlBytes(s: string): Uint8Array {
   const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(s.length / 4) * 4, "="));
@@ -960,7 +995,7 @@ export class Hub extends DurableObject<Env> {
     if (!m) return;
     // The tag comes back if the agent doesn't take the message in after all
     // (its turn ended, or was interrupted, first), and it waits again.
-    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m]), steer: true, tag: String(messageId) })) return;
+    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m]), steer: true, tag: String(messageId), images: this.imagesOf([m]) })) return;
     this.sql.exec(`UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id = ?`, agentId, messageId);
     this.broadcastAgent(agentId);
   }
@@ -1044,7 +1079,7 @@ export class Hub extends DurableObject<Env> {
     }
 
     const text = this.batchText(pending, agentId);
-    const sent = this.toHost(a.machine_id, { type: "deliver", agent: agentId, text });
+    const sent = this.toHost(a.machine_id, { type: "deliver", agent: agentId, text, images: this.imagesOf(pending) });
     if (!sent) return;
     this.sql.exec(
       `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id IN (${pending.map(() => "?").join(",")})`,
@@ -1071,7 +1106,12 @@ export class Hub extends DurableObject<Env> {
         where = `direct message from ${from}`;
       }
       const reply = m.reply_to ? `, replying to #${m.reply_to}` : "";
-      return `— ${where} (#${m.id}${reply}):\n${m.body}`;
+      const atts = this.attachmentsOf(m).map((a) => {
+        const shown = MODEL_IMAGES.has(a.mime as string) && (a.size as number) <= 5 << 20;
+        return `- ${a.name} (${a.mime}, ${sizeText(a.size as number)}${shown ? ", shown to you" : ""}): ${a.path}`;
+      });
+      const files = atts.length ? `${m.body ? "\n\n" : ""}Attached, and saved on your machine:\n${atts.join("\n")}` : "";
+      return `— ${where} (#${m.id}${reply}):\n${m.body}${files}`;
     });
     const n = msgs.length;
     return `[chit] ${n === 1 ? "A new message" : `${n} new messages`}:\n\n${parts.join("\n\n")}`;
@@ -1248,9 +1288,22 @@ export class Hub extends DurableObject<Env> {
       }
       if (conv.startsWith("board:")) this.ensureBoard(conv.slice(6));
       const reply = i.reply_to == null ? null : Number(i.reply_to);
-      const text = body(i.body);
       const agentId = conv.startsWith("dm:") ? conv.slice(3).split(":").find((p) => p !== "human") : undefined;
-      if (agentId) {
+      // Attachments: files uploaded for this agent, not yet sent.
+      const ids = Array.isArray(i.attachments) ? i.attachments.map(String).slice(0, MAX_ATTACHMENTS + 1) : [];
+      if (ids.length > MAX_ATTACHMENTS) throw new HttpError(400, `at most ${MAX_ATTACHMENTS} attachments to a message`);
+      if (ids.length && !agentId) throw new HttpError(400, "attachments go in conversations with agents");
+      const atts = ids.map((id: string) => {
+        const a = this.row(`SELECT * FROM attachments WHERE id = ? AND agent_id = ? AND message_id IS NULL`, id, agentId!);
+        if (!a) throw new HttpError(409, "an attachment isn't there any more; attach it again");
+        return a;
+      });
+      const text = atts.length && !String(i.body ?? "").trim() ? "" : body(i.body);
+      const meta = atts.length ? { attachments: atts.map((a) => this.attachmentView(a)) } : undefined;
+      const link = (messageId: number) => {
+        for (const a of atts) this.sql.exec(`UPDATE attachments SET message_id = ? WHERE id = ?`, messageId, a.id);
+      };
+      if (agentId && !atts.length) {
         // A reply to an agent that waits on the human answers what it waits
         // for: it denies the request, or sends back the plan or the
         // questions, with the reply as the reason.
@@ -1261,7 +1314,8 @@ export class Hub extends DurableObject<Env> {
           return json(v, 201);
         }
       }
-      const v = this.post({ conv, sender: "human", kind: "message", body: text, reply_to: reply });
+      const v = this.post({ conv, sender: "human", kind: "message", body: text, reply_to: reply, meta });
+      link(v.id);
       if (agentId && i.steer === true) this.steer(agentId, v.id);
       return json(v, 201);
     }
@@ -1473,6 +1527,32 @@ export class Hub extends DurableObject<Env> {
       for (const mc of this.rows(`SELECT id FROM machines`)) if (this.toHost(mc.id as string, { type: "refresh_limits" })) asked++;
       return json({ asked });
     }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/attachments$/)) && method === "POST") {
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      return json(await this.upload(a, req), 201);
+    }
+    if ((m = path.match(/^\/api\/attachments\/([^/]+)(\/thumb)?$/))) {
+      const att = this.row(`SELECT * FROM attachments WHERE id = ?`, m[1]);
+      if (!att) throw new HttpError(404, "no such attachment");
+      if (method === "GET" && m[2]) {
+        if (!att.thumb) throw new HttpError(404, "no thumbnail");
+        const [head, data] = (att.thumb as string).split(",");
+        return new Response(b64Bytes(data), {
+          headers: { "Content-Type": head.slice(5, head.indexOf(";")), "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400, immutable" },
+        });
+      }
+      if (method === "GET") return this.download(att);
+      if (method === "DELETE" && !m[2]) {
+        // Taken back before it was sent.
+        if (att.message_id !== null) throw new HttpError(409, "it's been sent");
+        this.sql.exec(`DELETE FROM attachments WHERE id = ?`, att.id);
+        const agent = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, att.agent_id as string);
+        if (agent) this.rpc(agent.machine_id, "delete_file", { agent: agent.id, id: att.id }).catch(() => {});
+        return json({ ok: true });
+      }
+      throw new HttpError(405, "method not allowed");
+    }
     if ((m = path.match(/^\/api\/agents\/([^/]+)\/queue\/(\d+)$/)) && method === "POST") {
       // A message of the human's that waits for the agent's next turn: send it
       // now (into the turn under way, if any), or take it back.
@@ -1487,12 +1567,20 @@ export class Hub extends DurableObject<Env> {
         dmConv(a.id, "human"),
       );
       if (!msg) throw new HttpError(409, "that message isn't waiting any more");
-      const { action } = await input();
+      const { action, keep_attachments } = await input();
       if (action === "send") {
         this.sql.exec(`UPDATE agents SET paused = 0 WHERE id = ?`, a.id);
         if (["starting", "working"].includes(a.status)) this.steer(a.id, id);
         else this.dispatch(a.id);
       } else if (action === "remove") {
+        // Its attachments go back to being unsent (for Edit), or go.
+        if (keep_attachments === true) this.sql.exec(`UPDATE attachments SET message_id = NULL WHERE message_id = ?`, id);
+        else {
+          for (const att of this.rows(`SELECT id FROM attachments WHERE message_id = ?`, id)) {
+            this.rpc(a.machine_id, "delete_file", { agent: a.id, id: att.id }).catch(() => {});
+          }
+          this.sql.exec(`DELETE FROM attachments WHERE message_id = ?`, id);
+        }
         this.sql.exec(`DELETE FROM deliveries WHERE message_id = ?`, id);
         this.sql.exec(`DELETE FROM messages WHERE id = ?`, id);
         this.broadcast({ type: "message_removed", conv: this.uiConv(msg.conv), id });
@@ -1526,6 +1614,100 @@ export class Hub extends DurableObject<Env> {
     }
 
     throw new HttpError(404, "not found");
+  }
+
+  // ---------- attachments ----------
+
+  private attachmentView(a: Row) {
+    return { id: a.id, name: a.name, mime: a.mime, size: a.size, thumb: !!a.thumb };
+  }
+
+  // upload saves a file the human attached on the agent's machine, in chunks,
+  // and records it.
+  private async upload(agent: AgentRow, req: Request) {
+    if (!this.machineOnline(agent.machine_id)) throw new HttpError(409, "the agent's machine is offline");
+    const form = await req.formData().catch(() => null);
+    const file = form?.get("file");
+    if (!file || typeof file === "string") throw new HttpError(400, "no file");
+    if (file.size > MAX_ATTACHMENT) throw new HttpError(413, `a file may be at most ${MAX_ATTACHMENT >> 20} MB`);
+    const nm = (String(form!.get("name") ?? "") || file.name || "file").slice(0, 200);
+    const mime = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(file.type) ? file.type.toLowerCase() : "application/octet-stream";
+    const thumbIn = form!.get("thumb");
+    const thumb = typeof thumbIn === "string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(thumbIn) && thumbIn.length < 200_000 ? thumbIn : null;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const id = crypto.randomUUID();
+    let result: { path?: string; size?: number } = {};
+    for (let off = 0; off < bytes.length || off === 0; off += ATTACH_CHUNK) {
+      const chunk = bytes.subarray(off, off + ATTACH_CHUNK);
+      result = (await this.rpc(agent.machine_id, "put_file", {
+        agent: agent.id,
+        id,
+        name: nm,
+        data: b64(chunk),
+        first: off === 0,
+        last: off + ATTACH_CHUNK >= bytes.length,
+      }, 30000)) as typeof result;
+      if (bytes.length === 0) break;
+    }
+    if (!result.path) throw new HttpError(502, "the machine didn't save the file");
+    this.sql.exec(
+      `INSERT INTO attachments (id, agent_id, name, mime, size, path, thumb, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      agent.id,
+      nm,
+      mime,
+      bytes.length,
+      result.path,
+      thumb,
+      Date.now(),
+    );
+    return this.attachmentView(this.row(`SELECT * FROM attachments WHERE id = ?`, id)!);
+  }
+
+  // download reads an attachment back from the agent's machine.
+  private async download(a: Row): Promise<Response> {
+    const agent = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.agent_id as string);
+    if (!agent) throw new HttpError(404, "its agent is gone");
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    for (;;) {
+      const r = (await this.rpc(agent.machine_id, "get_file", { agent: agent.id, id: a.id, offset: got, length: ATTACH_CHUNK }, 30000)) as { data: string; size: number };
+      const b = b64Bytes(r.data);
+      parts.push(b);
+      got += b.length;
+      if (!b.length || got >= r.size || got > MAX_ATTACHMENT) break;
+    }
+    const out = new Uint8Array(got);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    // Only images the browser shows safely are shown; anything else downloads.
+    const inline = MODEL_IMAGES.has(a.mime as string);
+    const fname = encodeURIComponent(a.name as string);
+    return new Response(out, {
+      headers: {
+        "Content-Type": inline ? (a.mime as string) : "application/octet-stream",
+        "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${fname}`,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  }
+
+  // attachmentsOf is a message's attachments, in the order they were
+  // attached; imagesOf, the paths of those its agent is shown.
+  private attachmentsOf(m: MessageRow): Row[] {
+    const ids = (m.meta ? (JSON.parse(m.meta).attachments as { id: string }[] | undefined) : undefined)?.map((a) => a.id) ?? [];
+    if (!ids.length) return [];
+    const rows = new Map(this.rows(`SELECT * FROM attachments WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids).map((r) => [r.id, r]));
+    return ids.map((id) => rows.get(id)).filter((r): r is Row => !!r);
+  }
+
+  private imagesOf(msgs: MessageRow[]): string[] {
+    return msgs.flatMap((m) => this.attachmentsOf(m)).filter((a) => MODEL_IMAGES.has(a.mime as string) && (a.size as number) <= 5 << 20).map((a) => a.path as string);
   }
 
   // ---------- schedules ----------
@@ -1791,6 +1973,7 @@ export class Hub extends DurableObject<Env> {
       this.broadcast({ type: "schedule_removed", id: s.id });
     }
     this.armAlarm();
+    this.sql.exec(`DELETE FROM attachments WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM agents WHERE id = ?`, a.id);
     this.sql.exec(`DELETE FROM deliveries WHERE agent_id = ?`, a.id);
     this.sql.exec(`UPDATE approvals SET status = 'expired' WHERE agent_id = ? AND status = 'pending'`, a.id);
