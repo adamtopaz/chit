@@ -1048,7 +1048,7 @@ function refreshControls(main, a) {
   const focused = old?.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
   if (old && fresh) old.replaceWith(fresh);
   else if (old) old.remove();
-  else box.append(fresh);
+  else (box.querySelector(".bottom-row") ?? box).append(fresh);
   if (focused) [...(fresh?.querySelectorAll("select") ?? [])].find((s) => s.getAttribute("aria-label") === focused)?.focus();
 }
 
@@ -1290,14 +1290,18 @@ function composerFor(conv) {
         }
       },
     },
-    picker ? el("button", { type: "button", class: "attach icon", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")) : null,
     picker,
     el("div", { class: "box" },
       S.replyTo ? replyingBar(conv) : null,
       agentId ? el("div", { class: "att-drafts", hidden: true }) : null,
       ta),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
-    S.view.type === "agent" && S.agents.has(S.view.id) ? agentControls(S.agents.get(S.view.id)) : null,
+    // Under the message box: attach, then the agent's model and effort.
+    agentId
+      ? el("div", { class: "bottom-row" },
+          el("button", { type: "button", class: "chip attach", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")),
+          agentControls(S.agents.get(agentId)))
+      : null,
   );
   requestAnimationFrame(() => {
     growTextarea(ta);
