@@ -45,7 +45,37 @@ func fakeClaude() {
 	out := json.NewEncoder(os.Stdout)
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 1<<20)
+	// usageRequest answers the control requests that ask about usage, as
+	// Claude Code does at any point, even mid-turn. It reports whether line
+	// was one.
+	usageRequest := func(line []byte) bool {
+		var m struct {
+			Type      string
+			RequestID string `json:"request_id"`
+			Request   struct{ Subtype string }
+		}
+		json.Unmarshal(line, &m)
+		var resp any
+		switch {
+		case m.Type != "control_request":
+			return false
+		case m.Request.Subtype == "get_usage":
+			resp = map[string]any{"rate_limits_available": true, "rate_limits": map[string]any{
+				"five_hour":      map[string]any{"utilization": 18, "resets_at": "2026-12-02T17:49:59.798583+00:00"},
+				"seven_day":      map[string]any{"utilization": 40.5, "resets_at": "2026-12-04T02:59:59+00:00"},
+				"seven_day_opus": nil}}
+		case m.Request.Subtype == "get_context_usage":
+			resp = map[string]any{"totalTokens": 28821, "maxTokens": 1000000, "percentage": 3}
+		default:
+			return false
+		}
+		out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": m.RequestID, "response": resp}})
+		return true
+	}
 	for in.Scan() {
+		if usageRequest(in.Bytes()) {
+			continue
+		}
 		var msg struct {
 			Type      string
 			RequestID string `json:"request_id"`
@@ -84,6 +114,9 @@ func fakeClaude() {
 					map[string]any{"type": "tool_use", "id": "toolu_agent", "name": "Agent", "input": map[string]any{"prompt": "work"}}}}})
 				backgrounded, queued := false, []string{}
 				for in.Scan() {
+					if usageRequest(in.Bytes()) {
+						continue
+					}
 					var m struct {
 						Type, RequestID, Priority, UUID string
 						RequestIDRaw                    string `json:"request_id"`
@@ -131,6 +164,24 @@ func fakeClaude() {
 				}
 				continue
 			}
+			if strings.Contains(text, "LIMITED") || strings.Contains(text, "RETRY") {
+				// A turn stopped by a usage limit, or one with retries.
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
+				if strings.Contains(text, "RETRY") {
+					for n := 1; n <= 3; n++ {
+						out.Encode(map[string]any{"type": "system", "subtype": "api_retry", "attempt": n, "max_retries": 10, "retry_delay_ms": 500, "error_status": 529, "error": "overloaded"})
+					}
+					out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "made it"}}}})
+					out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
+					continue
+				}
+				out.Encode(map[string]any{"type": "rate_limit_event", "rate_limit_info": map[string]any{
+					"status": "rejected", "resetsAt": 1796233800, "rateLimitType": "five_hour", "overageStatus": "rejected", "isUsingOverage": false,
+					"unifiedWindows": map[string]any{"five_hour": map[string]any{"utilization": 1.0, "resetsAt": 1796233800, "status": "rejected"},
+						"seven_day": map[string]any{"utilization": 0.5, "resetsAt": 1796353200, "status": "allowed"}}}})
+				out.Encode(map[string]any{"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit", "session_id": "fake-session"})
+				continue
+			}
 			if strings.Contains(text, "BACKGROUND") {
 				// A turn that leaves a background task running, which later
 				// finishes and starts a turn by itself, as Claude Code does.
@@ -159,7 +210,8 @@ func fakeClaude() {
 					"subtype": "can_use_tool", "tool_name": tool, "input": input,
 					"permission_suggestions": []any{map[string]any{"type": "addRules", "behavior": "allow", "destination": "localSettings",
 						"rules": []any{map[string]any{"toolName": tool, "ruleContent": "echo hi"}}}}}})
-				in.Scan()
+				for in.Scan() && usageRequest(in.Bytes()) {
+				}
 				var resp struct {
 					Response struct {
 						Response struct {
@@ -218,6 +270,13 @@ func (e *events) Status(s, session string) { e.ch <- "status " + s + " " + sessi
 func (e *events) Model(name string)        { e.ch <- "model " + name }
 func (e *events) Output(kind, text string) { e.ch <- "output " + kind + " " + text }
 func (e *events) Undelivered(tag string)   { e.ch <- "undelivered " + tag }
+func (e *events) Usage(u Usage) {
+	b, _ := json.Marshal(u)
+	e.ch <- "usage " + string(b)
+}
+func (e *events) Notice(kind, text string, until int64) {
+	e.ch <- fmt.Sprintf("notice %s %s until=%d", kind, text, until)
+}
 func (e *events) Approval(r ApprovalRequest) {
 	id, tool, in := r.ID, r.Tool, r.Input
 	e.ch <- "approval " + id + " " + tool + " " + string(in)
@@ -545,4 +604,37 @@ func TestClaudeSteering(t *testing.T) {
 		t.Errorf("after interrupting = %q", got)
 	}
 	ev.waitFor(t, "status idle")
+}
+
+// The account's limits come at start and with each turn, how full the context
+// is after each turn, and a usage limit or retries as notices, not errors.
+func TestClaudeUsage(t *testing.T) {
+	useFakeClaude(t)
+	ev := newEvents()
+	p, err := claudeRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got := ev.waitFor(t, "usage"); got != `usage {"limits":[{"name":"5-hour","used_percent":18,"resets_at":1796233799},{"name":"Weekly","used_percent":40.5,"resets_at":1796353199}]}` {
+		t.Errorf("limits at start = %s", got)
+	}
+	p.Send("hi")
+	if got := ev.waitFor(t, "usage"); got != `usage {"context":{"used":28821,"max":1000000}}` {
+		t.Errorf("context = %s", got)
+	}
+	p.Send("LIMITED")
+	if got := ev.waitFor(t, "usage"); !strings.Contains(got, `{"name":"5-hour","used_percent":100,"resets_at":1796233800,"blocked":true}`) {
+		t.Errorf("limits from the event = %s", got)
+	}
+	if got := ev.waitFor(t, "notice"); got != "notice limit Claude's 5-hour usage limit is reached. until=1796233800" {
+		t.Errorf("limit notice = %s", got)
+	}
+	p.Send("RETRY")
+	if got := ev.waitFor(t, "notice"); !strings.HasPrefix(got, "notice retry Claude's API is failing (overloaded, 529)") {
+		t.Errorf("retry notice = %s", got)
+	}
+	if got := ev.waitFor(t, "output text"); got != "output text made it" {
+		t.Errorf("after retries = %s", got)
+	}
 }

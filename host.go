@@ -730,6 +730,25 @@ func (a *agent) Status(status, sessionID string) {
 	}
 }
 
+func (a *agent) Usage(u Usage) {
+	msg := map[string]any{"type": "usage", "agent": a.cfg.ID}
+	if u.Context != nil {
+		msg["context"] = u.Context
+	}
+	if len(u.Limits) > 0 {
+		msg["limits"] = u.Limits
+	}
+	a.h.send(msg)
+}
+
+func (a *agent) Notice(kind, text string, until int64) {
+	meta := map[string]any{"notice": kind}
+	if until > 0 {
+		meta["until"] = until
+	}
+	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": "notice", "text": text, "meta": meta})
+}
+
 func (a *agent) Undelivered(tag string) {
 	a.h.send(map[string]any{"type": "undelivered", "agent": a.cfg.ID, "tag": tag})
 }

@@ -170,6 +170,7 @@ interface AgentRow {
   model: string | null;
   maintainer: number; // 1 if the agent may close, reopen and edit any issue
   paused: number; // 1 after the human stopped or interrupted it: its messages wait for them
+  usage: string | null; // JSON: how full its context is, and its account's limits, as last reported
   status: string;
   token_gen: number;
   created_at: number;
@@ -321,6 +322,9 @@ export class Hub extends DurableObject<Env> {
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'maintainer'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN maintainer INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'usage'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN usage TEXT`);
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'paused'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN paused INTEGER NOT NULL DEFAULT 0`);
@@ -602,6 +606,8 @@ export class Hub extends DurableObject<Env> {
       model: a.model,
       maintainer: !!a.maintainer,
       paused: !!a.paused,
+      // { context: {used, max, at}, limits: {windows: [{name, used_percent, resets_at, blocked}], at} }
+      usage: a.usage ? JSON.parse(a.usage) : null,
       // Your messages to it that wait for its next turn, and how many messages
       // wait in all (from you, other agents and boards).
       queued: this.rows<{ id: number }>(
@@ -1761,6 +1767,30 @@ export class Hub extends DurableObject<Env> {
       case "model": {
         const a = agentOf(msg.agent);
         if (a) this.setModel(a, msg.model);
+        return;
+      }
+      case "usage": {
+        // How full the agent's context is, and its account's usage limits.
+        const a = agentOf(msg.agent);
+        if (!a) return;
+        const usage = a.usage ? JSON.parse(a.usage) : {};
+        const now = Date.now();
+        const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+        const ctx = msg.context as { used?: unknown; max?: unknown } | undefined;
+        if (ctx && num(ctx.max) > 0) usage.context = { used: num(ctx.used), max: num(ctx.max), at: now };
+        if (Array.isArray(msg.limits)) {
+          usage.limits = {
+            at: now,
+            windows: msg.limits.slice(0, 8).map((w: Record<string, unknown>) => ({
+              name: String(w.name ?? "").slice(0, 40),
+              used_percent: Math.max(0, Math.min(100, num(w.used_percent))),
+              resets_at: num(w.resets_at) || null,
+              blocked: w.blocked === true,
+            })),
+          };
+        }
+        this.sql.exec(`UPDATE agents SET usage = ? WHERE id = ?`, JSON.stringify(usage), a.id);
+        this.broadcastAgent(a.id);
         return;
       }
       case "undelivered": {

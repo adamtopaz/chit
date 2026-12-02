@@ -365,6 +365,8 @@ type codexProcess struct {
 	model     string
 	approvals map[string]codexApproval // pending, by approval ID
 	files     map[string][]string      // paths of file changes, by item ID
+	limits    [2]*codexWindow          // the account's primary and secondary limits, as last reported
+	reached   bool                     // Codex says a limit is reached
 }
 
 type codexApproval struct {
@@ -437,6 +439,7 @@ func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		ev.Model(r.Model)
 	}
 	ev.Status("idle", p.thread)
+	go p.fetchLimits()
 	return p, nil
 }
 
@@ -580,6 +583,85 @@ func (p *codexProcess) SetLive(key, value string) error {
 	return fmt.Errorf("%s can't change while codex runs", key)
 }
 
+// fetchLimits reads the account's usage limits, as Codex's /status shows
+// them; notifications bring changes after that.
+func (p *codexProcess) fetchLimits() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var r struct{ RateLimits json.RawMessage }
+	if p.c.call(ctx, "account/rateLimits/read", map[string]any{}, &r) == nil {
+		p.rateLimits(r.RateLimits)
+	}
+}
+
+// codexWindow is one of Codex's rate-limit windows.
+type codexWindow struct {
+	UsedPercent        float64
+	WindowDurationMins int64
+	ResetsAt           int64
+}
+
+// rateLimits reads a snapshot of Codex's limits: a primary and a secondary
+// window (5-hour and weekly, on ChatGPT plans), merged into what came before,
+// as updates may carry only some of it.
+func (p *codexProcess) rateLimits(raw json.RawMessage) {
+	var s struct {
+		Primary, Secondary   *codexWindow
+		RateLimitReachedType *string
+	}
+	if json.Unmarshal(raw, &s) != nil {
+		return
+	}
+	p.mu.Lock()
+	if s.Primary != nil {
+		p.limits[0] = s.Primary
+	}
+	if s.Secondary != nil {
+		p.limits[1] = s.Secondary
+	}
+	p.reached = s.RateLimitReachedType != nil && *s.RateLimitReachedType != ""
+	var limits []Limit
+	for _, w := range p.limits {
+		if w == nil {
+			continue
+		}
+		limits = append(limits, Limit{Name: codexWindowName(w.WindowDurationMins), UsedPercent: w.UsedPercent, ResetsAt: w.ResetsAt,
+			Blocked: p.reached && w.UsedPercent >= 100})
+	}
+	p.mu.Unlock()
+	if len(limits) > 0 {
+		p.ev.Usage(Usage{Limits: limits})
+	}
+}
+
+func codexWindowName(mins int64) string {
+	switch {
+	case mins == 300:
+		return "5-hour"
+	case mins == 10080:
+		return "Weekly"
+	case mins > 0 && mins%1440 == 0:
+		return fmt.Sprintf("%d-day", mins/1440)
+	case mins > 0 && mins%60 == 0:
+		return fmt.Sprintf("%d-hour", mins/60)
+	}
+	return "Usage"
+}
+
+// limitReached is the window that stops requests: the one used up, or the
+// one that resets last.
+func (p *codexProcess) limitReached() *codexWindow {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var found *codexWindow
+	for _, w := range p.limits {
+		if w != nil && (found == nil || w.UsedPercent >= 100 && found.UsedPercent < 100 || w.UsedPercent >= 100 == (found.UsedPercent >= 100) && w.ResetsAt > found.ResetsAt) {
+			found = w
+		}
+	}
+	return found
+}
+
 // Steer adds a message to the turn under way. If there's none, or it ended
 // as the message arrived, Codex refuses it, and the message waits for the
 // next turn.
@@ -673,13 +755,24 @@ func (p *codexProcess) handle(m codexMessage) {
 		var n struct {
 			Turn struct {
 				ID, Status string
-				Error      *struct{ Message string }
+				Error      *struct {
+					Message        string
+					CodexErrorInfo json.RawMessage
+				}
 			}
 		}
 		json.Unmarshal(m.Params, &n)
 		switch {
 		case n.Turn.Status == "interrupted":
 			p.ev.Output("error", "Interrupted.")
+		case n.Turn.Status == "failed" && n.Turn.Error != nil && strings.Contains(strings.ToLower(string(n.Turn.Error.CodexErrorInfo)), "usagelimit"):
+			// A usage limit, not a fault: say until when, if Codex said.
+			w := p.limitReached()
+			name, until := "usage", int64(0)
+			if w != nil {
+				name, until = codexWindowName(w.WindowDurationMins), w.ResetsAt
+			}
+			p.ev.Notice("limit", fmt.Sprintf("Codex's %s limit is reached.", name), until)
 		case n.Turn.Status == "failed":
 			msg := "the turn failed"
 			if n.Turn.Error != nil && n.Turn.Error.Message != "" {
@@ -754,6 +847,25 @@ func (p *codexProcess) handle(m codexMessage) {
 			p.model = n.ToModel
 			p.mu.Unlock()
 			p.ev.Model(n.ToModel)
+		}
+	case "account/rateLimits/updated":
+		var n struct{ RateLimits json.RawMessage }
+		json.Unmarshal(m.Params, &n)
+		p.rateLimits(n.RateLimits)
+	case "thread/tokenUsage/updated":
+		// How much of the model's context the conversation takes: the tokens
+		// of the last request, input and output.
+		var n struct {
+			TokenUsage struct {
+				Last struct {
+					TotalTokens int64
+				}
+				ModelContextWindow int64
+			}
+		}
+		json.Unmarshal(m.Params, &n)
+		if u := n.TokenUsage; u.ModelContextWindow > 0 {
+			p.ev.Usage(Usage{Context: &ContextUsage{Used: u.Last.TotalTokens, Max: u.ModelContextWindow}})
 		}
 	case "error":
 		var n struct {

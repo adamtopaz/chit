@@ -93,6 +93,10 @@ func fakeCodex() {
 			}
 			thread = p["threadId"].(string)
 			respond(m.ID, map[string]any{"thread": map[string]any{"id": thread}, "model": "gpt-fake"})
+		case "account/rateLimits/read":
+			respond(m.ID, map[string]any{"rateLimits": map[string]any{
+				"primary":   map[string]any{"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1796233800},
+				"secondary": map[string]any{"usedPercent": 60, "windowDurationMins": 10080, "resetsAt": 1796353200}}})
 		case "turn/steer":
 			// The message joins the slow turn, which then finishes.
 			text := p["input"].([]any)[0].(map[string]any)["text"].(string)
@@ -135,6 +139,12 @@ func fakeCodex() {
 				var r struct{ Decision string }
 				json.Unmarshal(ask("item/commandExecution/requestApproval", map[string]any{"command": "/bin/bash -lc 'rm -rf x'", "cwd": "/w", "itemId": "c2"}), &r)
 				reply = "decision: " + r.Decision
+			case strings.Contains(text, "LIMIT"):
+				notify("account/rateLimits/updated", map[string]any{"rateLimits": map[string]any{
+					"primary": map[string]any{"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796233900}, "rateLimitReachedType": "rate_limit_reached"}})
+				notify("turn/completed", map[string]any{"turn": map[string]any{"id": turn, "status": "failed",
+					"error": map[string]any{"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}}})
+				continue
 			case strings.Contains(text, "ASK"):
 				res := ask("item/tool/requestUserInput", map[string]any{"threadId": thread, "turnId": turn, "itemId": "q1", "questions": []any{
 					map[string]any{"id": "color", "header": "Color", "question": "Which color?", "isOther": false,
@@ -153,6 +163,8 @@ func fakeCodex() {
 				reply += fmt.Sprintf(" reviewer=%v", p["approvalsReviewer"])
 			}
 			notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "text": reply}})
+			notify("thread/tokenUsage/updated", map[string]any{"threadId": thread, "turnId": turn, "tokenUsage": map[string]any{
+				"last": map[string]any{"totalTokens": 51000}, "total": map[string]any{"totalTokens": 90000}, "modelContextWindow": 272000}})
 			notify("turn/completed", map[string]any{"turn": map[string]any{"id": turn, "status": "completed"}})
 		}
 	}
@@ -461,3 +473,30 @@ type approvalEvents struct {
 }
 
 func (e *approvalEvents) Approval(r ApprovalRequest) { e.got <- r }
+
+// Codex's limits come at start and as they change, the context after each
+// turn, and a usage limit as a notice of when it resets.
+func TestCodexUsage(t *testing.T) {
+	useFakeCodex(t)
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if got := ev.waitFor(t, "usage"); got != `usage {"limits":[{"name":"5-hour","used_percent":25,"resets_at":1796233800},{"name":"Weekly","used_percent":60,"resets_at":1796353200}]}` {
+		t.Errorf("limits at start = %s", got)
+	}
+	p.Send("hi")
+	if got := ev.waitFor(t, "usage"); got != `usage {"context":{"used":51000,"max":272000}}` {
+		t.Errorf("context = %s", got)
+	}
+	ev.waitFor(t, "status idle")
+	p.Send("hit the LIMIT")
+	if got := ev.waitFor(t, "usage"); !strings.Contains(got, `{"name":"5-hour","used_percent":100,"resets_at":1796233900,"blocked":true}`) {
+		t.Errorf("limits updated = %s", got)
+	}
+	if got := ev.waitFor(t, "notice"); got != "notice limit Codex's 5-hour limit is reached. until=1796233900" {
+		t.Errorf("limit notice = %s", got)
+	}
+}

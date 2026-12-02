@@ -88,6 +88,34 @@ type Events interface {
 	// Undelivered reports a message given to Steer that the agent didn't take
 	// in after all: its turn was interrupted first. It's to wait for the next.
 	Undelivered(tag string)
+	// Usage reports how full the agent's context is, or its account's usage
+	// limits, whichever it has news of.
+	Usage(u Usage)
+	// Notice tells the human something that isn't an error: a usage limit
+	// reached (until when, in Unix seconds), or the provider's API failing
+	// for a while ("limit" or "retry").
+	Notice(kind, text string, until int64)
+}
+
+// Usage is what an agent reports of its context and its account's limits.
+type Usage struct {
+	Context *ContextUsage `json:"context,omitempty"`
+	Limits  []Limit       `json:"limits,omitempty"`
+}
+
+// ContextUsage is how many tokens the conversation takes of the model's
+// context window.
+type ContextUsage struct {
+	Used int64 `json:"used"`
+	Max  int64 `json:"max"`
+}
+
+// Limit is one of the account's usage limits, such as its 5-hour window.
+type Limit struct {
+	Name        string  `json:"name"` // 5-hour, Weekly, Weekly (Opus)…
+	UsedPercent float64 `json:"used_percent"`
+	ResetsAt    int64   `json:"resets_at,omitempty"` // Unix seconds
+	Blocked     bool    `json:"blocked,omitempty"`   // reached: requests wait until it resets
 }
 
 // errNoTurn is Steer's answer when there's no turn to steer.

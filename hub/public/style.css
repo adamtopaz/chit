@@ -162,6 +162,25 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .event-card > svg.i { color: var(--error); margin-top: 1px; }
 .event-card .t { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .event-card button { flex: none; }
+/* A usage limit: not an error, a wait. */
+.notice-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: var(--radius); font-size: 14px;
+  border: 1px solid color-mix(in srgb, var(--approval) 45%, var(--line)); background: color-mix(in srgb, var(--approval) 7%, var(--panel)); }
+.notice-card > svg.i { color: var(--approval); margin-top: 1px; }
+.notice-card .t { flex: 1; min-width: 0; }
+.ctx.high { color: var(--approval); font-weight: 600; }
+/* Usage limits: a bar per window. */
+/* One grid per runtime, so its bars line up. */
+.limits { display: grid; grid-template-columns: auto minmax(80px, 1fr) 44px auto; align-items: center; gap: 8px 10px; font-size: 14px; }
+.limits + .limits { margin-top: 14px; }
+.limits-head { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+.limit { display: contents; }
+.limit .bar { height: 6px; border-radius: 3px; background: var(--code-bg); overflow: hidden; }
+.limit .bar > span { display: block; height: 100%; background: var(--idle); border-radius: 3px; }
+.limit.high .bar > span { background: var(--approval); }
+.limit.blocked .bar > span { background: var(--error); }
+.limit .pct { text-align: right; font-variant-numeric: tabular-nums; }
+.limit .sub { font-size: 12px; }
+@media (max-width: 560px) { .limits { grid-template-columns: auto 1fr 40px; } .limit .sub { grid-column: 1 / -1; margin-top: -6px; } }
 .working-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); padding: 2px; min-width: 0; }
 .working-row .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 

@@ -236,6 +236,7 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		p.dropSteers() // the process ended: steers it hadn't taken in wait for the next turn
 		close(read)
 	}()
+	go p.fetchLimits()
 	go func() {
 		<-read // Wait closes stdout, so it must come after the last read
 		if err := cmd.Wait(); err != nil {
@@ -269,6 +270,7 @@ type claudeProcess struct {
 	interrupt  bool   // the current turn was interrupted
 	model      string // the model's full name, as last reported
 	inTurn     bool   // between a turn's init and its result
+	blocked    *Limit // the usage limit that stops requests, while Claude says one does
 	tasks      int    // background tasks (shell commands, subagents) still running
 }
 
@@ -334,6 +336,113 @@ func (p *claudeProcess) Steer(text, tag string) error {
 		p.mu.Unlock()
 	}
 	return err
+}
+
+// fetchLimits asks Claude Code for the account's usage limits, as its /usage
+// shows them. It costs no tokens.
+func (p *claudeProcess) fetchLimits() {
+	resp, err := p.controlWait(map[string]any{"subtype": "get_usage"}, 20*time.Second)
+	if err != nil {
+		return
+	}
+	var r struct {
+		Available bool                       `json:"rate_limits_available"`
+		Limits    map[string]json.RawMessage `json:"rate_limits"`
+	}
+	if json.Unmarshal(resp, &r) != nil || !r.Available {
+		return
+	}
+	var limits []Limit
+	for _, key := range []string{"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"} {
+		var w *struct {
+			Utilization *float64 `json:"utilization"`
+			ResetsAt    string   `json:"resets_at"`
+		}
+		if json.Unmarshal(r.Limits[key], &w) != nil || w == nil || w.Utilization == nil {
+			continue
+		}
+		l := Limit{Name: claudeLimitName(key), UsedPercent: *w.Utilization}
+		if t, err := time.Parse(time.RFC3339Nano, w.ResetsAt); err == nil {
+			l.ResetsAt = t.Unix()
+		}
+		limits = append(limits, l)
+	}
+	if len(limits) > 0 {
+		p.ev.Usage(Usage{Limits: limits})
+	}
+}
+
+// fetchContext asks Claude Code how full the conversation's context is, as
+// its /context shows it.
+func (p *claudeProcess) fetchContext() {
+	resp, err := p.controlWait(map[string]any{"subtype": "get_context_usage"}, 20*time.Second)
+	if err != nil {
+		return
+	}
+	var r struct {
+		Total int64 `json:"totalTokens"`
+		Max   int64 `json:"maxTokens"`
+	}
+	if json.Unmarshal(resp, &r) == nil && r.Max > 0 {
+		p.ev.Usage(Usage{Context: &ContextUsage{Used: r.Total, Max: r.Max}})
+	}
+}
+
+func claudeLimitName(key string) string {
+	switch key {
+	case "five_hour":
+		return "5-hour"
+	case "seven_day":
+		return "Weekly"
+	case "seven_day_opus":
+		return "Weekly (Opus)"
+	case "seven_day_sonnet":
+		return "Weekly (Sonnet)"
+	}
+	return strings.ReplaceAll(key, "_", " ")
+}
+
+// rateLimits reads Claude's rate_limit_event: the account's windows, and
+// whether one stops requests (without overage to fall back on).
+func (p *claudeProcess) rateLimits(raw []byte) {
+	var e struct {
+		Info struct {
+			Status         string
+			ResetsAt       int64
+			RateLimitType  string
+			OverageStatus  string
+			IsUsingOverage bool
+			UnifiedWindows map[string]struct {
+				Utilization float64
+				ResetsAt    int64
+				Status      string
+			}
+		} `json:"rate_limit_info"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		return
+	}
+	in := e.Info
+	overage := in.OverageStatus == "allowed" || in.OverageStatus == "allowed_warning" || in.IsUsingOverage
+	var blocked *Limit
+	if in.Status == "rejected" && !overage {
+		blocked = &Limit{Name: claudeLimitName(in.RateLimitType), UsedPercent: 100, ResetsAt: in.ResetsAt, Blocked: true}
+	}
+	p.mu.Lock()
+	p.blocked = blocked
+	p.mu.Unlock()
+	var limits []Limit
+	for _, key := range []string{"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"} {
+		w, ok := in.UnifiedWindows[key]
+		if !ok {
+			continue
+		}
+		limits = append(limits, Limit{Name: claudeLimitName(key), UsedPercent: w.Utilization * 100, ResetsAt: w.ResetsAt,
+			Blocked: w.Status == "rejected" && !overage})
+	}
+	if len(limits) > 0 {
+		p.ev.Usage(Usage{Limits: limits})
+	}
 }
 
 // steerDone records that Claude took in a steered message, or, if dropped,
@@ -619,9 +728,14 @@ type claudeEvent struct {
 			Input     json.RawMessage `json:"input"`
 		} `json:"content"`
 	} `json:"message"`
-	CommandUUID string            `json:"command_uuid"` // in command_lifecycle: a message's uuid
-	State       string            `json:"state"`        // in command_lifecycle: queued, started, completed, cancelled…
-	Tasks       []json.RawMessage `json:"tasks"`        // in background_tasks_changed
+	CommandUUID string `json:"command_uuid"` // in command_lifecycle: a message's uuid
+	State       string `json:"state"`        // in command_lifecycle: queued, started, completed, cancelled…
+	// In api_retry: Claude Code retries a request that failed.
+	Attempt     int               `json:"attempt"`
+	MaxRetries  int               `json:"max_retries"`
+	ErrorStatus int               `json:"error_status"`
+	ErrorName   string            `json:"error"`
+	Tasks       []json.RawMessage `json:"tasks"` // in background_tasks_changed
 	RequestID   string            `json:"request_id"`
 	Request     struct {
 		Subtype     string          `json:"subtype"`
@@ -690,6 +804,21 @@ func (p *claudeProcess) handle(line []byte) {
 			p.inTurn = true
 			p.mu.Unlock()
 			p.ev.Status("working", session)
+		case "api_retry":
+			// Said once, on the second attempt: a single retry is routine.
+			if e.Attempt == 2 {
+				why := cmp.Or(e.ErrorName, "an error")
+				switch e.ErrorStatus {
+				case 529:
+					why = "overloaded"
+				case 429:
+					why = "rate limited"
+				}
+				if e.ErrorStatus != 0 {
+					why = fmt.Sprintf("%s, %d", why, e.ErrorStatus)
+				}
+				p.ev.Notice("retry", fmt.Sprintf("Claude's API is failing (%s); Claude Code keeps retrying, up to %d times.", why, e.MaxRetries), 0)
+			}
 		case "background_tasks_changed":
 			p.mu.Lock()
 			p.tasks = len(e.Tasks)
@@ -732,6 +861,8 @@ func (p *claudeProcess) handle(line []byte) {
 				p.mu.Unlock()
 			}
 		}
+	case "rate_limit_event":
+		p.rateLimits(line)
 	case "command_lifecycle":
 		// What became of a message we sent: taken into a turn, or dropped.
 		switch e.State {
@@ -771,13 +902,18 @@ func (p *claudeProcess) handle(line []byte) {
 		p.mu.Lock()
 		interrupted := p.interrupt
 		p.interrupt = false
+		blocked := p.blocked
 		p.mu.Unlock()
 		switch {
 		case interrupted:
 			p.ev.Output("error", "Interrupted.")
+		case (e.IsError || e.Subtype != "success") && blocked != nil:
+			// A usage limit, not a fault: say until when.
+			p.ev.Notice("limit", fmt.Sprintf("Claude's %s usage limit is reached.", blocked.Name), blocked.ResetsAt)
 		case e.IsError || e.Subtype != "success":
 			p.ev.Output("error", cmp.Or(e.Result, strings.ReplaceAll(e.Subtype, "_", " ")))
 		}
+		go p.fetchContext()
 		p.mu.Lock()
 		p.inTurn = false
 		p.foreground = map[string]bool{}

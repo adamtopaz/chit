@@ -149,6 +149,7 @@ const ICONS = {
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
 };
 
@@ -883,7 +884,7 @@ function renderConversation(main) {
       : el("span", { class: `pill ${st}` }, st);
     header = topbar(
       [el("b", {}, a.name), pill],
-      `${m?.name ?? "?"} · ${a.dir}${model}`,
+      el("span", {}, m?.name ?? "?", contextTag(a), ` · ${a.dir}${model}`),
       st === "working" || st === "approval" ? iconButton("interrupt", "Interrupt", () => act(a, "interrupt")) : null,
       ["idle", "working", "approval", "background"].includes(st)
         ? iconButton("stop", "Stop", () => act(a, "stop"))
@@ -1115,6 +1116,58 @@ function emptyConversation() {
   return "No messages yet. Say hello: the agent starts when you send one.";
 }
 
+// ---------- usage ----------
+
+const thousands = (n) => Math.round(n).toLocaleString();
+
+// untilText says when t (Unix seconds) comes: "at 3:49 PM (in 1h 12m)", or
+// "on Dec 4 at 2:59 AM" if it's not today.
+function untilText(t) {
+  const d = new Date(t * 1000);
+  const mins = Math.ceil((d - Date.now()) / 60000);
+  if (mins <= 0) return "about now";
+  const day = d.toDateString() === new Date().toDateString() ? "" : `on ${d.toLocaleDateString([], { month: "short", day: "numeric" })} `;
+  const inText = mins < 60 ? `${mins}m` : mins < 48 * 60 ? `${Math.floor(mins / 60)}h${mins % 60 ? ` ${mins % 60}m` : ""}` : `${Math.round(mins / 1440)} days`;
+  return `${day}at ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} (in ${inText})`;
+}
+
+// contextTag shows how full the agent's context is, after its last turn.
+function contextTag(a) {
+  const c = a.usage?.context;
+  if (!c || !c.max) return null;
+  const pct = Math.round((c.used / c.max) * 100);
+  return el("span", { class: `ctx ${pct >= 80 ? "high" : ""}`, title: `${thousands(c.used)} of ${thousands(c.max)} tokens of context, after its last turn` }, ` · ${pct}% context`);
+}
+
+// limitRows show an account's usage limits, each as a bar.
+function limitRows(windows) {
+  return windows.map((w) => {
+    const pct = Math.round(w.used_percent);
+    return el("div", { class: `limit ${w.blocked || pct >= 100 ? "blocked" : pct >= 80 ? "high" : ""}` },
+      el("span", { class: "name" }, w.name),
+      el("span", { class: "bar" }, el("span", { style: `width:${Math.min(100, pct)}%` })),
+      el("span", { class: "pct" }, `${pct}%`),
+      el("span", { class: "sub" }, w.resets_at ? `resets ${untilText(w.resets_at)}` : ""));
+  });
+}
+
+// limitsCard shows a machine's usage limits for each runtime, from whichever
+// of its agents reported them last.
+function limitsCard(m) {
+  const byRuntime = new Map();
+  for (const a of S.agents.values()) {
+    const l = a.machine_id === m.id ? a.usage?.limits : null;
+    if (l?.windows?.length && (!byRuntime.has(a.runtime) || byRuntime.get(a.runtime).at < l.at)) byRuntime.set(a.runtime, l);
+  }
+  if (!byRuntime.size) return null;
+  const title = (rt) => (m.info?.runtimes ?? []).find((r) => r.name === rt)?.title ?? rt;
+  return el("div", { class: "card" },
+    el("h3", {}, "Usage limits"),
+    ...[...byRuntime].map(([rt, l]) => el("div", { class: "limits" },
+      el("div", { class: "limits-head" }, el("b", {}, title(rt)), el("span", { class: "sub" }, `as of ${ago(l.at)}`)),
+      ...limitRows(l.windows))));
+}
+
 // ---------- the conversation ----------
 
 const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -1231,6 +1284,13 @@ function activityRun(first) {
 const errorish = (body) => /\b(error|exited|failed|crashed|overloaded)\b/i.test(body);
 
 function eventEl(m, last) {
+  if (m.meta?.notice === "limit") {
+    // A usage limit: when it resets.
+    const until = m.meta.until;
+    return el("div", { class: "notice-card" }, icon("clock"),
+      el("div", { class: "t" }, m.body, until ? ` It resets ${untilText(until)}; send a message after that to go on.` : ""));
+  }
+  if (m.meta?.notice) return el("div", { class: "event" }, m.body);
   if (!errorish(m.body)) return el("div", { class: `event ${/denied|wasn't|ended/i.test(m.body) ? "warn" : ""}` }, m.body);
   // An error is a banner; the latest, while the agent is stopped by it,
   // offers to start it again.
@@ -1743,6 +1803,7 @@ function renderMachine(main) {
         agents.length
           ? el("div", { class: "rows" }, agents.sort((a, b) => a.name.localeCompare(b.name)).map((a) => agentRow(a, false)))
           : el("p", { class: "sub" }, m.online ? "None yet. Add one with New agent." : "None yet.")),
+      limitsCard(m),
       el("div", { class: "card" },
         el("h3", {}, "Machine"),
         el("dl", { class: "kv" },

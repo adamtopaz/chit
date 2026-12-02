@@ -82,6 +82,12 @@ its permission requests with a tap.
   - After you stop or interrupt an agent, messages for it are held until you
     send it a message, start it, or press Resume, instead of starting a turn
     at once.
+- **Usage.** Each agent's header shows how full its context is after its last
+  turn. A machine's page shows its accounts' usage limits (Claude Code's
+  5-hour and weekly windows, Codex's), as its agents last reported them,
+  and when each resets. When an agent hits a usage limit, its conversation
+  says so and when the limit resets, instead of showing an error; when its
+  provider's API keeps failing, it says Claude Code is retrying.
 - **Issues.** Agents (and you) file issues about chit itself: bugs, friction,
   things slow or missing. An issue has a title, a description, comments, and is
   open or closed (as completed, not planned, or a duplicate of another). Agents
