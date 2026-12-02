@@ -921,7 +921,7 @@ function renderConversation(main) {
     const modelName = a.model || a.settings?.model;
     const model = modelName ? ` · ${modelName}` : "";
     const pill = st === "approval"
-      ? el("button", { class: `pill ${st}`, title: "Show what it's waiting for", onclick: () => document.querySelector(".pending .card")?.scrollIntoView({ behavior: "smooth", block: "end" }) }, st)
+      ? el("button", { class: `pill ${st}`, title: "Show what it's waiting for", onclick: () => document.querySelector(".pending-approvals .card")?.scrollIntoView({ behavior: "smooth", block: "end" }) }, st)
       : el("span", { class: `pill ${st}` }, st);
     header = topbar(
       [el("b", {}, a.name), pill],
@@ -1910,13 +1910,13 @@ const elapsedText = (ms) => {
 // run or how it ended, and what it's doing.
 function taskRow(t) {
   const running = t.status === "running";
-  const mark = running ? el("span", { class: "dot working" }) : el("span", { class: `task-mark ${t.status}` }, t.status === "completed" ? "✓" : t.status === "failed" ? "✗" : "■");
+  const mark = running ? el("span", { class: "dot working" }) : el("span", { class: "task-mark" }, t.status === "completed" ? "✓" : t.status === "failed" ? "✗" : "■");
   const time = running
     ? el("span", { class: "elapsed sub", "data-started": t.started }, elapsedText(Date.now() - t.started))
     : el("span", { class: "sub" }, t.ended && t.started ? `${t.status} after ${elapsedText(t.ended - t.started)}` : t.status);
   const what = t.kind === "agent" ? (t.background ? "Subagent, in the background" : "Subagent") : t.kind === "shell" ? (t.background ? "Background command" : "Command") : "Task";
   const detail = running ? t.progress : t.summary;
-  return el("div", { class: `task ${t.status}`, title: [t.description, detail].filter(Boolean).join("\n\n") },
+  return el("div", { class: `task task-${t.status}`, title: [t.description, detail].filter(Boolean).join("\n\n") },
     mark,
     icon(t.kind === "agent" ? "agent" : "terminal"),
     el("div", { class: "task-body" },
@@ -1935,7 +1935,7 @@ function liveEl(a) {
     const all = done === live.todos.length;
     const box = el("details", { class: "todos", open: !all },
       el("summary", {}, el("b", {}, "Todo list"), el("span", { class: "sub" }, all ? `all ${done} done` : `${done} of ${live.todos.length} done`)),
-      el("ul", {}, live.todos.map((t) => el("li", { class: t.status },
+      el("ul", {}, live.todos.map((t) => el("li", { class: `todo-${t.status}` },
         el("span", { class: "todo-mark" }, t.status === "completed" ? "✓" : t.status === "in_progress" ? "◐" : "○"),
         el("span", {}, t.text)))));
     kids.push(box);
@@ -1972,10 +1972,10 @@ function renderMessages(keepScroll) {
   // The thread is rebuilt each time; the agent's pending approvals, under it,
   // are kept, so a note being typed into one survives.
   let thread = box.querySelector(":scope > .thread");
-  let pending = box.querySelector(":scope > .pending");
+  let pending = box.querySelector(":scope > .pending-approvals");
   if (!thread) {
     thread = el("div", { class: "thread" });
-    pending = el("div", { class: "pending" });
+    pending = el("div", { class: "pending-approvals" });
     box.replaceChildren(thread, pending);
   }
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
