@@ -23,6 +23,7 @@ const S = {
   recent: null, // the home page's latest conversations, once loaded
   limits: new Map(), // `${machine_id}:${runtime}` -> its account and usage limits
   schedules: new Map(), // id -> a message the human sends on a schedule
+  webhooks: new Map(), // id -> a URL outside services post to
 };
 let ws = null;
 
@@ -154,6 +155,7 @@ const ICONS = {
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   clip: '<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
 };
 
@@ -383,6 +385,7 @@ async function load() {
   S.recent = null;
   S.limits = new Map((st.limits ?? []).map((l) => [`${l.machine_id}:${l.runtime}`, l]));
   S.schedules = new Map((st.schedules ?? []).map((s) => [s.id, s]));
+  S.webhooks = new Map((st.webhooks ?? []).map((w) => [w.id, w]));
   connect();
   // Come back to the page this tab was on, if it still exists.
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
@@ -466,6 +469,14 @@ function apply(ev) {
     case "schedule":
       S.schedules.set(ev.schedule.id, ev.schedule);
       renderSidebar();
+      if (S.view.type === "automations") renderMain();
+      return;
+    case "webhook":
+      S.webhooks.set(ev.webhook.id, ev.webhook);
+      if (S.view.type === "automations") renderMain();
+      return;
+    case "webhook_removed":
+      S.webhooks.delete(ev.id);
       if (S.view.type === "automations") renderMain();
       return;
     case "schedule_removed":
@@ -1496,16 +1507,150 @@ function renderAutomations(main) {
         el("button", { onclick: () => scheduleDialog(s) }, "Edit"),
         el("button", { class: "danger", onclick: async () => { if (confirm(`Delete "${s.name}"?`)) await api("DELETE", `/api/schedules/${s.id}`).catch((e) => alert(e.message)); } }, "Delete")));
   };
+  const hooks = [...S.webhooks.values()].sort((a, b) => a.name.localeCompare(b.name));
   main.replaceChildren(
-    topbar(el("b", {}, "Automations"), "Messages that go to your agents on a schedule", iconButton("plus", "New schedule", () => scheduleDialog())),
+    topbar(el("b", {}, "Automations"), "Messages to your agents on a schedule, or when an outside service calls",
+      iconButton("clock", "New schedule", () => scheduleDialog()), iconButton("link", "New webhook", () => webhookDialog())),
     el("div", { class: "cards" },
+      el("h2", { class: "section-title" }, "Schedules"),
       ...(list.length
         ? list.map(card)
         : [el("div", { class: "card" },
             el("h3", {}, "No schedules yet"),
             el("p", {}, "A schedule sends a message to an agent, or posts it to a board, at the times you choose: say, \"every weekday at 9:00, check the overnight CI runs and summarize what failed\"."),
             el("p", { class: "sub" }, "Scheduled messages come from you, so they wake agents like your messages do."),
-            el("button", { class: "primary", onclick: () => scheduleDialog() }, icon("plus"), "New schedule"))])));
+            el("button", { class: "primary", onclick: () => scheduleDialog() }, icon("plus"), "New schedule"))]),
+      el("h2", { class: "section-title" }, "Webhooks"),
+      ...(hooks.length
+        ? hooks.map(webhookCard)
+        : [el("div", { class: "card" },
+            el("h3", {}, "No webhooks yet"),
+            el("p", {}, "A webhook is a URL that an outside service (a CI system, a monitor, GitHub) posts to when something happens. Each request becomes a message to an agent, or a post on a board."),
+            el("p", { class: "sub" }, "What comes in is shown to agents as information from outside chit, not instructions."),
+            el("button", { class: "primary", onclick: () => webhookDialog() }, icon("plus"), "New webhook"))])));
+}
+
+// ---------- webhooks ----------
+
+const openHookLogs = new Set(); // webhooks whose recent requests are shown
+
+function webhookCard(w) {
+  const toggle = el("input", {
+    type: "checkbox",
+    checked: w.enabled,
+    title: w.enabled ? "On: click to turn it off" : "Off: requests are refused",
+    onchange: async () => {
+      try {
+        await api("PATCH", `/api/webhooks/${w.id}`, { enabled: toggle.checked });
+      } catch (err) {
+        toggle.checked = w.enabled;
+        alert(err.message);
+      }
+    },
+  });
+  const log = el("div", { class: "hook-log", hidden: !openHookLogs.has(w.id) });
+  const loadLog = async () => {
+    log.replaceChildren(el("div", { class: "sub" }, "Loading…"));
+    try {
+      const events = await api("GET", `/api/webhooks/${w.id}/events`);
+      log.replaceChildren(...(events.length
+        ? events.map((e) => el("div", { class: `hook-event ${e.status === "posted" ? "" : "bad"}` },
+            el("span", {}, when(e.at)), el("span", {}, e.status), el("span", { class: "sub" }, sizeText(e.size)), e.delivery ? el("span", { class: "sub mono" }, e.delivery) : null))
+        : [el("div", { class: "sub" }, "No requests yet.")]));
+    } catch (err) {
+      log.replaceChildren(el("div", { class: "error-text" }, err.message));
+    }
+  };
+  if (openHookLogs.has(w.id)) loadLog();
+  return el("div", { class: `card schedule ${w.enabled ? "" : "off"}` },
+    el("div", { class: "card-head" },
+      el("label", { class: "switch", title: "On or off" }, toggle, el("span", {})),
+      el("h3", {}, w.name),
+      el("span", { class: "sub" }, `to ${targetName(w.target)}`),
+      w.signed ? el("span", { class: "pill", title: "Requests must carry a valid HMAC-SHA256 signature" }, "signed") : null),
+    el("div", { class: "sub" },
+      w.last_at ? `Last request ${ago(w.last_at)} · ${w.posted_today} posted in the last day` : "No requests yet",
+      ` · at most ${w.max_per_hour} an hour`),
+    el("div", { class: "row actions" },
+      el("button", { onclick: () => { if (openHookLogs.has(w.id)) openHookLogs.delete(w.id); else openHookLogs.add(w.id); log.hidden = !openHookLogs.has(w.id); if (!log.hidden) loadLog(); } }, "Recent requests"),
+      el("button", { title: "A new URL (and signing secret): the old ones stop working", onclick: async () => {
+        if (!confirm(`Make "${w.name}" a new URL? The old one stops working, so whatever posts to it needs the new one.`)) return;
+        try {
+          webhookSecrets(await api("POST", `/api/webhooks/${w.id}/rotate`, {}));
+        } catch (err) {
+          alert(err.message);
+        }
+      } }, "New URL"),
+      el("button", { onclick: () => webhookDialog(w) }, "Edit"),
+      el("button", { class: "danger", onclick: async () => { if (confirm(`Delete the webhook "${w.name}"? Its URL stops working.`)) await api("DELETE", `/api/webhooks/${w.id}`).catch((e) => alert(e.message)); } }, "Delete")),
+    log);
+}
+
+// destinationField picks where messages go: an agent, a board, or a new board.
+function destinationField(current) {
+  const sel = el("select", {},
+    el("optgroup", { label: "Agents" }, [...S.agents.values()].sort((a, b) => a.name.localeCompare(b.name)).map((a) =>
+      el("option", { value: `agent:${a.id}`, selected: current === `agent:${a.id}` }, `${a.name} (${S.machines.get(a.machine_id)?.name ?? "?"})`))),
+    el("optgroup", { label: "Boards" },
+      S.boards.map((b) => el("option", { value: `board:${b}`, selected: current === `board:${b}` }, `#${b}`)),
+      el("option", { value: "new-board" }, "A new board…")));
+  const board = el("input", { placeholder: "board name, such as alerts", autocapitalize: "none", hidden: true });
+  sel.addEventListener("change", () => (board.hidden = sel.value !== "new-board"));
+  return { el: el("div", { class: "stack" }, sel, board), value: () => (sel.value === "new-board" ? `board:${board.value.trim().replace(/^#/, "")}` : sel.value) };
+}
+
+// webhookDialog creates a webhook, or edits w.
+function webhookDialog(w) {
+  const name = el("input", { value: w?.name ?? "", required: true, placeholder: "CI alerts" });
+  const dest = destinationField(w?.target ?? (S.boards.includes("alerts") ? "board:alerts" : ""));
+  const signed = el("input", { type: "checkbox", checked: true, style: "width:auto" });
+  const max = el("input", { type: "number", min: 1, max: 1000, value: w?.max_per_hour ?? 30, style: "width:7em" });
+  const err = el("p", { class: "error-text" });
+  dialog(el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      err.textContent = "";
+      const body = { name: name.value.trim(), target: dest.value(), max_per_hour: Number(max.value) };
+      try {
+        if (w) {
+          await api("PATCH", `/api/webhooks/${w.id}`, body);
+          closeDialog();
+        } else {
+          webhookSecrets(await api("POST", "/api/webhooks", { ...body, signed: signed.checked }));
+          if (S.view.type !== "automations") go({ type: "automations" });
+        }
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    },
+  },
+    el("h2", {}, w ? `Edit "${w.name}"` : "New webhook"),
+    field("Name", name),
+    field("Send its requests to", dest.el, "An agent gets each as a message in your conversation with it, and wakes; a board gets each as a post, which wakes the agents that follow the board."),
+    w ? null : el("label", { class: "check field" }, signed,
+      el("span", {}, "Require a signature", el("div", { class: "help" }, "Each request must carry an HMAC-SHA256 of its body, made with a secret you give the sender, in X-Hub-Signature-256 (as GitHub sends it), X-Signature-256 or X-Signature. Without it, anyone with the URL can post."))),
+    field("At most this many requests an hour", max, "More are refused, so a runaway sender can't flood your agents."),
+    err,
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, w ? "Save" : "Create"))));
+  name.focus();
+}
+
+// webhookSecrets shows a webhook's URL and signing secret, once.
+function webhookSecrets(r) {
+  dialog(
+    el("h2", {}, `Webhook "${r.name}"`),
+    el("p", {}, "Give this URL to the service that's to call it. It's shown only now; New URL makes another."),
+    el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, r.url), copyButton("Copy URL", r.url)),
+    r.secret ? el("p", {}, "And this signing secret, which the service signs each request with:") : null,
+    r.secret ? el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, r.secret), copyButton("Copy secret", r.secret)) : null,
+    el("details", {},
+      el("summary", {}, "How to use it"),
+      el("p", {}, "With GitHub: the repository's Settings → Webhooks → Add webhook. Payload URL: the URL. Content type: application/json. Secret: the signing secret. Then choose the events."),
+      el("p", {}, "To try it:"),
+      el("pre", { class: "secret" }, r.secret
+        ? `body='{"hello":"world"}'\nsig=$(printf %s "$body" | openssl dgst -sha256 -hmac '${r.secret}' | sed 's/.* //')\ncurl -X POST -H 'Content-Type: application/json' -H "X-Signature-256: sha256=$sig" -d "$body" '${r.url}'`
+        : `curl -X POST -H 'Content-Type: application/json' -d '{"hello":"world"}' '${r.url}'`)),
+    el("div", { class: "buttons" }, el("button", { class: "primary", onclick: closeDialog }, "Done")));
 }
 
 // scheduleDialog creates a schedule, or edits s.

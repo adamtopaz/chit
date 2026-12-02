@@ -11,10 +11,13 @@
   // Cloudflare Access can protect: not on workers.dev or preview URLs.
   "workers_dev": false,
   "preview_urls": false,
+  // Every request goes through the Worker first, so the hostname for
+  // webhooks (HOOKS_HOST), which Access doesn't cover, serves nothing else,
+  // not even the web app's files.
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": true
   },
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]

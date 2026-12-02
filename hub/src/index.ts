@@ -18,15 +18,22 @@ export interface Env {
   CHIT_ACCESS_CLIENT_SECRET?: string;
   CHIT_FLAKE?: string; // the flake that join commands run; defaults to github:adamtopaz/chit
   HUMAN_NAME?: string; // what agents call the human; defaults to "human"
+  // A hostname for webhooks, not behind Access, which serves only webhook
+  // URLs, such as hooks.example.com.
+  HOOKS_HOST?: string;
   MAX_AGENT_TURNS_PER_HOUR?: string; // loop guard; defaults to 30
 }
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
-    if (url.pathname.startsWith("/api/")) {
-      return env.HUB.get(env.HUB.idFromName("hub")).fetch(req);
+    const hub = () => env.HUB.get(env.HUB.idFromName("hub")).fetch(req);
+    // The hostname for webhooks serves their URLs, and nothing else.
+    if (env.HOOKS_HOST) {
+      if (url.hostname === env.HOOKS_HOST) return url.pathname.startsWith("/hook/") ? hub() : new Response("Not found", { status: 404 });
+      if (url.pathname.startsWith("/hook/")) return new Response("Not found", { status: 404 });
     }
+    if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/hook/")) return hub();
     return env.ASSETS.fetch(req);
   },
 } satisfies ExportedHandler<Env>;

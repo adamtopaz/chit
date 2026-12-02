@@ -16,6 +16,8 @@
   }
 }
 * { box-sizing: border-box; }
+/* hidden means hidden, whatever display a class gives the element. */
+[hidden] { display: none !important; }
 /* The page itself never scrolls: the layout fills the visible viewport, and
    only its panes scroll. app.js keeps --vv-height and --vv-top in step with
    the visual viewport, so an on-screen keyboard doesn't push the header away. */
@@ -183,6 +185,13 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .card.schedule .card-head .sub { flex: 1; }
 .card.schedule.off { opacity: .65; }
 .pill.by-agent { color: var(--accent); border-color: currentColor; }
+.cards > .section-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 8px auto -4px; }
+.cards > .section-title:first-child { margin-top: 0; }
+.hook-log { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.hook-event { display: flex; gap: 10px; flex-wrap: wrap; }
+.hook-event.bad span:nth-child(2) { color: var(--error); }
+.mono { font-family: var(--mono); font-size: 11px; }
+pre.secret { white-space: pre-wrap; margin: 0; }
 .card.schedule .when { margin: 2px 0; }
 .sched-body { margin: 8px 0; padding: 8px 12px; border-left: 3px solid var(--line); color: var(--muted); max-height: 9em; overflow: hidden; }
 .card.schedule .actions { margin-top: 4px; }
