@@ -620,18 +620,59 @@ func (p *codexProcess) rateLimits(raw json.RawMessage) {
 		p.limits[1] = s.Secondary
 	}
 	p.reached = s.RateLimitReachedType != nil && *s.RateLimitReachedType != ""
-	var limits []Limit
-	for _, w := range p.limits {
-		if w == nil {
-			continue
-		}
-		limits = append(limits, Limit{Name: codexWindowName(w.WindowDurationMins), UsedPercent: w.UsedPercent, ResetsAt: w.ResetsAt,
-			Blocked: p.reached && w.UsedPercent >= 100})
-	}
+	limits := codexLimits(p.limits, p.reached)
 	p.mu.Unlock()
 	if len(limits) > 0 {
 		p.ev.Usage(Usage{Limits: limits})
 	}
+}
+
+// codexLimits describes Codex's windows as limits.
+func codexLimits(windows [2]*codexWindow, reached bool) []Limit {
+	var limits []Limit
+	for _, w := range windows {
+		if w == nil {
+			continue
+		}
+		limits = append(limits, Limit{Name: codexWindowName(w.WindowDurationMins), UsedPercent: w.UsedPercent, ResetsAt: w.ResetsAt,
+			Blocked: reached && w.UsedPercent >= 100})
+	}
+	return limits
+}
+
+// ProbeLimits finds the account Codex is signed in to on this machine, and
+// its usage limits, from a short-lived app-server, starting no turn.
+func (codexRuntime) ProbeLimits(ctx context.Context) (AccountLimits, error) {
+	out := AccountLimits{Runtime: "codex"}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	c, err := startCodexClient(ctx, "")
+	if err != nil {
+		return out, err
+	}
+	defer c.close()
+	var acct struct {
+		Account struct {
+			Email    string
+			PlanType string
+		}
+	}
+	if err := c.call(ctx, "account/read", map[string]any{}, &acct); err != nil {
+		return out, err
+	}
+	out.Account, out.Plan = acct.Account.Email, acct.Account.PlanType
+	var r struct {
+		RateLimits struct {
+			Primary, Secondary   *codexWindow
+			RateLimitReachedType *string
+		}
+	}
+	if err := c.call(ctx, "account/rateLimits/read", map[string]any{}, &r); err != nil {
+		return out, err
+	}
+	reached := r.RateLimits.RateLimitReachedType != nil && *r.RateLimits.RateLimitReachedType != ""
+	out.Limits = codexLimits([2]*codexWindow{r.RateLimits.Primary, r.RateLimits.Secondary}, reached)
+	return out, nil
 }
 
 func codexWindowName(mins int64) string {

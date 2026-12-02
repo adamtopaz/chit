@@ -21,6 +21,7 @@ const S = {
   drafts: new Map(),
   replyTo: null,
   recent: null, // the home page's latest conversations, once loaded
+  limits: new Map(), // `${machine_id}:${runtime}` -> its account and usage limits
 };
 let ws = null;
 
@@ -377,6 +378,7 @@ async function load() {
   S.openIssues = st.open_issues ?? 0;
   S.hub = { version: st.version ?? "", protocol: st.protocol ?? 1 };
   S.recent = null;
+  S.limits = new Map((st.limits ?? []).map((l) => [`${l.machine_id}:${l.runtime}`, l]));
   connect();
   // Come back to the page this tab was on, if it still exists.
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
@@ -387,6 +389,7 @@ async function load() {
     dm: (v) => S.agentDms.some((d) => d.conv === v.id),
     approvals: () => true,
     issues: () => true,
+    usage: () => true,
     issue: () => true,
   };
   if (saved && exists[saved.type]?.(saved)) S.view = saved;
@@ -455,6 +458,10 @@ function apply(ev) {
     case "machine":
       S.machines.set(ev.machine.id, ev.machine);
       break;
+    case "limits":
+      S.limits.set(`${ev.limits.machine_id}:${ev.limits.runtime}`, ev.limits);
+      if (S.view.type === "usage" || S.view.type === "machine") renderMain();
+      return;
     case "message_removed": {
       const list = S.messages.get(ev.conv);
       if (list) S.messages.set(ev.conv, list.filter((m) => m.id !== ev.id));
@@ -648,6 +655,8 @@ function renderSidebar() {
     kids.push(item("attention", v.type === "approvals", () => go({ type: "approvals" }), el("span", { class: "dot approval" }), el("span", { class: "name" }, "Waiting for approval"), el("span", { class: "badge" }, S.approvals.size)));
   }
 
+  kids.push(item("", v.type === "usage", () => go({ type: "usage" }), el("span", { class: "name" }, "Usage"), usageHint()));
+
   kids.push(item("", v.type === "issues" || v.type === "issue", () => go({ type: "issues" }),
     el("span", { class: "name" }, "Issues"), S.openIssues ? el("span", { class: "sub" }, `${S.openIssues} open`) : null));
 
@@ -740,6 +749,7 @@ function renderMain() {
   if (v.type === "board" || v.type === "dm") return renderConversation(main);
   if (v.type === "approvals") return renderApprovals(main);
   if (v.type === "issues") return renderIssues(main);
+  if (v.type === "usage") return renderUsage(main);
   if (v.type === "issue") return renderIssue(main);
   if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
   renderHome(main);
@@ -1153,19 +1163,89 @@ function limitRows(windows) {
 
 // limitsCard shows a machine's usage limits for each runtime, from whichever
 // of its agents reported them last.
+const RUNTIME_TITLES = { claude: "Claude Code", codex: "Codex" };
+const runtimeTitle = (rt) => RUNTIME_TITLES[rt] ?? rt;
+
+// limitsCard shows a machine's accounts' usage limits, for each runtime.
 function limitsCard(m) {
-  const byRuntime = new Map();
-  for (const a of S.agents.values()) {
-    const l = a.machine_id === m.id ? a.usage?.limits : null;
-    if (l?.windows?.length && (!byRuntime.has(a.runtime) || byRuntime.get(a.runtime).at < l.at)) byRuntime.set(a.runtime, l);
-  }
-  if (!byRuntime.size) return null;
-  const title = (rt) => (m.info?.runtimes ?? []).find((r) => r.name === rt)?.title ?? rt;
+  const rows = [...S.limits.values()].filter((l) => l.machine_id === m.id && l.windows.length);
+  if (!rows.length) return null;
   return el("div", { class: "card" },
-    el("h3", {}, "Usage limits"),
-    ...[...byRuntime].map(([rt, l]) => el("div", { class: "limits" },
-      el("div", { class: "limits-head" }, el("b", {}, title(rt)), el("span", { class: "sub" }, `as of ${ago(l.at)}`)),
+    el("div", { class: "card-head" }, el("h3", {}, "Usage limits"), el("button", { class: "link", onclick: () => go({ type: "usage" }) }, "All accounts")),
+    ...rows.map((l) => el("div", { class: "limits" },
+      el("div", { class: "limits-head" }, el("b", {}, runtimeTitle(l.runtime)), el("span", { class: "sub" }, [l.account, `as of ${ago(l.at)}`].filter(Boolean).join(" · "))),
       ...limitRows(l.windows))));
+}
+
+// accounts groups what the machines report by account: one account used on
+// several machines is one entry, with the latest report of its limits.
+function accounts() {
+  const groups = new Map();
+  for (const l of S.limits.values()) {
+    if (!S.machines.has(l.machine_id)) continue;
+    const key = `${l.runtime}:${l.account || `machine ${l.machine_id}`}`;
+    const g = groups.get(key) ?? { runtime: l.runtime, account: l.account, plan: l.plan, machines: [], latest: null };
+    g.machines.push(S.machines.get(l.machine_id).name);
+    if (!g.latest || l.at > g.latest.at) g.latest = l;
+    g.plan ||= l.plan;
+    groups.set(key, g);
+  }
+  return [...groups.values()].sort((a, b) => a.runtime.localeCompare(b.runtime) || String(a.account).localeCompare(String(b.account)));
+}
+
+// usageHint is the sidebar's note on the most-used limit, when one is high.
+function usageHint() {
+  let top = 0;
+  for (const g of accounts()) for (const w of g.latest.windows) top = Math.max(top, w.blocked ? 100 : w.used_percent);
+  return top >= 80 ? el("span", { class: `sub ${top >= 100 ? "warn" : ""}`, title: "The most-used usage limit across your accounts" }, `${Math.round(top)}%`) : null;
+}
+
+let refreshing = 0;
+
+function renderUsage(main) {
+  delete main.dataset.page;
+  const refresh = el("button", {
+    title: "Ask every machine to look up its accounts' limits again",
+    disabled: Date.now() - refreshing < 8000,
+    onclick: async () => {
+      refreshing = Date.now();
+      renderMain();
+      try {
+        await api("POST", "/api/limits/refresh");
+      } catch (err) {
+        alert(err.message);
+      }
+      setTimeout(() => S.view.type === "usage" && renderMain(), 8100);
+    },
+  }, Date.now() - refreshing < 8000 ? "Refreshing…" : "Refresh");
+  const cards = accounts().map((g) =>
+    el("div", { class: "card" },
+      el("div", { class: "card-head" },
+        el("h3", {}, runtimeTitle(g.runtime)),
+        g.plan ? el("span", { class: "pill" }, g.plan) : null),
+      el("div", { class: "sub acct" }, [g.account || "Account not known yet", `on ${g.machines.sort().join(", ")}`, `as of ${ago(g.latest.at)}`].join(" · ")),
+      g.latest.windows.length
+        ? el("div", { class: "limits" }, ...limitRows(g.latest.windows))
+        : el("p", { class: "sub" }, "No limits reported (an API key, say, has none).")));
+  // Each agent's context, fullest first.
+  const ctx = [...S.agents.values()]
+    .filter((a) => a.usage?.context?.max)
+    .map((a) => ({ a, pct: Math.round((a.usage.context.used / a.usage.context.max) * 100) }))
+    .sort((x, y) => y.pct - x.pct);
+  if (ctx.length) {
+    cards.push(el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Context"), el("span", { class: "sub" }, "after each agent's last turn")),
+      el("div", { class: "limits" }, ...ctx.map(({ a, pct }) =>
+        el("div", { class: `limit link-row ${pct >= 80 ? "high" : ""}`, onclick: () => go({ type: "agent", id: a.id }) },
+          el("span", { class: "name" }, a.name),
+          el("span", { class: "bar" }, el("span", { style: `width:${Math.min(100, pct)}%` })),
+          el("span", { class: "pct" }, `${pct}%`),
+          el("span", { class: "sub" }, `${thousands(a.usage.context.used)} of ${thousands(a.usage.context.max)} tokens`))))));
+  }
+  main.replaceChildren(
+    topbar(el("b", {}, "Usage"), "Your accounts' usage limits, and how full each agent's context is", refresh),
+    el("div", { class: "cards" },
+      ...(cards.length ? cards : [el("div", { class: "empty" }, "Nothing reported yet. Machines report their accounts' limits when chit host 2.0.5 or later connects, and agents their context after each turn.")])));
 }
 
 // ---------- the conversation ----------

@@ -93,7 +93,7 @@ func fakeClaude() {
 				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{"model": fakeModel}}})
 			case "initialize":
 				effort := []string{"low", "high"}
-				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{"models": []any{
+				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": map[string]any{"account": map[string]any{"email": "ada@example.com", "subscriptionType": "Claude Max"}, "models": []any{
 					map[string]any{"value": "default", "resolvedModel": "claude-fake-2-0", "supportedEffortLevels": effort},
 					map[string]any{"value": "fake", "resolvedModel": "claude-fake-2-0", "supportedEffortLevels": effort},
 					map[string]any{"value": "claude-fake-1-0", "resolvedModel": "claude-fake-1-0", "supportedEffortLevels": []string{"max"}},
@@ -636,5 +636,19 @@ func TestClaudeUsage(t *testing.T) {
 	}
 	if got := ev.waitFor(t, "output text"); got != "output text made it" {
 		t.Errorf("after retries = %s", got)
+	}
+}
+
+// The account Claude Code is signed in to, and its limits, are found without
+// an agent.
+func TestClaudeProbeLimits(t *testing.T) {
+	useFakeClaude(t)
+	l, err := claudeRuntime{}.ProbeLimits(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(l)
+	if string(b) != `{"runtime":"claude","account":"ada@example.com","plan":"Claude Max","limits":[{"name":"5-hour","used_percent":18,"resets_at":1796233799},{"name":"Weekly","used_percent":40.5,"resets_at":1796353199}]}` {
+		t.Errorf("probe = %s", b)
 	}
 }

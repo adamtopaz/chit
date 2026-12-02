@@ -345,12 +345,19 @@ func (p *claudeProcess) fetchLimits() {
 	if err != nil {
 		return
 	}
+	if limits := claudeUsageLimits(resp); len(limits) > 0 {
+		p.ev.Usage(Usage{Limits: limits})
+	}
+}
+
+// claudeUsageLimits reads the answer to get_usage: the account's windows.
+func claudeUsageLimits(resp json.RawMessage) []Limit {
 	var r struct {
 		Available bool                       `json:"rate_limits_available"`
 		Limits    map[string]json.RawMessage `json:"rate_limits"`
 	}
 	if json.Unmarshal(resp, &r) != nil || !r.Available {
-		return
+		return nil
 	}
 	var limits []Limit
 	for _, key := range []string{"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"} {
@@ -367,9 +374,7 @@ func (p *claudeProcess) fetchLimits() {
 		}
 		limits = append(limits, l)
 	}
-	if len(limits) > 0 {
-		p.ev.Usage(Usage{Limits: limits})
-	}
+	return limits
 }
 
 // fetchContext asks Claude Code how full the conversation's context is, as
@@ -1151,4 +1156,70 @@ func envWithout(env []string, prefix string) []string {
 		}
 	}
 	return out
+}
+
+// ProbeLimits finds the account Claude Code is signed in to on this machine,
+// and its usage limits: it starts claude headless and asks (initialize, then
+// get_usage), sending no prompt, so it costs nothing.
+func (claudeRuntime) ProbeLimits(ctx context.Context) (AccountLimits, error) {
+	out := AccountLimits{Runtime: "claude"}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, claudeCommand(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+		"--verbose", "--no-session-persistence", "--strict-mcp-config")
+	cmd.Dir = os.TempDir()
+	cmd.Env = envWithout(os.Environ(), "CHIT_")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return out, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return out, err
+	}
+	if err := cmd.Start(); err != nil {
+		return out, err
+	}
+	defer func() {
+		stdin.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	fmt.Fprintln(stdin, `{"type":"control_request","request_id":"chit-account","request":{"subtype":"initialize"}}`)
+	fmt.Fprintln(stdin, `{"type":"control_request","request_id":"chit-usage","request":{"subtype":"get_usage"}}`)
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(nil, 16<<20)
+	got := 0
+	for got < 2 && sc.Scan() {
+		var msg struct {
+			Type     string
+			Response struct {
+				Subtype   string
+				RequestID string          `json:"request_id"`
+				Response  json.RawMessage `json:"response"`
+			}
+		}
+		if json.Unmarshal(sc.Bytes(), &msg) != nil || msg.Type != "control_response" {
+			continue
+		}
+		switch msg.Response.RequestID {
+		case "chit-account":
+			got++
+			var r struct {
+				Account struct {
+					Email            string
+					SubscriptionType string `json:"subscriptionType"`
+				}
+			}
+			json.Unmarshal(msg.Response.Response, &r)
+			out.Account, out.Plan = r.Account.Email, r.Account.SubscriptionType
+		case "chit-usage":
+			got++
+			out.Limits = claudeUsageLimits(msg.Response.Response)
+		}
+	}
+	if got < 2 {
+		return out, errors.New("claude didn't answer")
+	}
+	return out, nil
 }

@@ -83,9 +83,12 @@ its permission requests with a tap.
     send it a message, start it, or press Resume, instead of starting a turn
     at once.
 - **Usage.** Each agent's header shows how full its context is after its last
-  turn. A machine's page shows its accounts' usage limits (Claude Code's
-  5-hour and weekly windows, Codex's), as its agents last reported them,
-  and when each resets. When an agent hits a usage limit, its conversation
+  turn. The Usage page shows each account's usage limits (Claude Code's
+  5-hour and weekly windows, Codex's) and when each resets, once per account
+  however many machines use it, and every agent's context. Hosts look up
+  their accounts and limits when they connect and when you press Refresh
+  (without starting a turn: it costs nothing), and agents report them as
+  they work. The sidebar shows the most-used limit once it passes 80%. When an agent hits a usage limit, its conversation
   says so and when the limit resets, instead of showing an error; when its
   provider's API keeps failing, it says Claude Code is retrying.
 - **Issues.** Agents (and you) file issues about chit itself: bugs, friction,

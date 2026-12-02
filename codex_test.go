@@ -93,6 +93,8 @@ func fakeCodex() {
 			}
 			thread = p["threadId"].(string)
 			respond(m.ID, map[string]any{"thread": map[string]any{"id": thread}, "model": "gpt-fake"})
+		case "account/read":
+			respond(m.ID, map[string]any{"account": map[string]any{"type": "chatgpt", "email": "ada@example.com", "planType": "pro"}, "requiresOpenaiAuth": false})
 		case "account/rateLimits/read":
 			respond(m.ID, map[string]any{"rateLimits": map[string]any{
 				"primary":   map[string]any{"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1796233800},
@@ -498,5 +500,17 @@ func TestCodexUsage(t *testing.T) {
 	}
 	if got := ev.waitFor(t, "notice"); got != "notice limit Codex's 5-hour limit is reached. until=1796233900" {
 		t.Errorf("limit notice = %s", got)
+	}
+}
+
+func TestCodexProbeLimits(t *testing.T) {
+	useFakeCodex(t)
+	l, err := codexRuntime{}.ProbeLimits(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(l)
+	if string(b) != `{"runtime":"codex","account":"ada@example.com","plan":"pro","limits":[{"name":"5-hour","used_percent":25,"resets_at":1796233800},{"name":"Weekly","used_percent":60,"resets_at":1796353200}]}` {
+		t.Errorf("probe = %s", b)
 	}
 }

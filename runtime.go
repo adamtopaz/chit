@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -95,6 +96,21 @@ type Events interface {
 	// reached (until when, in Unix seconds), or the provider's API failing
 	// for a while ("limit" or "retry").
 	Notice(kind, text string, until int64)
+}
+
+// AccountLimits is the account a runtime is signed in to on this machine, and
+// its usage limits.
+type AccountLimits struct {
+	Runtime string  `json:"runtime"`
+	Account string  `json:"account,omitempty"` // its email
+	Plan    string  `json:"plan,omitempty"`
+	Limits  []Limit `json:"limits"`
+}
+
+// A LimitsProber is a Runtime that can look up its account's usage limits
+// without an agent running.
+type LimitsProber interface {
+	ProbeLimits(ctx context.Context) (AccountLimits, error)
 }
 
 // Usage is what an agent reports of its context and its account's limits.

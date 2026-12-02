@@ -159,8 +159,9 @@ type host struct {
 	chit  string // this executable, which agents run as their MCP server
 	out   chan []byte
 
-	mu     sync.Mutex
-	agents map[string]*agent
+	mu           sync.Mutex
+	agents       map[string]*agent
+	limitsProbed time.Time // when probeLimits last ran
 }
 
 func newHost(cfg hostConfig) (*host, error) {
@@ -281,6 +282,7 @@ func (h *host) connect(ctx context.Context) error {
 		return err
 	}
 	log.Printf("connected to %s (chit %s)", cfg.Hub, versionString())
+	go h.probeLimits()
 	werr := make(chan error, 1)
 	go func() {
 		ping := time.NewTicker(25 * time.Second)
@@ -441,6 +443,8 @@ func (h *host) handle(m hubMessage) {
 				a.answer(m.ID, Answer{Allow: m.Allow, Note: m.Note, Session: m.Session, Answers: m.Answers, Mode: m.Mode})
 			})
 		}
+	case "refresh_limits":
+		go h.probeLimits()
 	case "rpc":
 		go func() {
 			result, err := h.rpc(m.Method, m.Params)
@@ -1024,4 +1028,34 @@ func mcpConfigPath(agentID string) string {
 		dir = filepath.Join(os.TempDir(), fmt.Sprintf("chit-%d", os.Getuid()))
 	}
 	return filepath.Join(dir, "chit", "mcp-"+agentID+".json")
+}
+
+// probeLimits reports to the hub, for each runtime installed here, the
+// account it's signed in to and its usage limits. Asked again within a
+// minute, it does nothing: the answer would be the same.
+func (h *host) probeLimits() {
+	h.mu.Lock()
+	if time.Since(h.limitsProbed) < time.Minute {
+		h.mu.Unlock()
+		return
+	}
+	h.limitsProbed = time.Now()
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, rt := range runtimes {
+		p, ok := rt.(LimitsProber)
+		if !ok || rt.Version() == "" {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l, err := p.ProbeLimits(context.Background())
+			if err != nil || (l.Account == "" && len(l.Limits) == 0) {
+				return
+			}
+			h.send(map[string]any{"type": "limits", "runtime": l.Runtime, "account": l.Account, "plan": l.Plan, "limits": l.Limits})
+		}()
+	}
+	wg.Wait()
 }

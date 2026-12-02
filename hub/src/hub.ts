@@ -92,6 +92,17 @@ CREATE TABLE IF NOT EXISTS issue_events (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issue_events_issue ON issue_events (issue, id);
+-- The account each runtime is signed in to on each machine, and its usage
+-- limits, as its host or agents last reported them.
+CREATE TABLE IF NOT EXISTS limits (
+  machine_id TEXT NOT NULL,
+  runtime TEXT NOT NULL,
+  account TEXT,
+  plan TEXT,
+  windows TEXT NOT NULL,                 -- JSON: [{name, used_percent, resets_at, blocked}]
+  at INTEGER NOT NULL,
+  PRIMARY KEY (machine_id, runtime)
+);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -660,6 +671,7 @@ export class Hub extends DurableObject<Env> {
       version: release.version,
       protocol: release.protocol,
       machines: this.rows(`SELECT * FROM machines ORDER BY name`).map((m) => this.machineView(m)),
+      limits: this.rows(`SELECT * FROM limits`).map((l) => this.limitsView(l)),
       agents: this.rows<AgentRow>(`SELECT * FROM agents ORDER BY name`).map((a) => this.agentView(a)),
       boards: this.rows(`SELECT name FROM boards ORDER BY name`).map((b) => b.name),
       open_issues: this.openIssues(),
@@ -670,6 +682,45 @@ export class Hub extends DurableObject<Env> {
         this.approvalView(a),
       ),
     };
+  }
+
+  private limitsView(l: Row) {
+    return {
+      machine_id: l.machine_id,
+      runtime: l.runtime,
+      account: l.account,
+      plan: l.plan,
+      windows: JSON.parse(l.windows as string),
+      at: l.at,
+    };
+  }
+
+  // setLimits records a runtime's usage limits on a machine, and the account,
+  // if known (an agent's reports don't say; the host's do).
+  private setLimits(machine: string, runtime: string, windows: unknown[], account?: unknown, plan?: unknown) {
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const clean = windows.slice(0, 8).map((w) => {
+      const x = (w ?? {}) as Record<string, unknown>;
+      return {
+        name: String(x.name ?? "").slice(0, 40),
+        used_percent: Math.max(0, Math.min(100, num(x.used_percent))),
+        resets_at: num(x.resets_at) || null,
+        blocked: x.blocked === true,
+      };
+    });
+    const old = this.row(`SELECT * FROM limits WHERE machine_id = ? AND runtime = ?`, machine, runtime);
+    const str = (v: unknown, fallback: unknown) => (typeof v === "string" && v ? v.slice(0, 200) : ((fallback as string) ?? null));
+    this.sql.exec(
+      `INSERT OR REPLACE INTO limits (machine_id, runtime, account, plan, windows, at) VALUES (?, ?, ?, ?, ?, ?)`,
+      machine,
+      runtime.slice(0, 32),
+      str(account, old?.account),
+      str(plan, old?.plan),
+      JSON.stringify(clean),
+      Date.now(),
+    );
+    const row = this.row(`SELECT * FROM limits WHERE machine_id = ? AND runtime = ?`, machine, runtime)!;
+    this.broadcast({ type: "limits", limits: this.limitsView(row) });
   }
 
   private approvalView(a: Row) {
@@ -1189,6 +1240,7 @@ export class Hub extends DurableObject<Env> {
       const id = m[1];
       for (const a of this.rows<AgentRow>(`SELECT * FROM agents WHERE machine_id = ?`, id)) this.deleteAgent(a);
       this.sql.exec(`DELETE FROM machines WHERE id = ?`, id);
+      this.sql.exec(`DELETE FROM limits WHERE machine_id = ?`, id);
       for (const ws of this.ctx.getWebSockets(`host:${id}`)) ws.close(4001, "machine removed");
       this.broadcast({ type: "machine_removed", id });
       return json({ ok: true });
@@ -1287,6 +1339,12 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true });
     }
 
+    if (path === "/api/limits/refresh" && method === "POST") {
+      // Hosts look up their accounts' limits again, and report them.
+      let asked = 0;
+      for (const mc of this.rows(`SELECT id FROM machines`)) if (this.toHost(mc.id as string, { type: "refresh_limits" })) asked++;
+      return json({ asked });
+    }
     if ((m = path.match(/^\/api\/agents\/([^/]+)\/queue\/(\d+)$/)) && method === "POST") {
       // A message of the human's that waits for the agent's next turn: send it
       // now (into the turn under way, if any), or take it back.
@@ -1778,19 +1836,16 @@ export class Hub extends DurableObject<Env> {
         const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
         const ctx = msg.context as { used?: unknown; max?: unknown } | undefined;
         if (ctx && num(ctx.max) > 0) usage.context = { used: num(ctx.used), max: num(ctx.max), at: now };
-        if (Array.isArray(msg.limits)) {
-          usage.limits = {
-            at: now,
-            windows: msg.limits.slice(0, 8).map((w: Record<string, unknown>) => ({
-              name: String(w.name ?? "").slice(0, 40),
-              used_percent: Math.max(0, Math.min(100, num(w.used_percent))),
-              resets_at: num(w.resets_at) || null,
-              blocked: w.blocked === true,
-            })),
-          };
-        }
+        if (Array.isArray(msg.limits)) this.setLimits(machine, a.runtime, msg.limits);
+        delete usage.limits;
         this.sql.exec(`UPDATE agents SET usage = ? WHERE id = ?`, JSON.stringify(usage), a.id);
         this.broadcastAgent(a.id);
+        return;
+      }
+      case "limits": {
+        // The account a runtime is signed in to here, and its limits.
+        if (typeof msg.runtime !== "string" || !Array.isArray(msg.limits)) return;
+        this.setLimits(machine, msg.runtime, msg.limits, msg.account, msg.plan);
         return;
       }
       case "undelivered": {
