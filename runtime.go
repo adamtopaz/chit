@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -84,7 +85,13 @@ type Events interface {
 	// Model reports the model the agent runs, by its full name, such as
 	// claude-opus-5-5, which settings may name by an alias, such as opus.
 	Model(name string)
+	// Undelivered reports a message given to Steer that the agent didn't take
+	// in after all: its turn was interrupted first. It's to wait for the next.
+	Undelivered(tag string)
 }
+
+// errNoTurn is Steer's answer when there's no turn to steer.
+var errNoTurn = errors.New("no turn under way")
 
 // ApprovalRequest is something an agent waits for the human to decide.
 type ApprovalRequest struct {
@@ -127,9 +134,12 @@ type Answer struct {
 
 // A Process is a running agent.
 type Process interface {
-	Send(text string) error  // a user message; the runtime queues it during a turn
-	Steer(text string) error // a user message for the turn under way, if there is one
-	Interrupt() error        // ends the current turn
+	Send(text string) error // a user message; the runtime queues it during a turn
+	// Steer gives a user message to the turn under way, or fails with
+	// errNoTurn. If the turn ends without taking it in, the runtime reports
+	// Undelivered(tag).
+	Steer(text, tag string) error
+	Interrupt() error // ends the current turn
 	SetLive(key, value string) error
 	Answer(approvalID string, a Answer) error
 	Stop()                 // ends the process, waiting a little for it to finish

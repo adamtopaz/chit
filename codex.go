@@ -580,24 +580,20 @@ func (p *codexProcess) SetLive(key, value string) error {
 	return fmt.Errorf("%s can't change while codex runs", key)
 }
 
-// Steer adds a message to the turn under way, or starts a turn if there's
-// none.
-func (p *codexProcess) Steer(text string) error {
+// Steer adds a message to the turn under way. If there's none, or it ended
+// as the message arrived, Codex refuses it, and the message waits for the
+// next turn.
+func (p *codexProcess) Steer(text, tag string) error {
 	p.mu.Lock()
 	turn := p.turn
 	p.mu.Unlock()
 	if turn == "" {
-		return p.Send(text)
+		return errNoTurn
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err := p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
+	return p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
 		"input": []any{map[string]any{"type": "text", "text": text}}}, nil)
-	if err != nil {
-		// The turn may have just ended: the message starts the next one.
-		return p.Send(text)
-	}
-	return nil
 }
 
 func (p *codexProcess) Answer(id string, a Answer) error {

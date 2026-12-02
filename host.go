@@ -361,6 +361,7 @@ type hubMessage struct {
 	Answers map[string][]string `json:"answers"`
 	Mode    string              `json:"mode"`
 	Steer   bool                `json:"steer"` // in deliver: into the turn under way
+	Tag     string              `json:"tag"`   // in deliver: to report it undelivered by
 	Method  string              `json:"method"`
 	Params  json.RawMessage     `json:"params"`
 	Hub     struct {
@@ -428,7 +429,7 @@ func (h *host) handle(m hubMessage) {
 		}
 	case "deliver":
 		if a := h.agent(id); a != nil {
-			a.do(func() { a.deliver(m.Text, m.Steer) })
+			a.do(func() { a.deliver(m.Text, m.Steer, m.Tag) })
 		}
 	case "action":
 		if a := h.agent(id); a != nil {
@@ -729,6 +730,10 @@ func (a *agent) Status(status, sessionID string) {
 	}
 }
 
+func (a *agent) Undelivered(tag string) {
+	a.h.send(map[string]any{"type": "undelivered", "agent": a.cfg.ID, "tag": tag})
+}
+
 func (a *agent) Output(kind, text string) {
 	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": kind, "text": text})
 }
@@ -826,7 +831,7 @@ func (a *agent) watch(p Process) {
 		a.mu.Unlock()
 		a.Output("error", fmt.Sprintf("Session %s wasn't found on this machine, so this agent starts a new session.", old))
 		if busy && text != "" {
-			a.do(func() { a.deliver(text, false) })
+			a.do(func() { a.deliver(text, false, "") })
 			return
 		}
 	}
@@ -841,15 +846,16 @@ func (a *agent) watch(p Process) {
 }
 
 // deliver gives the agent messages. With steer, they go into the turn under
-// way, if there is one, instead of starting the next.
-func (a *agent) deliver(text string, steer bool) {
-	a.mu.Lock()
-	running := a.proc != nil && (a.status == "working" || a.status == "approval")
-	p := a.proc
-	a.mu.Unlock()
-	if steer && running {
-		if err := p.Steer(text); err != nil {
-			a.Output("error", "Couldn't pass the message on: "+err.Error())
+// way; if there's none, or it doesn't take them, the hub is told, by tag, and
+// they wait for the next turn, which the hub starts.
+func (a *agent) deliver(text string, steer bool, tag string) {
+	if steer {
+		a.mu.Lock()
+		p := a.proc
+		running := p != nil && (a.status == "working" || a.status == "approval")
+		a.mu.Unlock()
+		if !running || p.Steer(text, tag) != nil {
+			a.Undelivered(tag)
 		}
 		return
 	}

@@ -169,6 +169,7 @@ interface AgentRow {
   session_id: string | null;
   model: string | null;
   maintainer: number; // 1 if the agent may close, reopen and edit any issue
+  paused: number; // 1 after the human stopped or interrupted it: its messages wait for them
   status: string;
   token_gen: number;
   created_at: number;
@@ -320,6 +321,9 @@ export class Hub extends DurableObject<Env> {
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'maintainer'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN maintainer INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'paused'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN paused INTEGER NOT NULL DEFAULT 0`);
     }
     // What an approval asks (a tool, questions or a plan) and its details.
     if (!this.row(`SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'kind'`)) {
@@ -597,6 +601,16 @@ export class Hub extends DurableObject<Env> {
       session_id: a.session_id,
       model: a.model,
       maintainer: !!a.maintainer,
+      paused: !!a.paused,
+      // Your messages to it that wait for its next turn, and how many messages
+      // wait in all (from you, other agents and boards).
+      queued: this.rows<{ id: number }>(
+        `SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
+         WHERE d.agent_id = ? AND d.dispatched = 0 AND m.conv = ? AND m.sender = 'human' ORDER BY m.id`,
+        a.id,
+        dmConv(a.id, "human"),
+      ).map((r) => r.id),
+      waiting: this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM deliveries WHERE agent_id = ? AND dispatched = 0`, a.id)!.n,
       status: a.status,
       created_at: a.created_at,
       last_active: a.last_active,
@@ -826,8 +840,11 @@ export class Hub extends DurableObject<Env> {
       messageId,
     );
     if (!m) return;
-    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m]), steer: true })) return;
+    // The tag comes back if the agent doesn't take the message in after all
+    // (its turn ended, or was interrupted, first), and it waits again.
+    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m]), steer: true, tag: String(messageId) })) return;
     this.sql.exec(`UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id = ?`, agentId, messageId);
+    this.broadcastAgent(agentId);
   }
 
   // Decides which agents get a message, by their wake rules, and starts the
@@ -862,15 +879,23 @@ export class Hub extends DurableObject<Env> {
         m.id,
         wake ? 1 : 0,
       );
+      // A message from the human resumes an agent they paused.
+      if (wake && m.sender === "human") this.sql.exec(`UPDATE agents SET paused = 0 WHERE id = ?`, agentId);
       if (wake) this.dispatch(agentId);
+      this.broadcastAgent(agentId);
     }
+  }
+
+  private broadcastAgent(agentId: string) {
+    const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, agentId);
+    if (a) this.broadcast({ type: "agent", agent: this.agentView(a) });
   }
 
   // Starts a turn for an agent if it has messages that wake it, is not busy,
   // and its machine is online. The turn gets every message waiting for it.
   private dispatch(agentId: string) {
     const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, agentId);
-    if (!a || BUSY.has(a.status) || !this.machineOnline(a.machine_id)) return;
+    if (!a || a.paused || BUSY.has(a.status) || !this.machineOnline(a.machine_id)) return;
     const pending = this.rows<MessageRow & { wake: number }>(
       `SELECT m.*, d.wake FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.agent_id = ? AND d.dispatched = 0 ORDER BY m.id`,
@@ -1234,7 +1259,17 @@ export class Hub extends DurableObject<Env> {
       const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
       if (!a) throw new HttpError(404, "no such agent");
       const { action } = await input();
-      if (!["start", "stop", "interrupt", "new_session"].includes(action as string)) throw new HttpError(400, "unknown action");
+      if (!["start", "stop", "interrupt", "new_session", "resume"].includes(action as string)) throw new HttpError(400, "unknown action");
+      // After the human stops or interrupts an agent, the messages waiting for
+      // it wait for them too, until they send it one, start it or resume it.
+      if (action === "stop" || action === "interrupt") this.sql.exec(`UPDATE agents SET paused = 1 WHERE id = ?`, a.id);
+      if (action === "start" || action === "resume") this.sql.exec(`UPDATE agents SET paused = 0 WHERE id = ?`, a.id);
+      if (action === "resume") {
+        this.dispatch(a.id);
+        this.broadcastAgent(a.id);
+        return json({ ok: true });
+      }
+      this.broadcastAgent(a.id);
       if (action === "new_session") {
         this.sql.exec(`UPDATE agents SET session_id = NULL WHERE id = ?`, a.id);
         await this.upsertToHost(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!);
@@ -1243,6 +1278,34 @@ export class Hub extends DurableObject<Env> {
       if (!this.toHost(a.machine_id, { type: "action", agent: a.id, action })) {
         throw new HttpError(409, "the agent's machine is offline");
       }
+      return json({ ok: true });
+    }
+
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/queue\/(\d+)$/)) && method === "POST") {
+      // A message of the human's that waits for the agent's next turn: send it
+      // now (into the turn under way, if any), or take it back.
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      const id = Number(m[2]);
+      const msg = this.row<MessageRow>(
+        `SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id
+         WHERE d.agent_id = ? AND d.message_id = ? AND d.dispatched = 0 AND m.sender = 'human' AND m.conv = ?`,
+        a.id,
+        id,
+        dmConv(a.id, "human"),
+      );
+      if (!msg) throw new HttpError(409, "that message isn't waiting any more");
+      const { action } = await input();
+      if (action === "send") {
+        this.sql.exec(`UPDATE agents SET paused = 0 WHERE id = ?`, a.id);
+        if (["starting", "working"].includes(a.status)) this.steer(a.id, id);
+        else this.dispatch(a.id);
+      } else if (action === "remove") {
+        this.sql.exec(`DELETE FROM deliveries WHERE message_id = ?`, id);
+        this.sql.exec(`DELETE FROM messages WHERE id = ?`, id);
+        this.broadcast({ type: "message_removed", conv: this.uiConv(msg.conv), id });
+      } else throw new HttpError(400, "unknown action");
+      this.broadcastAgent(a.id);
       return json({ ok: true });
     }
 
@@ -1698,6 +1761,21 @@ export class Hub extends DurableObject<Env> {
       case "model": {
         const a = agentOf(msg.agent);
         if (a) this.setModel(a, msg.model);
+        return;
+      }
+      case "undelivered": {
+        // A steered message the agent didn't take in: it waits again, for the
+        // next turn (or for the human, if they paused the agent).
+        const a = agentOf(msg.agent);
+        const ids = String(msg.tag ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0);
+        if (!a || !ids.length) return;
+        this.sql.exec(
+          `UPDATE deliveries SET dispatched = 0 WHERE agent_id = ? AND message_id IN (${ids.map(() => "?").join(",")})`,
+          a.id,
+          ...ids,
+        );
+        this.dispatch(a.id);
+        this.broadcastAgent(a.id);
         return;
       }
       case "status": {

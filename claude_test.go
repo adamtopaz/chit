@@ -52,6 +52,7 @@ func fakeClaude() {
 			Request   struct{ Subtype, Model string }
 			Message   struct{ Content string }
 			Priority  string
+			UUID      string
 		}
 		json.Unmarshal(in.Bytes(), &msg)
 		switch msg.Type {
@@ -75,6 +76,61 @@ func fakeClaude() {
 			}
 		case "user":
 			text := msg.Message.Content
+			if strings.Contains(text, "HOLD") {
+				// A turn that stays open, running a foreground subagent, until a
+				// steered message finishes it or an interrupt stops it.
+				out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "fake-session", "model": fakeModel})
+				out.Encode(map[string]any{"type": "assistant", "parent_tool_use_id": nil, "message": map[string]any{"content": []any{
+					map[string]any{"type": "tool_use", "id": "toolu_agent", "name": "Agent", "input": map[string]any{"prompt": "work"}}}}})
+				backgrounded, queued := false, []string{}
+				for in.Scan() {
+					var m struct {
+						Type, RequestID, Priority, UUID string
+						RequestIDRaw                    string `json:"request_id"`
+						Request                         struct {
+							Subtype      string
+							ToolUseID    string `json:"tool_use_id"`
+							CancelQueued bool   `json:"cancel_queued"`
+						}
+						Message struct{ Content string }
+					}
+					json.Unmarshal(in.Bytes(), &m)
+					ok := func(resp any) {
+						out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": m.RequestIDRaw, "response": resp}})
+					}
+					if m.Type == "control_request" && m.Request.Subtype == "background_tasks" {
+						backgrounded = m.Request.ToolUseID == "toolu_agent"
+						ok(map[string]any{"backgrounded": backgrounded})
+						continue
+					}
+					if m.Type == "control_request" && m.Request.Subtype == "interrupt" {
+						cancelled := []string{}
+						if m.Request.CancelQueued {
+							cancelled = queued
+						}
+						ok(map[string]any{"still_queued": []string{}, "cancelled": cancelled})
+						for _, u := range cancelled {
+							out.Encode(map[string]any{"type": "command_lifecycle", "command_uuid": u, "state": "cancelled"})
+						}
+						out.Encode(map[string]any{"type": "result", "subtype": "error_during_execution", "session_id": "fake-session"})
+						break
+					}
+					if m.Type == "user" {
+						out.Encode(map[string]any{"type": "command_lifecycle", "command_uuid": m.UUID, "state": "queued"})
+						if !strings.Contains(m.Message.Content, "FINISH") {
+							queued = append(queued, m.UUID)
+							continue
+						}
+						out.Encode(map[string]any{"type": "command_lifecycle", "command_uuid": m.UUID, "state": "started"})
+						out.Encode(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{
+							map[string]any{"type": "text", "text": fmt.Sprintf("steered (%s): %s backgrounded=%v", m.Priority, m.Message.Content, backgrounded)}}}})
+						out.Encode(map[string]any{"type": "command_lifecycle", "command_uuid": m.UUID, "state": "completed"})
+						out.Encode(map[string]any{"type": "result", "subtype": "success", "session_id": "fake-session"})
+						break
+					}
+				}
+				continue
+			}
 			if strings.Contains(text, "BACKGROUND") {
 				// A turn that leaves a background task running, which later
 				// finishes and starts a turn by itself, as Claude Code does.
@@ -161,6 +217,7 @@ func newEvents() *events { return &events{ch: make(chan string, 100)} }
 func (e *events) Status(s, session string) { e.ch <- "status " + s + " " + session }
 func (e *events) Model(name string)        { e.ch <- "model " + name }
 func (e *events) Output(kind, text string) { e.ch <- "output " + kind + " " + text }
+func (e *events) Undelivered(tag string)   { e.ch <- "undelivered " + tag }
 func (e *events) Approval(r ApprovalRequest) {
 	id, tool, in := r.ID, r.Tool, r.Input
 	e.ch <- "approval " + id + " " + tool + " " + string(in)
@@ -431,9 +488,9 @@ func TestClaudeQuestionsAndPlans(t *testing.T) {
 	if r := ev.waitFor(t, "output text"); r != "output text deny The human wants you to keep planning, and said:\nmore tests" {
 		t.Errorf("plan sent back = %q", r)
 	}
-	p.Steer("and this")
-	if r := ev.waitFor(t, "output text"); r != "output text echo (next): and this" {
-		t.Errorf("steered = %q", r)
+	// Between turns there's nothing to steer.
+	if err := p.Steer("and this", "7"); err != errNoTurn {
+		t.Errorf("steering between turns: %v", err)
 	}
 }
 
@@ -452,4 +509,40 @@ func TestApprovalFor(t *testing.T) {
 	if got := sessionPermissions("Bash", nil); len(got) != 1 || got[0]["type"] != "addRules" {
 		t.Errorf("without suggestions = %v", got)
 	}
+}
+
+// A steer moves a foreground subagent to the background, then reaches the
+// turn under way; one the turn drops when it's interrupted is reported
+// undelivered.
+func TestClaudeSteering(t *testing.T) {
+	useFakeClaude(t)
+	ev := newEvents()
+	p, err := claudeRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	p.Send("HOLD on")
+	ev.waitFor(t, "status working")
+	ev.waitFor(t, "output tool Agent")
+	if err := p.Steer("FINISH please", "5"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "output text"); got != "output text steered (next): FINISH please backgrounded=true" {
+		t.Errorf("steered = %q", got)
+	}
+	ev.waitFor(t, "status idle")
+
+	p.Send("HOLD again")
+	ev.waitFor(t, "status working")
+	if err := p.Steer("later", "6"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Interrupt(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.waitFor(t, "undelivered"); got != "undelivered 6" {
+		t.Errorf("after interrupting = %q", got)
+	}
+	ev.waitFor(t, "status idle")
 }

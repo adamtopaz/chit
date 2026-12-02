@@ -442,16 +442,15 @@ func TestCodexQuestionsAndSteering(t *testing.T) {
 	// Steering a turn under way, and with none (it starts one).
 	p.Send("be SLOW")
 	ev.waitFor(t, "status working")
-	if err := p.Steer("hurry"); err != nil {
+	if err := p.Steer("hurry", "1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := ev.waitFor(t, "output text"); got != "output text steered: hurry" {
 		t.Errorf("steered = %q", got)
 	}
 	ev.waitFor(t, "status idle")
-	p.Steer("now")
-	if got := ev.waitFor(t, "output text"); !strings.HasPrefix(got, "output text echo: now") {
-		t.Errorf("steering between turns = %q", got)
+	if err := p.Steer("now", "2"); err != errNoTurn {
+		t.Errorf("steering between turns: %v", err)
 	}
 }
 

@@ -454,6 +454,12 @@ function apply(ev) {
     case "machine":
       S.machines.set(ev.machine.id, ev.machine);
       break;
+    case "message_removed": {
+      const list = S.messages.get(ev.conv);
+      if (list) S.messages.set(ev.conv, list.filter((m) => m.id !== ev.id));
+      if (convOf(S.view) === ev.conv) renderMessages(true);
+      return;
+    }
     case "machine_removed":
       S.machines.delete(ev.id);
       break;
@@ -1147,9 +1153,45 @@ function replyTo(m) {
   document.querySelector(".composer textarea")?.focus();
 }
 
-function messageEl(m, { cont, quoted, sending }) {
+// queueAction sends a queued message now, or takes it back.
+async function queueAction(agentId, m, action) {
+  try {
+    await api("POST", `/api/agents/${agentId}/queue/${m.id}`, { action });
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+// queuedActions are the buttons under a message that waits for the agent's
+// next turn: send it now, edit it (take it back into the composer), or take
+// it back.
+function queuedActions(agentId, m) {
+  const a = S.agents.get(agentId);
+  const busy = a && ["working", "starting"].includes(agentStatus(a));
+  return el("div", { class: "queued-actions" },
+    el("span", { class: "q-label", title: a?.paused ? "It waits because you stopped or interrupted the agent" : "It waits for the agent's next turn" }, a?.paused ? "Waiting for you to resume" : "Queued"),
+    el("button", { type: "button", class: "link", title: busy ? "Send it into the turn under way" : "Send it now", onclick: () => queueAction(agentId, m, "send") }, "Send now"),
+    el("button", {
+      type: "button",
+      class: "link",
+      title: "Take it back into the message box",
+      onclick: async () => {
+        await queueAction(agentId, m, "remove");
+        const ta = document.querySelector(".composer textarea");
+        if (ta) {
+          ta.value = m.body + (ta.value.trim() ? `\n\n${ta.value}` : "");
+          S.drafts.set(convOf(S.view), ta.value);
+          growTextarea(ta);
+          ta.focus();
+        }
+      },
+    }, "Edit"),
+    el("button", { type: "button", class: "link danger", title: "Take it back: the agent never sees it", onclick: () => queueAction(agentId, m, "remove") }, "Remove"));
+}
+
+function messageEl(m, { cont, quoted, sending, queued }) {
   const mine = m.sender === "human";
-  return el("div", { class: `msg ${mine ? "mine" : ""} ${cont ? "cont" : ""} ${sending ? "sending" : ""}`, "data-id": m.id },
+  return el("div", { class: `msg ${mine ? "mine" : ""} ${cont ? "cont" : ""} ${sending ? "sending" : ""} ${queued ? "queued" : ""}`, "data-id": m.id },
     cont ? null : el("div", { class: "meta" },
       el("span", { class: "who" }, senderName(m)),
       el("time", { title: clock(m.created_at) }, sending ? "Sending…" : timeOf(m.created_at)),
@@ -1159,6 +1201,7 @@ function messageEl(m, { cont, quoted, sending }) {
           el("b", {}, quoted ? senderName(quoted) : `#${m.reply_to}`), quoted ? ` ${snippet(quoted.body)}` : " an earlier message")
       : null,
     el("div", { class: "bubble md", html: markdown(m.body) }),
+    queued ? queuedActions(S.view.id, m) : null,
     S.view.type === "board" && !sending ? el("button", { type: "button", class: "link reply", onclick: () => replyTo(m) }, "Reply") : null);
 }
 
@@ -1239,6 +1282,8 @@ function renderMessages(keepScroll) {
     return scroll();
   }
   const byId = new Map(list.map((m) => [m.id, m]));
+  const agent = S.view.type === "agent" ? S.agents.get(S.view.id) : null;
+  const queuedIds = new Set(agent?.queued ?? []);
   const lastError = list.findLastIndex((m) => m.kind === "event" && errorish(m.body));
   const kids = [];
   let run = null;
@@ -1267,11 +1312,16 @@ function renderMessages(keepScroll) {
     }
     // Messages from the same sender within a few minutes share one header.
     const cont = !!prev && prev.sender === m.sender && !m.reply_to && new Date(m.created_at) - new Date(prev.created_at) < 5 * 60e3;
-    kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null }));
+    kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null, queued: queuedIds.has(m.id) }));
     prev = m;
   });
   for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, created_at: Date.now() }, { sending: true }));
   const working = workingRow(list);
+  if (agent?.paused && agent.waiting > 0) {
+    kids.push(el("div", { class: "paused-row" },
+      el("span", { class: "t" }, `${agent.waiting === 1 ? "A message" : `${agent.waiting} messages`} for ${agent.name} ${agent.waiting === 1 ? "is" : "are"} held because you stopped or interrupted it. Sending it a message resumes it too.`),
+      el("button", { type: "button", onclick: () => act(agent, "resume") }, icon("play"), "Resume")));
+  }
   if (working) kids.push(working);
   if (!kids.length && !aps.length) kids.push(el("div", { class: "empty" }, emptyConversation()));
   thread.replaceChildren(...kids);

@@ -121,6 +121,15 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .msg.mine .meta { justify-content: flex-end; }
 .msg.mine .bubble { background: var(--mine); border-color: transparent; }
 .msg.sending { opacity: .55; }
+/* A message that waits for the agent's next turn. */
+.msg.queued .bubble { background: transparent; border: 1.5px dashed color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.queued-actions { display: flex; align-items: center; gap: 2px; font-size: 12px; color: var(--muted); }
+.queued-actions .q-label { margin-right: 4px; }
+.queued-actions button.link { font-size: 12px; }
+.queued-actions button.link.danger { color: var(--error); }
+.paused-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; color: var(--muted);
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px 8px 12px; background: var(--panel); }
+.paused-row .t { flex: 1 1 220px; min-width: 0; }
 .msg.flash .bubble { animation: flash 1.4s ease-out; }
 @keyframes flash { 0%, 30% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); } }
 .msg .quote, .replying .quote { display: block; text-align: left; max-width: 100%; border: none; border-left: 3px solid var(--line); border-radius: 0;

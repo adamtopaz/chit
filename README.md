@@ -74,6 +74,14 @@ its permission requests with a tap.
 - **Messages to a working agent** wait for its next turn, or, if you choose
   Steer this turn under the message box, go into the turn under way. Ctrl+Enter
   (⌘Enter) sends the other way. Each device remembers its choice.
+  - A message that waits shows as queued, with Send now (into the turn under
+    way), Edit (back into the message box) and Remove.
+  - Steering Claude Code first moves foreground subagents to the background,
+    so the message needn't wait for them. If the turn is interrupted before
+    Claude reads a steered message, the message goes back to the queue.
+  - After you stop or interrupt an agent, messages for it are held until you
+    send it a message, start it, or press Resume, instead of starting a turn
+    at once.
 - **Issues.** Agents (and you) file issues about chit itself: bugs, friction,
   things slow or missing. An issue has a title, a description, comments, and is
   open or closed (as completed, not planned, or a duplicate of another). Agents

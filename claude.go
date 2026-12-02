@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -220,10 +221,10 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 		stdin:     stdin,
 		ev:        ev,
 		session:   spec.SessionID,
-		approvals: map[string]claudeRequest{},
-		waiting:   map[string]chan string{},
-		done:      make(chan struct{}),
-		stderr:    &tailBuffer{max: 4096},
+		approvals: map[string]claudeRequest{}, steers: map[string]string{}, foreground: map[string]bool{},
+		waiting: map[string]chan controlResult{},
+		done:    make(chan struct{}),
+		stderr:  &tailBuffer{max: 4096},
 	}
 	cmd.Stderr = p.stderr
 	if err := cmd.Start(); err != nil {
@@ -232,6 +233,7 @@ func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 	read := make(chan struct{})
 	go func() {
 		p.read(stdout)
+		p.dropSteers() // the process ended: steers it hadn't taken in wait for the next turn
 		close(read)
 	}()
 	go func() {
@@ -257,12 +259,17 @@ type claudeProcess struct {
 	mu        sync.Mutex
 	session   string
 	approvals map[string]claudeRequest // pending permission requests
-	waiting   map[string]chan string   // our control requests, awaiting an answer ("" or an error)
-	seq       int
-	interrupt bool   // the current turn was interrupted
-	model     string // the model's full name, as last reported
-	inTurn    bool   // between a turn's init and its result
-	tasks     int    // background tasks (shell commands, subagents) still running
+	steers    map[string]string        // steered messages not yet taken in: their uuid -> the host's tag
+	// Subagents running in the foreground, by their tool use's ID: a steer
+	// moves them to the background first, or Claude would read it only once
+	// they're done.
+	foreground map[string]bool
+	waiting    map[string]chan controlResult // our control requests, awaiting an answer
+	seq        int
+	interrupt  bool   // the current turn was interrupted
+	model      string // the model's full name, as last reported
+	inTurn     bool   // between a turn's init and its result
+	tasks      int    // background tasks (shell commands, subagents) still running
 }
 
 func (p *claudeProcess) Done() <-chan struct{} { return p.done }
@@ -288,15 +295,78 @@ func (p *claudeProcess) Send(text string) error {
 }
 
 // Steer sends a message into the turn under way: Claude reads it at its next
-// step, after the tool it's running, and the turn goes on. Between turns, it
-// starts one.
-func (p *claudeProcess) Steer(text string) error {
-	return p.write(map[string]any{
+// step, after the tool it's running, and the turn goes on. ("now" would cancel
+// the tools in flight.) Subagents in the foreground move to the background
+// first, so the message needn't wait for them. Claude tells, by the message's
+// uuid, whether it took the message in or dropped it.
+func (p *claudeProcess) Steer(text, tag string) error {
+	p.mu.Lock()
+	inTurn := p.inTurn
+	var fg []string
+	for id := range p.foreground {
+		fg = append(fg, id)
+	}
+	p.mu.Unlock()
+	if !inTurn {
+		return errNoTurn
+	}
+	for _, id := range fg {
+		if _, err := p.controlWait(map[string]any{"subtype": "background_tasks", "tool_use_id": id}, 5*time.Second); err == nil {
+			p.mu.Lock()
+			delete(p.foreground, id)
+			p.mu.Unlock()
+		}
+	}
+	uuid := newUUID()
+	p.mu.Lock()
+	p.steers[uuid] = tag
+	p.mu.Unlock()
+	err := p.write(map[string]any{
 		"type":               "user",
 		"message":            map[string]any{"role": "user", "content": text},
 		"parent_tool_use_id": nil,
 		"priority":           "next",
+		"uuid":               uuid,
 	})
+	if err != nil {
+		p.mu.Lock()
+		delete(p.steers, uuid)
+		p.mu.Unlock()
+	}
+	return err
+}
+
+// steerDone records that Claude took in a steered message, or, if dropped,
+// reports it undelivered.
+func (p *claudeProcess) steerDone(uuid string, dropped bool) {
+	p.mu.Lock()
+	tag, ok := p.steers[uuid]
+	delete(p.steers, uuid)
+	p.mu.Unlock()
+	if ok && dropped {
+		p.ev.Undelivered(tag)
+	}
+}
+
+func (p *claudeProcess) dropSteers() {
+	p.mu.Lock()
+	var tags []string
+	for _, tag := range p.steers {
+		tags = append(tags, tag)
+	}
+	p.steers = map[string]string{}
+	p.mu.Unlock()
+	for _, tag := range tags {
+		p.ev.Undelivered(tag)
+	}
+}
+
+func newUUID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 // claudeRequest is a permission request Claude waits on.
@@ -364,10 +434,21 @@ func sessionPermissions(tool string, suggestions json.RawMessage) []map[string]a
 
 // control sends a control request and waits for Claude's answer.
 func (p *claudeProcess) control(req map[string]any) error {
+	_, err := p.controlWait(req, 15*time.Second)
+	return err
+}
+
+// controlResult is Claude's answer to a control request.
+type controlResult struct {
+	err      string
+	response json.RawMessage
+}
+
+func (p *claudeProcess) controlWait(req map[string]any, timeout time.Duration) (json.RawMessage, error) {
 	p.mu.Lock()
 	p.seq++
 	id := fmt.Sprintf("chit-%d", p.seq)
-	ch := make(chan string, 1)
+	ch := make(chan controlResult, 1)
 	p.waiting[id] = ch
 	p.mu.Unlock()
 	defer func() {
@@ -376,26 +457,38 @@ func (p *claudeProcess) control(req map[string]any) error {
 		p.mu.Unlock()
 	}()
 	if err := p.write(map[string]any{"type": "control_request", "request_id": id, "request": req}); err != nil {
-		return err
+		return nil, err
 	}
 	select {
-	case e := <-ch:
-		if e != "" {
-			return errors.New(e)
+	case r := <-ch:
+		if r.err != "" {
+			return nil, errors.New(r.err)
 		}
-		return nil
+		return r.response, nil
 	case <-p.done:
-		return errors.New("claude exited")
-	case <-time.After(15 * time.Second):
-		return errors.New("claude didn't answer")
+		return nil, errors.New("claude exited")
+	case <-time.After(timeout):
+		return nil, errors.New("claude didn't answer")
 	}
 }
 
+// Interrupt ends the turn under way. Messages steered into it that Claude
+// hasn't taken in yet are withdrawn (cancel_queued), rather than starting a
+// turn of their own once this one stops; they wait for the next turn.
 func (p *claudeProcess) Interrupt() error {
 	p.mu.Lock()
 	p.interrupt = true
 	p.mu.Unlock()
-	return p.control(map[string]any{"subtype": "interrupt"})
+	resp, err := p.controlWait(map[string]any{"subtype": "interrupt", "cancel_queued": true}, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	var r struct{ Cancelled []string }
+	json.Unmarshal(resp, &r)
+	for _, uuid := range r.Cancelled {
+		p.steerDone(uuid, true)
+	}
+	return nil
 }
 
 func (p *claudeProcess) SetLive(key, value string) error {
@@ -509,23 +602,28 @@ func (p *claudeProcess) Stop() {
 
 // claudeEvent is the part of a stream-json line that chit reads.
 type claudeEvent struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	Model     string `json:"model"` // in system init: the full name of the model
-	SessionID string `json:"session_id"`
-	IsError   bool   `json:"is_error"`
-	Result    string `json:"result"`
-	Message   struct {
+	Type            string `json:"type"`
+	Subtype         string `json:"subtype"`
+	Model           string `json:"model"` // in system init: the full name of the model
+	SessionID       string `json:"session_id"`
+	IsError         bool   `json:"is_error"`
+	Result          string `json:"result"`
+	ParentToolUseID string `json:"parent_tool_use_id"` // set on a subagent's messages
+	Message         struct {
 		Content []struct {
-			Type  string          `json:"type"`
-			Text  string          `json:"text"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			Name      string          `json:"name"`
+			ID        string          `json:"id"`          // of a tool use
+			ToolUseID string          `json:"tool_use_id"` // of a tool result
+			Input     json.RawMessage `json:"input"`
 		} `json:"content"`
 	} `json:"message"`
-	Tasks     []json.RawMessage `json:"tasks"` // in background_tasks_changed
-	RequestID string            `json:"request_id"`
-	Request   struct {
+	CommandUUID string            `json:"command_uuid"` // in command_lifecycle: a message's uuid
+	State       string            `json:"state"`        // in command_lifecycle: queued, started, completed, cancelled…
+	Tasks       []json.RawMessage `json:"tasks"`        // in background_tasks_changed
+	RequestID   string            `json:"request_id"`
+	Request     struct {
 		Subtype     string          `json:"subtype"`
 		ToolName    string          `json:"tool_name"`
 		Input       json.RawMessage `json:"input"`
@@ -609,8 +707,38 @@ func (p *claudeProcess) handle(line []byte) {
 					p.ev.Output("text", b.Text)
 				}
 			case "tool_use":
+				// A foreground subagent is recorded before it's reported, so a
+				// steer that follows the report finds it.
+				if e.ParentToolUseID == "" && (b.Name == "Agent" || b.Name == "Task") {
+					var in struct {
+						Background bool `json:"run_in_background"`
+					}
+					json.Unmarshal(b.Input, &in)
+					if !in.Background {
+						p.mu.Lock()
+						p.foreground[b.ID] = true
+						p.mu.Unlock()
+					}
+				}
 				p.ev.Output("tool", toolSummary(b.Name, b.Input))
 			}
+		}
+	case "user":
+		// A tool's result: a foreground subagent that returns is done.
+		for _, b := range e.Message.Content {
+			if b.Type == "tool_result" {
+				p.mu.Lock()
+				delete(p.foreground, b.ToolUseID)
+				p.mu.Unlock()
+			}
+		}
+	case "command_lifecycle":
+		// What became of a message we sent: taken into a turn, or dropped.
+		switch e.State {
+		case "started", "completed":
+			p.steerDone(e.CommandUUID, false)
+		case "cancelled", "discarded", "refused":
+			p.steerDone(e.CommandUUID, true)
 		}
 	case "control_request":
 		if e.Request.Subtype != "can_use_tool" {
@@ -628,9 +756,15 @@ func (p *claudeProcess) handle(line []byte) {
 		p.mu.Unlock()
 		if ch != nil {
 			if e.Response.Subtype == "error" {
-				ch <- cmp.Or(e.Response.Error, "failed")
+				ch <- controlResult{err: cmp.Or(e.Response.Error, "failed")}
 			} else {
-				ch <- ""
+				var r struct {
+					Response struct {
+						Response json.RawMessage `json:"response"`
+					} `json:"response"`
+				}
+				json.Unmarshal(line, &r)
+				ch <- controlResult{response: r.Response.Response}
 			}
 		}
 	case "result":
@@ -646,6 +780,7 @@ func (p *claudeProcess) handle(line []byte) {
 		}
 		p.mu.Lock()
 		p.inTurn = false
+		p.foreground = map[string]bool{}
 		status := p.restingStatus()
 		p.mu.Unlock()
 		p.ev.Status(status, session)

@@ -477,3 +477,17 @@ func TestApprovalIDsAreUnique(t *testing.T) {
 	}
 	h.stopAll()
 }
+
+// A steer for an agent with no turn under way goes back to the hub.
+func TestSteerWithoutTurn(t *testing.T) {
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHost(t, root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{{ID: "a1", Name: "x", Runtime: "claude", Dir: root, Token: "tok"}}})
+	raw, _ := json.Marshal("a1")
+	h.handle(hubMessage{Type: "deliver", Agent: raw, Text: "hi", Steer: true, Tag: "12,13"})
+	if m := next(t, h, "undelivered"); m["tag"] != "12,13" {
+		t.Errorf("undelivered = %v", m)
+	}
+	h.stopAll()
+}

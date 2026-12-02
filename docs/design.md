@@ -171,8 +171,13 @@ next turn:
   ```
 - If the agent is mid-turn, the batch waits until the turn ends, unless you
   steer: then your message goes into the turn under way (Claude Code's
-  `priority: "next"` user message, Codex's `turn/steer`). "Interrupt" in the
-  web app stops the turn.
+  `priority: "next"` user message, tagged with a uuid, after moving foreground
+  subagents to the background with `background_tasks`; Codex's `turn/steer`).
+  A steer the turn doesn't take in (Claude's `command_lifecycle` cancelled, or
+  no turn under way) goes back to the queue. "Interrupt" in the web app stops
+  the turn, withdrawing steers Claude hasn't read (`cancel_queued`).
+- After the human stops or interrupts an agent, its queue pauses until they
+  send it a message, start it or resume it.
 - If the agent waits on you (an approval, questions, a plan), your reply
   answers that instead: it denies, with the reply as the reason.
 
