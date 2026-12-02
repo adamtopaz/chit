@@ -110,6 +110,13 @@ func fakeCodex() {
 			notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "text": "steered: " + text}})
 			notify("turn/completed", map[string]any{"turn": map[string]any{"id": slow, "status": "completed"}})
 			slow = ""
+		case "thread/backgroundTerminals/list":
+			// bg1's terminal still runs; gone1's has gone without a word.
+			respond(m.ID, map[string]any{"data": []any{map[string]any{"itemId": "bg1", "processId": "p1", "command": "npm run dev", "cwd": "/w"}}, "nextCursor": nil})
+			// Then bg1 finishes, after its turn.
+			notify("item/completed", map[string]any{"threadId": thread, "turnId": "turn-1", "item": map[string]any{
+				"type": "commandExecution", "id": "bg1", "status": "completed", "command": "/bin/bash -lc 'npm run dev'",
+				"processId": "p1", "exitCode": 0, "aggregatedOutput": "compiling\nready\n"}})
 		case "turn/interrupt":
 			respond(m.ID, map[string]any{})
 			if slow != "" {
@@ -149,6 +156,41 @@ func fakeCodex() {
 					map[string]any{"step": "Read the code", "status": "completed"},
 					map[string]any{"step": "Fix it", "status": "inProgress"},
 					map[string]any{"step": "Test", "status": "pending"}}})
+			case strings.Contains(text, "BACKGROUND"):
+				// One command runs on while Codex goes on; another is still
+				// running as the turn ends.
+				started := time.Now().Add(-5 * time.Second).UnixMilli()
+				notify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{
+					"type": "commandExecution", "id": "bg1", "status": "inProgress", "command": "/bin/bash -lc 'npm run dev'", "processId": "p1", "startedAtMs": started}})
+				notify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{"type": "agentMessage", "id": "m1"}})
+				notify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{
+					"type": "commandExecution", "id": "gone1", "status": "inProgress", "command": "/bin/bash -lc 'sleep 1'", "processId": "p2"}})
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{"type": "agentMessage", "text": "it's starting"}})
+				notify("turn/completed", map[string]any{"threadId": thread, "turn": map[string]any{"id": turn, "status": "completed"}})
+				continue
+			case strings.Contains(text, "SUBAGENT"):
+				// A subagent works on after the agent's turn, in its own thread.
+				child := func(kv ...any) map[string]any {
+					out := map[string]any{"threadId": "child-1", "turnId": "ct1"}
+					for i := 0; i < len(kv); i += 2 {
+						out[kv[i].(string)] = kv[i+1]
+					}
+					return out
+				}
+				notify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{
+					"type": "subAgentActivity", "id": "sa1", "kind": "started", "agentThreadId": "child-1", "agentPath": "/root/helper"}})
+				notify("turn/started", map[string]any{"threadId": "child-1", "turn": map[string]any{"id": "ct1"}})
+				notify("item/started", child("item", map[string]any{"type": "commandExecution", "id": "cc1", "status": "inProgress", "command": "/bin/bash -lc 'echo hi from child'"}))
+				notify("thread/tokenUsage/updated", child("tokenUsage", map[string]any{"last": map[string]any{"totalTokens": 7}, "modelContextWindow": 100}))
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{"type": "agentMessage", "text": "spawned"}})
+				notify("turn/completed", map[string]any{"threadId": thread, "turn": map[string]any{"id": turn, "status": "completed"}})
+				var r struct{ Decision string }
+				json.Unmarshal(ask("item/commandExecution/requestApproval", child("command", "/bin/bash -lc 'touch y'", "cwd", "/w", "itemId", "cc2")), &r)
+				notify("item/completed", child("item", map[string]any{"type": "agentMessage", "text": "hi from child, " + r.Decision}))
+				notify("turn/completed", map[string]any{"threadId": "child-1", "turn": map[string]any{"id": "ct1", "status": "completed"}})
+				notify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{
+					"type": "subAgentActivity", "id": "sa2", "kind": "completed", "agentThreadId": "child-1", "agentPath": "/root/helper"}})
+				continue
 			case strings.Contains(text, "LIMIT"):
 				notify("account/rateLimits/updated", map[string]any{"rateLimits": map[string]any{
 					"primary": map[string]any{"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796233900}, "rateLimitReachedType": "rate_limit_reached"}})
@@ -537,5 +579,141 @@ func TestCodexPlan(t *testing.T) {
 	p.Send("STEPS", nil)
 	if got := ev.waitFor(t, "live"); got != `live {"todos":[{"text":"Read the code","status":"completed"},{"text":"Fix it","status":"in_progress"},{"text":"Test","status":"pending"}],"tasks":null}` {
 		t.Errorf("plan = %s", got)
+	}
+}
+
+// liveTasks reads the tasks of a live event.
+func liveTasks(t *testing.T, ev string) []Task {
+	t.Helper()
+	var l Live
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(ev, "live ")), &l); err != nil {
+		t.Fatalf("live event %q: %v", ev, err)
+	}
+	return l.Tasks
+}
+
+// until returns the events up to the first that starts with prefix.
+func (e *events) until(t *testing.T, prefix string) []string {
+	t.Helper()
+	var got []string
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case ev := <-e.ch:
+			got = append(got, ev)
+			if strings.HasPrefix(ev, prefix) {
+				return got
+			}
+		case <-deadline:
+			t.Fatalf("no event starting with %q after %q", prefix, got)
+		}
+	}
+}
+
+// Commands that run on while Codex goes on, and subagents, show as tasks;
+// when they finish after Codex's turn, Codex is told, which starts a turn.
+func TestCodexBackgroundWork(t *testing.T) {
+	useFakeCodex(t)
+	wakeDelay = 50 * time.Millisecond
+	defer func() { wakeDelay = 1500 * time.Millisecond }()
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	ev.waitFor(t, "status idle")
+
+	// A command that has run a while when Codex goes on is in the background.
+	p.Send("start the BACKGROUND server", nil)
+	tasks := liveTasks(t, ev.waitFor(t, "live"))
+	if len(tasks) != 1 || tasks[0].ID != "bg1" || tasks[0].Kind != "shell" || tasks[0].Description != "npm run dev" ||
+		!tasks[0].Background || tasks[0].Status != "running" {
+		t.Fatalf("background command = %+v", tasks)
+	}
+	// The turn ends with another command running: it runs on too, until
+	// Codex says its terminal is gone.
+	tasks = liveTasks(t, ev.waitFor(t, "live"))
+	if len(tasks) != 2 || tasks[1].ID != "gone1" || tasks[1].Status != "running" {
+		t.Fatalf("at the end of the turn = %+v", tasks)
+	}
+	ev.waitFor(t, "status background")
+	var ended []Task
+	for len(ended) < 2 {
+		ended = nil
+		for _, task := range liveTasks(t, ev.waitFor(t, "live")) {
+			if task.Status != "running" {
+				ended = append(ended, task)
+			}
+		}
+	}
+	for _, task := range ended {
+		switch task.ID {
+		case "bg1":
+			if task.Status != "completed" || task.Summary != "exit 0: ready" || task.Ended == 0 {
+				t.Errorf("finished command = %+v", task)
+			}
+		case "gone1":
+			if task.Status != "stopped" {
+				t.Errorf("gone command = %+v", task)
+			}
+		}
+	}
+	// Codex is told of the one that finished, and the human sees that.
+	if got := ev.waitFor(t, "notice"); got != "notice wake Told Codex that background work finished: command npm run dev (exit 0) until=0" {
+		t.Errorf("wake notice = %q", got)
+	}
+	got := ev.waitFor(t, "output text")
+	if !strings.HasPrefix(got, "output text echo: [chit] Background work you started has finished.\n\nBackground command finished (exit 0): npm run dev\n\nOutput tail:\ncompiling\nready [") {
+		t.Errorf("wake = %q", got)
+	}
+	// The ended tasks went as the turn started.
+	ev.waitFor(t, "status idle")
+
+	// A subagent: its work is its task's progress, not the agent's.
+	p.Send("use a SUBAGENT", nil)
+	evs := ev.until(t, "approval")
+	var sawTask, sawProgress, sawLine bool
+	for _, e := range evs {
+		switch {
+		case e == "output tool Subagent: helper":
+			sawLine = true
+		case strings.HasPrefix(e, "live "):
+			for _, task := range liveTasks(t, e) {
+				if task.ID == "child-1" && task.Kind == "agent" && task.Description == "helper" && task.Status == "running" {
+					sawTask = true
+					sawProgress = sawProgress || task.Progress == "Shell: echo hi from child"
+				}
+			}
+		case strings.Contains(e, "hi from child"), strings.HasPrefix(e, "usage"), e == "status working child-1":
+			t.Errorf("a subagent's event reached the agent: %q", e)
+		}
+	}
+	if !sawTask || !sawProgress || !sawLine {
+		t.Errorf("subagent task = %v, progress = %v, line = %v, in %q", sawTask, sawProgress, sawLine, evs)
+	}
+	ap := evs[len(evs)-1]
+	if ap != `approval codex-101 Shell {"command":"touch y","cwd":"/w","subagent":"helper"}` {
+		t.Errorf("subagent's approval = %q", ap)
+	}
+	if err := p.Answer("codex-101", Answer{Allow: true}); err != nil {
+		t.Fatal(err)
+	}
+	ev.waitFor(t, "status background")
+	for {
+		tasks := liveTasks(t, ev.waitFor(t, "live"))
+		if len(tasks) == 1 && tasks[0].Status == "completed" {
+			if tasks[0].Summary != "hi from child, accept" {
+				t.Errorf("finished subagent = %+v", tasks[0])
+			}
+			break
+		}
+	}
+	if got := ev.waitFor(t, "notice"); got != "notice wake Told Codex that background work finished: subagent helper (completed) until=0" {
+		t.Errorf("wake notice = %q", got)
+	}
+	got = ev.waitFor(t, "output text")
+	if !strings.HasPrefix(got, "output text echo: [chit] Background work you started has finished.\n\nSubagent completed: helper\n\nIt said:\nhi from child, accept [") {
+		t.Errorf("wake = %q", got)
 	}
 }

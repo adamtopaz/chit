@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -234,7 +235,9 @@ func startCodexClientWith(ctx context.Context, dir string, onMessage func(codexM
 		}
 		close(c.done)
 	}()
-	if err := c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "chit", "title": "chit", "version": version}}, nil); err != nil {
+	// The experimental API lists the terminals a thread's commands keep running.
+	if err := c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "chit", "title": "chit", "version": version},
+		"capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
 		c.close()
 		return nil, fmt.Errorf("codex app-server didn't start: %w", err)
 	}
@@ -367,16 +370,28 @@ type codexProcess struct {
 	files     map[string][]string      // paths of file changes, by item ID
 	limits    [2]*codexWindow          // the account's primary and secondary limits, as last reported
 	reached   bool                     // Codex says a limit is reached
+
+	// What the agent is doing (see codexwork.go).
+	todos     []Todo               // Codex's plan for the turn
+	tasks     []Task               // commands and subagents that run on while Codex goes on
+	cmds      map[string]*codexCmd // commands in progress on the agent's thread, by item ID
+	unknown   map[string]string    // commands chit stopped waiting for, by item ID: their turn
+	subs      map[string]*codexSub // subagents, by thread ID
+	wakes     []string             // what finished, to tell Codex
+	wakeNotes []string             // the same, for the human
+	waking    bool                 // Codex is told in a moment
 }
 
 type codexApproval struct {
 	id     json.RawMessage // the request's JSON-RPC ID
 	method string
 	params json.RawMessage
+	thread string // the agent's thread, or a subagent's
 }
 
 func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
-	p := &codexProcess{ev: ev, settings: map[string]string{}, approvals: map[string]codexApproval{}, files: map[string][]string{}}
+	p := &codexProcess{ev: ev, settings: map[string]string{}, approvals: map[string]codexApproval{}, files: map[string][]string{},
+		cmds: map[string]*codexCmd{}, unknown: map[string]string{}, subs: map[string]*codexSub{}}
 	for k, v := range spec.Settings {
 		p.settings[k] = v
 	}
@@ -434,12 +449,26 @@ func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 			return nil, fmt.Errorf("codex couldn't start a session: %w", err)
 		}
 	}
+	p.mu.Lock()
 	p.thread, p.model = r.Thread.ID, r.Model
+	p.mu.Unlock()
 	if r.Model != "" {
 		ev.Model(r.Model)
 	}
 	ev.Status("idle", p.thread)
 	go p.fetchLimits()
+	go func() {
+		// Its commands and subagents end with it.
+		<-c.done
+		p.mu.Lock()
+		had := len(p.tasks) > 0
+		p.tasks, p.cmds, p.unknown, p.subs = nil, map[string]*codexCmd{}, map[string]string{}, map[string]*codexSub{}
+		p.wakes, p.wakeNotes = nil, nil
+		p.mu.Unlock()
+		if had {
+			p.sendLive()
+		}
+	}()
 	return p, nil
 }
 
@@ -561,7 +590,7 @@ func (p *codexProcess) startTurn(in codexInput) error {
 	p.mu.Unlock()
 	if err != nil {
 		p.ev.Output("error", "Codex didn't start the turn: "+err.Error())
-		p.ev.Status("idle", p.thread)
+		p.rest()
 	}
 	return nil
 }
@@ -743,6 +772,9 @@ func (p *codexProcess) Answer(id string, a Answer) error {
 	ap, ok := p.approvals[id]
 	delete(p.approvals, id)
 	turn := p.turn
+	if s := p.subs[ap.thread]; s != nil {
+		turn = s.childTurn
+	}
 	p.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("no pending approval %s", id)
@@ -787,12 +819,18 @@ func (p *codexProcess) Answer(id string, a Answer) error {
 	if !allow && strings.TrimSpace(note) != "" && turn != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		p.c.call(ctx, "turn/steer", map[string]any{"threadId": p.thread, "expectedTurnId": turn,
+		p.c.call(ctx, "turn/steer", map[string]any{"threadId": cmp.Or(ap.thread, p.thread), "expectedTurnId": turn,
 			"input": []any{map[string]any{"type": "text", "text": map[bool]string{
 				true:  "[chit] The human didn't answer your questions, and said: ",
 				false: "[chit] The human denied that, and said: "}[ap.method == "item/tool/requestUserInput"] + note}}}, nil)
 	}
-	p.ev.Status("working", p.thread)
+	p.mu.Lock()
+	status := p.restingStatus()
+	if len(p.approvals) > 0 {
+		status = "approval"
+	}
+	p.mu.Unlock()
+	p.ev.Status(status, p.thread)
 	return nil
 }
 
@@ -802,14 +840,39 @@ func (p *codexProcess) handle(m codexMessage) {
 		p.request(m)
 		return
 	}
+	// Subagents run in threads of their own, on the same connection.
+	var on struct {
+		ThreadID string `json:"threadId"`
+		TurnID   string `json:"turnId"`
+	}
+	json.Unmarshal(m.Params, &on)
+	p.mu.Lock()
+	mine := p.thread
+	p.mu.Unlock()
+	if on.ThreadID != "" && on.ThreadID != mine {
+		p.childEvent(on.ThreadID, m)
+		return
+	}
 	switch m.Method {
 	case "turn/started":
 		var n struct{ Turn struct{ ID string } }
 		json.Unmarshal(m.Params, &n)
 		p.mu.Lock()
 		p.turn = n.Turn.ID
+		// Tasks that ended before this turn are done with.
+		var running []Task
+		for _, t := range p.tasks {
+			if t.Status == "running" {
+				running = append(running, t)
+			}
+		}
+		dropped := len(running) != len(p.tasks)
+		p.tasks = running
 		p.mu.Unlock()
 		p.ev.Status("working", p.thread)
+		if dropped {
+			p.sendLive()
+		}
 	case "turn/completed":
 		var n struct {
 			Turn struct {
@@ -841,7 +904,12 @@ func (p *codexProcess) handle(m codexMessage) {
 		}
 		p.mu.Lock()
 		p.turn, p.finished = "", n.Turn.ID
-		p.approvals = map[string]codexApproval{}
+		// The turn's questions are over; a subagent's may not be.
+		for id, ap := range p.approvals {
+			if p.subs[ap.thread] == nil {
+				delete(p.approvals, id)
+			}
+		}
 		var next *codexInput
 		if len(p.queue) > 0 {
 			next = &codexInput{}
@@ -853,12 +921,18 @@ func (p *codexProcess) handle(m codexMessage) {
 			next.text = strings.Join(texts, "\n\n")
 			p.queue = nil
 			p.starting = true
+		} else {
+			// A quick turn can complete before the answer to its turn/start
+			// arrives: no turn is starting now.
+			p.starting = false
 		}
 		p.mu.Unlock()
+		// Commands still running run on in the background.
+		p.turnOver()
 		if next != nil {
 			go p.startTurn(*next)
 		} else {
-			p.ev.Status("idle", p.thread)
+			p.rest()
 		}
 	case "item/started":
 		var n struct{ Item json.RawMessage }
@@ -866,13 +940,39 @@ func (p *codexProcess) handle(m codexMessage) {
 		if s := p.describeItem(n.Item); s != "" {
 			p.ev.Output("tool", s)
 		}
+		var it codexItem
+		json.Unmarshal(n.Item, &it)
+		p.itemStarted(it, on.TurnID)
 	case "item/completed":
+		var n struct{ Item json.RawMessage }
+		json.Unmarshal(m.Params, &n)
+		var it codexItem
+		json.Unmarshal(n.Item, &it)
+		switch it.Type {
+		case "agentMessage":
+			if strings.TrimSpace(it.Text) != "" {
+				p.ev.Output("text", it.Text)
+			}
+		case "commandExecution":
+			p.commandDone(it)
+		default:
+			p.subagentItem(it, on.TurnID)
+		}
+	case "item/commandExecution/terminalInteraction":
+		// Codex writes to, or reads from, a command it left running.
 		var n struct {
-			Item struct{ Type, Text string }
+			ItemID string `json:"itemId"`
 		}
 		json.Unmarshal(m.Params, &n)
-		if n.Item.Type == "agentMessage" && strings.TrimSpace(n.Item.Text) != "" {
-			p.ev.Output("text", n.Item.Text)
+		p.mu.Lock()
+		c := p.cmds[n.ItemID]
+		shown := c != nil && !c.shown
+		if shown {
+			p.showCmd(n.ItemID, c)
+		}
+		p.mu.Unlock()
+		if shown {
+			p.sendLive()
 		}
 	case "item/autoApprovalReview/completed":
 		// Codex's reviewer decided a request in the human's place.
@@ -924,7 +1024,10 @@ func (p *codexProcess) handle(m codexMessage) {
 			status := map[string]string{"inProgress": "in_progress", "in_progress": "in_progress", "completed": "completed"}[s.Status]
 			todos = append(todos, Todo{Text: truncate(s.Step, 200), Status: cmp.Or(status, "pending")})
 		}
-		p.ev.Live(Live{Todos: todos})
+		p.mu.Lock()
+		p.todos = todos
+		p.mu.Unlock()
+		p.sendLive()
 	case "account/rateLimits/updated":
 		var n struct{ RateLimits json.RawMessage }
 		json.Unmarshal(m.Params, &n)
@@ -961,6 +1064,7 @@ func (p *codexProcess) handle(m codexMessage) {
 func (p *codexProcess) describeItem(raw json.RawMessage) string {
 	var it struct {
 		Type, ID, Command, Server, Tool, Query, Prompt, Path string
+		Kind, AgentPath                                      string
 		Arguments                                            json.RawMessage
 		Changes                                              []struct{ Path string }
 	}
@@ -984,7 +1088,20 @@ func (p *codexProcess) describeItem(raw json.RawMessage) string {
 	case "webSearch":
 		return "WebSearch: " + truncate(it.Query, 200)
 	case "collabAgentToolCall":
-		return "Subagent: " + truncate(strings.Join(strings.Fields(it.Prompt), " "), 200)
+		what, ok := map[string]string{"wait": "Wait for subagents", "sendInput": "Message subagent", "sendMessage": "Message subagent",
+			"followupTask": "Message subagent", "resumeAgent": "Resume subagent", "closeAgent": "Close subagent",
+			"interruptAgent": "Interrupt subagent", "listAgents": "List subagents"}[it.Tool]
+		if !ok {
+			what = "Subagent"
+		}
+		if prompt := oneLine(it.Prompt); prompt != "" {
+			what += ": " + truncate(prompt, 200)
+		}
+		return what
+	case "subAgentActivity":
+		if it.Kind == "started" {
+			return "Subagent: " + path.Base(it.AgentPath)
+		}
 	case "imageView":
 		return "View image: " + it.Path
 	}
@@ -1016,8 +1133,18 @@ func (p *codexProcess) request(m codexMessage) {
 	id := "codex-" + strings.Trim(string(m.ID), `"`)
 	ask := func(r ApprovalRequest) {
 		r.ID = id
+		var on struct{ ThreadID string }
+		json.Unmarshal(m.Params, &on)
 		p.mu.Lock()
-		p.approvals[id] = codexApproval{id: m.ID, method: m.Method, params: m.Params}
+		p.approvals[id] = codexApproval{id: m.ID, method: m.Method, params: m.Params, thread: on.ThreadID}
+		// A subagent's request says which.
+		if t := p.task(on.ThreadID); t != nil && t.Kind == "agent" {
+			var in map[string]any
+			if json.Unmarshal(r.Input, &in) == nil && in != nil {
+				in["subagent"] = t.Description
+				r.Input, _ = json.Marshal(in)
+			}
+		}
 		p.mu.Unlock()
 		p.ev.Approval(r)
 		p.ev.Status("approval", p.thread)

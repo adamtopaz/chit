@@ -96,7 +96,13 @@ its permission requests with a tap.
   shows its todo list (Claude Code's todo tools, which chit turns on, or
   Codex's plan), and its tasks: commands running in the background and
   subagents, with how long each has run and what it's doing, or how it
-  ended. Tasks that ended go when the agent's next turn starts.
+  ended. Tasks that ended go when the agent's next turn starts. For Codex, a
+  command is in the background when Codex goes on, or ends its turn, while it
+  still runs. Claude Code starts a turn by itself when background work
+  finishes; Codex doesn't, so when a command or subagent finishes after
+  Codex's turn has ended, chit tells Codex what finished (the command's exit
+  code and the end of its output, or what the subagent said), which starts a
+  turn, and the conversation notes that it did.
 - **Usage.** Each agent's header shows how full its context is after its last
   turn. The Usage page shows each account's usage limits (Claude Code's
   5-hour and weekly windows, Codex's) and when each resets, once per account
