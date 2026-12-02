@@ -2,6 +2,7 @@
 // WebSocket connections of the hosts (one per machine) and of the web app.
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
+import { nextRun, parseCron, validZone } from "./cron";
 // The release this hub is, which hosts are compared with; see version.json.
 import release from "../../version.json";
 
@@ -102,6 +103,19 @@ CREATE TABLE IF NOT EXISTS limits (
   windows TEXT NOT NULL,                 -- JSON: [{name, used_percent, resets_at, blocked}]
   at INTEGER NOT NULL,
   PRIMARY KEY (machine_id, runtime)
+);
+-- Messages the human sends on a schedule, to an agent or a board.
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  target TEXT NOT NULL,                  -- agent:<id> or board:<name>
+  body TEXT NOT NULL,
+  cron TEXT NOT NULL,                    -- minute hour day-of-month month day-of-week
+  tz TEXT NOT NULL,                      -- the time zone the cron is in
+  enabled INTEGER NOT NULL DEFAULT 1,
+  next_at INTEGER,                       -- ms; null if it won't run again
+  last_at INTEGER,
+  created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
@@ -674,6 +688,7 @@ export class Hub extends DurableObject<Env> {
       limits: this.rows(`SELECT * FROM limits`).map((l) => this.limitsView(l)),
       agents: this.rows<AgentRow>(`SELECT * FROM agents ORDER BY name`).map((a) => this.agentView(a)),
       boards: this.rows(`SELECT name FROM boards ORDER BY name`).map((b) => b.name),
+      schedules: this.rows(`SELECT * FROM schedules ORDER BY name`).map((s) => this.scheduleView(s)),
       open_issues: this.openIssues(),
       agent_dms: this.rows<{ conv: string; last: number }>(
         `SELECT conv, MAX(id) AS last FROM messages WHERE conv LIKE 'dm:%' AND conv NOT LIKE '%:human' AND conv NOT LIKE 'dm:human:%' GROUP BY conv ORDER BY last DESC`,
@@ -998,7 +1013,8 @@ export class Hub extends DurableObject<Env> {
   private batchText(msgs: MessageRow[]): string {
     const h = this.humanName();
     const parts = msgs.map((m) => {
-      const from = m.sender === "human" ? `${h} (human)` : this.partyName(m.sender);
+      const sched = m.meta ? (JSON.parse(m.meta).schedule as { name?: string } | undefined) : undefined;
+      const from = m.sender === "human" ? (sched ? `${h} (human), sent on a schedule ("${sched.name}")` : `${h} (human)`) : this.partyName(m.sender);
       let where: string;
       if (m.conv.startsWith("board:")) {
         where = `#${m.conv.slice(6)}, posted by ${from}`;
@@ -1339,6 +1355,69 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true });
     }
 
+    if (path === "/api/schedules/preview" && method === "POST") {
+      const i = await input();
+      return json({ next: this.checkSchedule(str(i.cron, "cron", 200), str(i.tz, "tz", 100)) });
+    }
+    if (path === "/api/schedules" && method === "POST") {
+      const i = await input();
+      const nm = str(i.name, "name", 100).trim();
+      if (!nm) throw new HttpError(400, "a schedule needs a name");
+      const cron = str(i.cron, "cron", 200).trim();
+      const tz = str(i.tz, "tz", 100);
+      const runs = this.checkSchedule(cron, tz);
+      const id = crypto.randomUUID();
+      this.sql.exec(
+        `INSERT INTO schedules (id, name, target, body, cron, tz, enabled, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        nm,
+        this.checkTarget(i.target),
+        body(i.body),
+        cron,
+        tz,
+        i.enabled === false ? 0 : 1,
+        runs[0],
+        Date.now(),
+      );
+      this.armAlarm();
+      const v = this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, id)!);
+      this.broadcast({ type: "schedule", schedule: v });
+      return json(v, 201);
+    }
+    if ((m = path.match(/^\/api\/schedules\/([^/]+)(\/run)?$/))) {
+      const s = this.row(`SELECT * FROM schedules WHERE id = ?`, m[1]);
+      if (!s) throw new HttpError(404, "no such schedule");
+      if (m[2] && method === "POST") {
+        this.runSchedule(s);
+      } else if (!m[2] && method === "DELETE") {
+        this.sql.exec(`DELETE FROM schedules WHERE id = ?`, s.id);
+        this.armAlarm();
+        this.broadcast({ type: "schedule_removed", id: s.id });
+        return json({ ok: true });
+      } else if (!m[2] && method === "PATCH") {
+        const i = await input();
+        const cron = i.cron !== undefined ? str(i.cron, "cron", 200).trim() : (s.cron as string);
+        const tz = i.tz !== undefined ? str(i.tz, "tz", 100) : (s.tz as string);
+        const runs = this.checkSchedule(cron, tz);
+        const nm = i.name !== undefined ? str(i.name, "name", 100).trim() : (s.name as string);
+        if (!nm) throw new HttpError(400, "a schedule needs a name");
+        this.sql.exec(
+          `UPDATE schedules SET name = ?, target = ?, body = ?, cron = ?, tz = ?, enabled = ?, next_at = ? WHERE id = ?`,
+          nm,
+          i.target !== undefined ? this.checkTarget(i.target) : s.target,
+          i.body !== undefined ? body(i.body) : s.body,
+          cron,
+          tz,
+          i.enabled !== undefined ? (i.enabled === true ? 1 : 0) : s.enabled,
+          runs[0],
+          s.id,
+        );
+        this.armAlarm();
+      } else throw new HttpError(405, "method not allowed");
+      const v = this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, s.id)!);
+      this.broadcast({ type: "schedule", schedule: v });
+      return json(v);
+    }
     if (path === "/api/limits/refresh" && method === "POST") {
       // Hosts look up their accounts' limits again, and report them.
       let asked = 0;
@@ -1398,6 +1477,94 @@ export class Hub extends DurableObject<Env> {
     }
 
     throw new HttpError(404, "not found");
+  }
+
+  // ---------- schedules ----------
+
+  private scheduleView(s: Row) {
+    return {
+      id: s.id,
+      name: s.name,
+      target: s.target,
+      body: s.body,
+      cron: s.cron,
+      tz: s.tz,
+      enabled: !!s.enabled,
+      next_at: s.next_at,
+      last_at: s.last_at,
+      created_at: s.created_at,
+    };
+  }
+
+  // checkSchedule validates a schedule's timing, returning its next runs. A
+  // schedule may run at most every 5 minutes.
+  private checkSchedule(cron: string, tz: string): number[] {
+    if (!validZone(tz)) throw new HttpError(400, `unknown time zone ${tz}`);
+    let c;
+    try {
+      c = parseCron(cron);
+    } catch (e) {
+      throw new HttpError(400, e instanceof Error ? e.message : String(e));
+    }
+    const runs: number[] = [];
+    let t = Date.now();
+    for (let i = 0; i < 3; i++) {
+      const n = nextRun(c, tz, t);
+      if (n === null) break;
+      runs.push(n);
+      t = n;
+    }
+    if (!runs.length) throw new HttpError(400, "that schedule never runs");
+    for (let i = 1; i < runs.length; i++) {
+      if (runs[i] - runs[i - 1] < 5 * 60_000) throw new HttpError(400, "a schedule may run at most every 5 minutes");
+    }
+    return runs;
+  }
+
+  private checkTarget(target: unknown): string {
+    const t = str(target, "target", 200);
+    if (t.startsWith("agent:")) {
+      if (!this.row(`SELECT 1 FROM agents WHERE id = ?`, t.slice(6))) throw new HttpError(404, "no such agent");
+      return t;
+    }
+    if (t.startsWith("board:")) return `board:${name(t.slice(6), "the board name")}`;
+    throw new HttpError(400, "target must be agent:<id> or board:<name>");
+  }
+
+  // armAlarm sets the object's alarm for the next schedule due.
+  private armAlarm() {
+    const next = this.row<{ t: number | null }>(`SELECT MIN(next_at) AS t FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL`)?.t;
+    if (next) this.ctx.storage.setAlarm(next);
+    else this.ctx.storage.deleteAlarm();
+  }
+
+  // runSchedule sends a schedule's message, as the human's, marked scheduled.
+  private runSchedule(s: Row) {
+    const target = s.target as string;
+    const conv = target.startsWith("agent:") ? dmConv(target.slice(6), "human") : target;
+    if (target.startsWith("board:")) this.ensureBoard(target.slice(6));
+    this.post({ conv, sender: "human", kind: "message", body: s.body as string, meta: { schedule: { id: s.id, name: s.name } } });
+    this.sql.exec(`UPDATE schedules SET last_at = ? WHERE id = ?`, Date.now(), s.id);
+  }
+
+  // The alarm runs the schedules that are due, once each however late, and
+  // sets the next.
+  async alarm() {
+    const now = Date.now();
+    for (const s of this.rows(`SELECT * FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL AND next_at <= ?`, now + 1000)) {
+      let next: number | null = null;
+      try {
+        next = nextRun(parseCron(s.cron as string), s.tz as string, now);
+      } catch {
+        next = null;
+      }
+      this.sql.exec(`UPDATE schedules SET next_at = ? WHERE id = ?`, next, s.id);
+      const target = s.target as string;
+      if (target.startsWith("agent:") && !this.row(`SELECT 1 FROM agents WHERE id = ?`, target.slice(6))) continue;
+      this.runSchedule(s);
+      this.broadcast({ type: "schedule", schedule: this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, s.id)!) });
+    }
+    this.armAlarm();
   }
 
   // answerApproval passes the human's decision to the agent's host: allow or
@@ -1471,6 +1638,11 @@ export class Hub extends DurableObject<Env> {
   }
 
   private deleteAgent(a: AgentRow) {
+    for (const s of this.rows(`SELECT id FROM schedules WHERE target = ?`, `agent:${a.id}`)) {
+      this.sql.exec(`DELETE FROM schedules WHERE id = ?`, s.id);
+      this.broadcast({ type: "schedule_removed", id: s.id });
+    }
+    this.armAlarm();
     this.sql.exec(`DELETE FROM agents WHERE id = ?`, a.id);
     this.sql.exec(`DELETE FROM deliveries WHERE agent_id = ?`, a.id);
     this.sql.exec(`UPDATE approvals SET status = 'expired' WHERE agent_id = ? AND status = 'pending'`, a.id);

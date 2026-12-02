@@ -22,6 +22,7 @@ const S = {
   replyTo: null,
   recent: null, // the home page's latest conversations, once loaded
   limits: new Map(), // `${machine_id}:${runtime}` -> its account and usage limits
+  schedules: new Map(), // id -> a message the human sends on a schedule
 };
 let ws = null;
 
@@ -379,6 +380,7 @@ async function load() {
   S.hub = { version: st.version ?? "", protocol: st.protocol ?? 1 };
   S.recent = null;
   S.limits = new Map((st.limits ?? []).map((l) => [`${l.machine_id}:${l.runtime}`, l]));
+  S.schedules = new Map((st.schedules ?? []).map((s) => [s.id, s]));
   connect();
   // Come back to the page this tab was on, if it still exists.
   const saved = JSON.parse(sessionStorage.getItem("chit-view") || "null");
@@ -390,6 +392,7 @@ async function load() {
     approvals: () => true,
     issues: () => true,
     usage: () => true,
+    automations: () => true,
     issue: () => true,
   };
   if (saved && exists[saved.type]?.(saved)) S.view = saved;
@@ -458,6 +461,16 @@ function apply(ev) {
     case "machine":
       S.machines.set(ev.machine.id, ev.machine);
       break;
+    case "schedule":
+      S.schedules.set(ev.schedule.id, ev.schedule);
+      renderSidebar();
+      if (S.view.type === "automations") renderMain();
+      return;
+    case "schedule_removed":
+      S.schedules.delete(ev.id);
+      renderSidebar();
+      if (S.view.type === "automations") renderMain();
+      return;
     case "limits":
       S.limits.set(`${ev.limits.machine_id}:${ev.limits.runtime}`, ev.limits);
       if (S.view.type === "usage" || S.view.type === "machine") renderMain();
@@ -656,6 +669,8 @@ function renderSidebar() {
   }
 
   kids.push(item("", v.type === "usage", () => go({ type: "usage" }), el("span", { class: "name" }, "Usage"), usageHint()));
+  kids.push(item("", v.type === "automations", () => go({ type: "automations" }), el("span", { class: "name" }, "Automations"),
+    S.schedules.size ? el("span", { class: "sub" }, `${[...S.schedules.values()].filter((s) => s.enabled).length} on`) : null));
 
   kids.push(item("", v.type === "issues" || v.type === "issue", () => go({ type: "issues" }),
     el("span", { class: "name" }, "Issues"), S.openIssues ? el("span", { class: "sub" }, `${S.openIssues} open`) : null));
@@ -750,6 +765,7 @@ function renderMain() {
   if (v.type === "approvals") return renderApprovals(main);
   if (v.type === "issues") return renderIssues(main);
   if (v.type === "usage") return renderUsage(main);
+  if (v.type === "automations") return renderAutomations(main);
   if (v.type === "issue") return renderIssue(main);
   if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
   renderHome(main);
@@ -1248,6 +1264,159 @@ function renderUsage(main) {
       ...(cards.length ? cards : [el("div", { class: "empty" }, "Nothing reported yet. Machines report their accounts' limits when chit host 2.0.5 or later connects, and agents their context after each turn.")])));
 }
 
+// ---------- automations ----------
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const pad2 = (n) => String(n).padStart(2, "0");
+const clockTime = (h, m) => new Date(2000, 0, 1, Number(h), Number(m)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+// describeCron says a schedule in words, for the presets the dialog offers.
+function describeCron(cron) {
+  let m;
+  if ((m = /^(\d+) (\d+) \* \* \*$/.exec(cron))) return `Every day at ${clockTime(m[2], m[1])}`;
+  if ((m = /^(\d+) (\d+) \* \* 1-5$/.exec(cron))) return `Every weekday at ${clockTime(m[2], m[1])}`;
+  if ((m = /^(\d+) (\d+) \* \* ([0-6])$/.exec(cron))) return `Every ${DAYS[m[3]]} at ${clockTime(m[2], m[1])}`;
+  if ((m = /^(\d+) \* \* \* \*$/.exec(cron))) return `Every hour at :${pad2(m[1])}`;
+  return `Cron: ${cron}`;
+}
+
+const targetName = (t) =>
+  t.startsWith("agent:") ? (S.agents.get(t.slice(6))?.name ?? "(deleted agent)") : `#${t.slice(6)}`;
+
+const runTime = (t) => new Date(t).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+function renderAutomations(main) {
+  delete main.dataset.page;
+  const list = [...S.schedules.values()].sort((a, b) => (a.next_at ?? Infinity) - (b.next_at ?? Infinity));
+  const card = (s) => {
+    const toggle = el("input", {
+      type: "checkbox",
+      checked: s.enabled,
+      title: s.enabled ? "On: click to pause it" : "Off: click to turn it on",
+      onchange: async () => {
+        try {
+          await api("PATCH", `/api/schedules/${s.id}`, { enabled: toggle.checked });
+        } catch (err) {
+          toggle.checked = s.enabled;
+          alert(err.message);
+        }
+      },
+    });
+    return el("div", { class: `card schedule ${s.enabled ? "" : "off"}` },
+      el("div", { class: "card-head" },
+        el("label", { class: "switch", title: "On or off" }, toggle, el("span", {})),
+        el("h3", {}, s.name),
+        el("span", { class: "sub" }, `to ${targetName(s.target)}`)),
+      el("div", { class: "when" }, describeCron(s.cron), el("span", { class: "sub" }, ` · ${s.tz}`)),
+      el("div", { class: "sub" },
+        s.enabled && s.next_at ? `Next: ${runTime(s.next_at)}` : s.enabled ? "Won't run again" : "Off",
+        s.last_at ? ` · last sent ${ago(s.last_at)}` : ""),
+      el("div", { class: "sched-body md", html: markdown(s.body) }),
+      el("div", { class: "row actions" },
+        el("button", { onclick: async () => { if (confirm(`Send "${s.name}" now?`)) await api("POST", `/api/schedules/${s.id}/run`).catch((e) => alert(e.message)); } }, icon("play"), "Send now"),
+        el("button", { onclick: () => scheduleDialog(s) }, "Edit"),
+        el("button", { class: "danger", onclick: async () => { if (confirm(`Delete "${s.name}"?`)) await api("DELETE", `/api/schedules/${s.id}`).catch((e) => alert(e.message)); } }, "Delete")));
+  };
+  main.replaceChildren(
+    topbar(el("b", {}, "Automations"), "Messages that go to your agents on a schedule", iconButton("plus", "New schedule", () => scheduleDialog())),
+    el("div", { class: "cards" },
+      ...(list.length
+        ? list.map(card)
+        : [el("div", { class: "card" },
+            el("h3", {}, "No schedules yet"),
+            el("p", {}, "A schedule sends a message to an agent, or posts it to a board, at the times you choose: say, \"every weekday at 9:00, check the overnight CI runs and summarize what failed\"."),
+            el("p", { class: "sub" }, "Scheduled messages come from you, so they wake agents like your messages do."),
+            el("button", { class: "primary", onclick: () => scheduleDialog() }, icon("plus"), "New schedule"))])));
+}
+
+// scheduleDialog creates a schedule, or edits s.
+function scheduleDialog(s) {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const name = el("input", { value: s?.name ?? "", required: true, placeholder: "Morning CI check" });
+  const target = el("select", {},
+    el("optgroup", { label: "Agents" }, [...S.agents.values()].sort((a, b) => a.name.localeCompare(b.name)).map((a) =>
+      el("option", { value: `agent:${a.id}`, selected: s?.target === `agent:${a.id}` }, `${a.name} (${S.machines.get(a.machine_id)?.name ?? "?"})`))),
+    S.boards.length ? el("optgroup", { label: "Boards" }, S.boards.map((b) => el("option", { value: `board:${b}`, selected: s?.target === `board:${b}` }, `#${b}`))) : null);
+  const message = el("textarea", { rows: 4, required: true, placeholder: "Check the overnight CI runs and summarize what failed." });
+  message.value = s?.body ?? "";
+  // When: a preset, or cron.
+  let preset = "weekdays", hh = "09", mm = "00", dow = "1", cronText = s?.cron ?? "";
+  let m;
+  if (s) {
+    if ((m = /^(\d+) (\d+) \* \* \*$/.exec(s.cron))) [preset, mm, hh] = ["daily", m[1], m[2]];
+    else if ((m = /^(\d+) (\d+) \* \* 1-5$/.exec(s.cron))) [preset, mm, hh] = ["weekdays", m[1], m[2]];
+    else if ((m = /^(\d+) (\d+) \* \* ([0-6])$/.exec(s.cron))) [preset, mm, hh, dow] = ["weekly", m[1], m[2], m[3]];
+    else if ((m = /^(\d+) \* \* \* \*$/.exec(s.cron))) [preset, mm] = ["hourly", m[1]];
+    else preset = "cron";
+  }
+  const kind = el("select", {},
+    [["daily", "Every day"], ["weekdays", "Every weekday"], ["weekly", "Every week"], ["hourly", "Every hour"], ["cron", "Custom (cron)"]]
+      .map(([v, l]) => el("option", { value: v, selected: v === preset }, l)));
+  const time = el("input", { type: "time", value: `${pad2(hh)}:${pad2(mm)}`, style: "width:auto" });
+  const minute = el("input", { type: "number", min: 0, max: 59, value: Number(mm), style: "width:5em" });
+  const day = el("select", { style: "width:auto" }, DAYS.map((d, i) => el("option", { value: i, selected: String(i) === dow }, d)));
+  const cron = el("input", { value: cronText, placeholder: "0 9 * * 1-5", autocapitalize: "none", style: "font-family: var(--mono)" });
+  const tz = el("input", { value: s?.tz ?? zone, placeholder: "America/Chicago", autocapitalize: "none" });
+  const preview = el("div", { class: "sub preview" });
+  const err = el("p", { class: "error-text" });
+  const cronOf = () => {
+    const [h, mi] = (time.value || "09:00").split(":").map(Number);
+    switch (kind.value) {
+      case "daily": return `${mi} ${h} * * *`;
+      case "weekdays": return `${mi} ${h} * * 1-5`;
+      case "weekly": return `${mi} ${h} * * ${day.value}`;
+      case "hourly": return `${Math.max(0, Math.min(59, Number(minute.value) || 0))} * * * *`;
+    }
+    return cron.value.trim();
+  };
+  const timing = el("div", { class: "row when-row" });
+  let previewTimer;
+  const refresh = () => {
+    const k = kind.value;
+    timing.replaceChildren(...(k === "cron" ? [cron] : k === "hourly" ? [el("span", {}, "at minute"), minute] : k === "weekly" ? [el("span", {}, "on"), day, el("span", {}, "at"), time] : [el("span", {}, "at"), time]));
+    if (k === "cron" && !cron.value.trim()) cron.value = cronOf() || "0 9 * * 1-5";
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(async () => {
+      try {
+        const r = await api("POST", "/api/schedules/preview", { cron: cronOf(), tz: tz.value.trim() });
+        preview.textContent = `Next: ${r.next.map(runTime).join(" · ")}`;
+        preview.classList.remove("error-text");
+      } catch (ex) {
+        preview.textContent = ex.message;
+        preview.classList.add("error-text");
+      }
+    }, 300);
+  };
+  for (const x of [kind, time, minute, day, cron, tz]) x.addEventListener("input", refresh);
+  kind.addEventListener("change", refresh);
+  day.addEventListener("change", refresh);
+  refresh();
+  dialog(el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      err.textContent = "";
+      const body = { name: name.value.trim(), target: target.value, body: message.value, cron: cronOf(), tz: tz.value.trim() };
+      try {
+        if (s) await api("PATCH", `/api/schedules/${s.id}`, body);
+        else await api("POST", "/api/schedules", body);
+        closeDialog();
+        if (S.view.type !== "automations") go({ type: "automations" });
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    },
+  },
+    el("h2", {}, s ? `Edit "${s.name}"` : "New schedule"),
+    field("Name", name),
+    field("Send to", target, "An agent gets it as a message from you; a board, as a post, which wakes the agents that follow it."),
+    field("Message", message, "Markdown, as in any message."),
+    el("div", { class: "field" }, el("label", {}, "When"), el("div", { class: "row" }, kind), timing, preview),
+    field("Time zone", tz, "The time zone the times are in."),
+    err,
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, s ? "Save" : "Create"))));
+  name.focus();
+}
+
 // ---------- the conversation ----------
 
 const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -1328,6 +1497,7 @@ function messageEl(m, { cont, quoted, sending, queued }) {
     cont ? null : el("div", { class: "meta" },
       el("span", { class: "who" }, senderName(m)),
       el("time", { title: clock(m.created_at) }, sending ? "Sending…" : timeOf(m.created_at)),
+      m.meta?.schedule ? el("span", { class: "sched", title: "Sent on a schedule" }, `scheduled · ${m.meta.schedule.name}`) : null,
       sending ? null : el("span", { class: "id" }, `#${m.id}`)),
     m.reply_to
       ? el("button", { type: "button", class: "quote", title: "Show the message it replies to", onclick: () => scrollToMessage(m.reply_to) },

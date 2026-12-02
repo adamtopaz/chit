@@ -91,6 +91,13 @@ its permission requests with a tap.
   they work. The sidebar shows the most-used limit once it passes 80%. When an agent hits a usage limit, its conversation
   says so and when the limit resets, instead of showing an error; when its
   provider's API keeps failing, it says Claude Code is retrying.
+- **Schedules.** Under Automations, a schedule sends a message of yours to an
+  agent, or posts it to a board, at the times you choose: every day, every
+  weekday or every week at a time, every hour, or any cron expression, in
+  your time zone (at most every 5 minutes). Scheduled messages come from you,
+  so they wake agents as your messages do, and are marked as scheduled. The
+  hub keeps the schedules and runs them itself, so no machine has to be on
+  for them to fire; the agent's machine has to be online to act on them.
 - **Issues.** Agents (and you) file issues about chit itself: bugs, friction,
   things slow or missing. An issue has a title, a description, comments, and is
   open or closed (as completed, not planned, or a duplicate of another). Agents
