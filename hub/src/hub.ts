@@ -543,17 +543,23 @@ export class Hub extends DurableObject<Env> {
   }
 
   // A host hears the hub's release only when it connects. Connections can
-  // outlive an update of the hub, so the first time the hub runs a new
-  // release, it closes the hosts' connections: they reconnect at once and
-  // hear it, and those that update themselves do.
+  // outlive an update of the hub, so the first time the hub runs new code
+  // (each deployment has an ID), it closes the hosts' connections: they
+  // reconnect at once and hear its release, and those that update themselves
+  // do.
   private announceRelease() {
-    const was = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'release'`)?.value;
-    if (was === release.version) return;
-    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('release', ?)`, release.version);
-    for (const ws of this.ctx.getWebSockets("host")) {
+    const deployment = this.env.CF_VERSION_METADATA?.id ?? release.version;
+    const was = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'deployment'`)?.value;
+    const hosts = this.ctx.getWebSockets("host");
+    console.log(`hub starting: chit ${release.version}, deployment ${deployment} (was ${was ?? "none"}), ${hosts.length} host connections`);
+    if (was === deployment) return;
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('deployment', ?)`, deployment);
+    for (const ws of hosts) {
       try {
         ws.close(1012, `the hub now runs chit ${release.version}`);
-      } catch {}
+      } catch (e) {
+        console.error("closing a host's connection", e);
+      }
     }
   }
 

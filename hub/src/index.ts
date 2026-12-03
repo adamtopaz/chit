@@ -21,6 +21,8 @@ export interface Env {
   // A hostname for webhooks, not behind Access, which serves only webhook
   // URLs, such as hooks.example.com.
   HOOKS_HOST?: string;
+  // The deployment's ID, from the version_metadata binding.
+  CF_VERSION_METADATA?: { id: string; tag?: string; timestamp?: string };
   // Push notifications (Web Push): the hub's VAPID key pair, base64url (the
   // private key is a secret), and a contact for the push services, an https:
   // or mailto: URL. Without the keys, the hub sends none.
