@@ -582,6 +582,17 @@ func TestClaudeQuestionsAndPlans(t *testing.T) {
 	if r := ev.waitFor(t, "output text"); r != `output text allow answers {"Which color?":"Red, Blue"}` {
 		t.Errorf("answered = %q", r)
 	}
+	// A note with an answer follows it, as a message Claude reads next.
+	p.Send("ASK again", nil)
+	ev.waitFor(t, "approval req-1 AskUserQuestion")
+	p.Answer("req-1", Answer{Allow: true, Note: "and use slash commands too", Answers: map[string][]string{"Which color?": {"Red"}}})
+	if r := ev.waitFor(t, "output text"); r != `output text allow answers {"Which color?":"Red"}` {
+		t.Errorf("answered with a note = %q", r)
+	}
+	if r := ev.waitFor(t, "output text"); !strings.Contains(r, "[chit] With their answers, the human said:\nand use slash commands too") {
+		t.Errorf("the note = %q", r)
+	}
+	ev.waitFor(t, "status idle")
 	// A plan: approved for a mode, or sent back.
 	p.Send("PLAN it", nil)
 	ev.waitFor(t, "approval req-1 ExitPlanMode")

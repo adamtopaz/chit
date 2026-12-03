@@ -71,6 +71,9 @@ its permission requests with a tap.
   - **Replying** to an agent that waits on you answers what it waits for: your
     reply denies the request, skips the questions, or sends the plan back,
     with your reply as the reason.
+  - A **note** typed on a card reaches the agent whatever you decide: as the
+    reason when you deny, skip or send a plan back, and as a message the
+    agent reads next when you allow, answer or approve.
   - Agents never need approval for chit's own tools.
 - **Attachments.** In a conversation with an agent, attach files with the
   paperclip, by pasting, or by dropping them on the message box (up to 10 to

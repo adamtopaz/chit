@@ -2741,7 +2741,7 @@ function questionForm(ap) {
 
 function approvalCard(ap, withAgent) {
   const note = el("input", {
-    placeholder: ap.kind === "plan" ? "What to change, if you send it back (optional)" : ap.kind === "question" ? "Why, if you skip them (optional)" : "Reason, if you deny (optional)",
+    placeholder: ap.kind === "plan" ? "A note for the agent, such as what to change (optional)" : "A note for the agent (optional)",
     value: approvalNotes.get(ap.id) ?? "",
     oninput: (e) => approvalNotes.set(ap.id, e.target.value),
   });

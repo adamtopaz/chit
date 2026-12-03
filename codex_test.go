@@ -204,6 +204,12 @@ func fakeCodex() {
 					map[string]any{"id": "name", "header": "Name", "question": "Your name?", "options": nil, "isSecret": true},
 				}})
 				reply = "answers: " + string(res)
+				if strings.Contains(text, "STAY") {
+					// The turn goes on, for a message to join it.
+					notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "text": reply}})
+					slow = turn
+					continue
+				}
 			case strings.Contains(text, "CHIT"):
 				var r struct{ Action string }
 				json.Unmarshal(ask("mcpServer/elicitation/request", map[string]any{"serverName": "chit", "message": "Allow?", "mode": "form"}), &r)
@@ -492,6 +498,15 @@ func TestCodexQuestionsAndSteering(t *testing.T) {
 	if got := ev.waitFor(t, "output text"); !strings.Contains(got, `answers: {"answers":{"color":{"answers":["Red"]},"name":{"answers":["Ada"]}}}`) {
 		t.Errorf("answers = %q", got)
 	}
+
+	// A note with answers is told to Codex in the turn.
+	p.Send("ASK and STAY", nil)
+	r = <-ev.got
+	p.Answer(r.ID, Answer{Allow: true, Note: "blue would do too", Answers: map[string][]string{"color": {"Red"}}})
+	if got := ev.waitFor(t, "output text steered"); got != "output text steered: [chit] With their answers, the human said:\nblue would do too" {
+		t.Errorf("note with answers = %q", got)
+	}
+	ev.waitFor(t, "status idle")
 
 	p.Send("a TOOL", nil)
 	r = <-ev.got

@@ -816,13 +816,21 @@ func (p *codexProcess) Answer(id string, a Answer) error {
 		return err
 	}
 	// Codex has no place for a note with a decision; tell it in the turn.
-	if !allow && strings.TrimSpace(note) != "" && turn != "" {
+	if note := strings.TrimSpace(note); note != "" && turn != "" {
+		question := ap.method == "item/tool/requestUserInput"
+		said := "The human denied that, and said:"
+		switch {
+		case question && allow:
+			said = "With their answers, the human said:"
+		case question:
+			said = "The human didn't answer your questions, and said:"
+		case allow:
+			said = "The human allowed that, and said:"
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		p.c.call(ctx, "turn/steer", map[string]any{"threadId": cmp.Or(ap.thread, p.thread), "expectedTurnId": turn,
-			"input": []any{map[string]any{"type": "text", "text": map[bool]string{
-				true:  "[chit] The human didn't answer your questions, and said: ",
-				false: "[chit] The human denied that, and said: "}[ap.method == "item/tool/requestUserInput"] + note}}}, nil)
+			"input": []any{map[string]any{"type": "text", "text": "[chit] " + said + "\n" + note}}}, nil)
 	}
 	p.mu.Lock()
 	status := p.restingStatus()

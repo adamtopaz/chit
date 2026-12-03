@@ -859,6 +859,19 @@ func (p *claudeProcess) Answer(id string, a Answer) error {
 	if err := p.write(controlResponse(id, decision, "")); err != nil {
 		return err
 	}
+	// A decision has no place for a note but a denial's message: a note with
+	// an answer, an allowed tool or an approved plan follows it, as a message
+	// Claude reads next.
+	if note != "" && a.Allow {
+		said := map[string]string{"AskUserQuestion": "With their answers, the human said:", "ExitPlanMode": "The human approved your plan, and said:"}[req.tool]
+		p.write(map[string]any{
+			"type":               "user",
+			"message":            map[string]any{"role": "user", "content": "[chit] " + cmp.Or(said, "The human allowed that, and said:") + "\n" + note},
+			"parent_tool_use_id": nil,
+			"priority":           "next",
+			"uuid":               newUUID(),
+		})
+	}
 	p.mu.Lock()
 	status := p.restingStatus()
 	p.mu.Unlock()
