@@ -588,6 +588,71 @@ function toggleSidebar() {
   localStorage.setItem("chit-sidebar", hidden ? "hidden" : "shown");
 }
 
+// On phones, a swipe opens the drawer (rightwards, anywhere) and closes it
+// (leftwards), the drawer following the finger; where it's let go, or how
+// fast, decides. A mostly vertical swipe still scrolls, and one on something
+// that scrolls sideways (a code block, a table) scrolls that, unless it's at
+// its start. Text fields and dialogs keep their swipes.
+(() => {
+  let g = null; // the swipe under way
+  const scrollsSideways = (el, dx) => {
+    for (; el && el !== document.body; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) {
+        if (dx > 0 ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1) return true;
+      }
+    }
+    return false;
+  };
+  const shownWidth = () => {
+    const side = document.getElementById("sidebar");
+    return Math.max(0, side.getBoundingClientRect().right);
+  };
+  document.addEventListener("touchstart", (e) => {
+    g = null;
+    const layout = document.querySelector(".layout");
+    if (!PHONE.matches || !layout || e.touches.length !== 1 || !document.getElementById("modal").hidden) return;
+    if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+    const t = e.touches[0];
+    g = { x: t.clientX, y: t.clientY, at: Date.now(), open: layout.classList.contains("nav-open"), target: e.target, dragging: false, decided: false, dx: 0 };
+  }, { passive: true });
+  document.addEventListener("touchmove", (e) => {
+    if (!g) return;
+    const t = e.touches[0];
+    const dx = t.clientX - g.x;
+    const dy = t.clientY - g.y;
+    const side = document.getElementById("sidebar");
+    if (!g.decided) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      g.decided = true;
+      g.dragging = Math.abs(dx) > Math.abs(dy) * 1.5 && (g.open ? dx < 0 : dx > 0) && (g.open || !scrollsSideways(g.target, dx));
+      if (!g.dragging) {
+        g = null;
+        return;
+      }
+      g.width = side.getBoundingClientRect().width;
+      side.style.transition = "none";
+      side.style.visibility = "visible";
+    }
+    e.preventDefault();
+    g.dx = dx;
+    const shown = Math.max(0, Math.min(g.width, (g.open ? g.width : 0) + dx));
+    side.style.transform = `translateX(${shown - g.width}px)`;
+  }, { passive: false });
+  const end = (e) => {
+    if (!g?.dragging) return (g = null);
+    // A drag isn't a tap: no click on what it started on.
+    if (e.cancelable) e.preventDefault();
+    const side = document.getElementById("sidebar");
+    const speed = g.dx / Math.max(1, Date.now() - g.at); // px per ms
+    const open = Math.abs(speed) > 0.5 ? speed > 0 : shownWidth() > g.width / 2;
+    side.style.transition = side.style.transform = side.style.visibility = "";
+    document.querySelector(".layout").classList.toggle("nav-open", open);
+    g = null;
+  };
+  document.addEventListener("touchend", end, { passive: false });
+  document.addEventListener("touchcancel", end, { passive: false });
+})();
+
 // Crossing between the two layouts (turning a tablet, resizing a window)
 // closes the drawer, and the header's button changes to match.
 PHONE.addEventListener("change", () => {

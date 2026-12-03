@@ -108,6 +108,8 @@ its permission requests with a tap.
   Codex's turn has ended, chit tells Codex what finished (the command's exit
   code and the end of its output, or what the subagent said), which starts a
   turn, and the conversation notes that it did.
+- **On phones**, the sidebar is a drawer: swipe right to open it, left to
+  close it, or use the menu button.
 - **Search.** Ctrl+K (⌘K on a Mac), or the magnifier at the top of the
   sidebar, finds pages, agents, machines and boards as you type, and the
   messages and issues with your words; Enter or a tap opens one, and a
