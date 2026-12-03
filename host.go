@@ -648,6 +648,7 @@ func (h *host) writeMCPConfig(cfg agentConfig) (string, error) {
 // time, in order, on its own goroutine; the runtime reports events directly.
 type agent struct {
 	h   *host
+	id  string // never changes, so it's read without the lock
 	ops chan func()
 
 	mu        sync.Mutex
@@ -670,7 +671,7 @@ type agent struct {
 }
 
 func newAgent(h *host, cfg agentConfig) *agent {
-	a := &agent{h: h, ops: make(chan func(), 256), cfg: cfg, rt: runtimes[cfg.Runtime], status: "stopped",
+	a := &agent{h: h, id: cfg.ID, ops: make(chan func(), 256), cfg: cfg, rt: runtimes[cfg.Runtime], status: "stopped",
 		approvals: map[string]map[string]any{}}
 	if cfg.SessionID != nil {
 		a.session = *cfg.SessionID
@@ -687,13 +688,16 @@ func (a *agent) do(op func()) {
 	select {
 	case a.ops <- op:
 	default:
-		log.Printf("agent %s: too many pending operations; dropping one", a.cfg.Name)
+		a.mu.Lock()
+		name := a.cfg.Name
+		a.mu.Unlock()
+		log.Printf("agent %s: too many pending operations; dropping one", name)
 	}
 }
 
 func (a *agent) report() {
 	a.mu.Lock()
-	msg := map[string]any{"type": "status", "agent": a.cfg.ID, "status": a.status, "session_id": a.session, "model": a.model}
+	msg := map[string]any{"type": "status", "agent": a.id, "status": a.status, "session_id": a.session, "model": a.model}
 	a.mu.Unlock()
 	a.h.send(msg)
 }
@@ -701,8 +705,9 @@ func (a *agent) report() {
 func (a *agent) fail(err string) {
 	a.mu.Lock()
 	a.status = "error"
+	session := a.session
 	a.mu.Unlock()
-	a.h.send(map[string]any{"type": "status", "agent": a.cfg.ID, "status": "error", "session_id": a.session, "error": err})
+	a.h.send(map[string]any{"type": "status", "agent": a.id, "status": "error", "session_id": session, "error": err})
 }
 
 // resync tells the hub this agent's state, after connecting or being added.
@@ -753,7 +758,7 @@ func (a *agent) Status(status, sessionID string) {
 }
 
 func (a *agent) Usage(u Usage) {
-	msg := map[string]any{"type": "usage", "agent": a.cfg.ID}
+	msg := map[string]any{"type": "usage", "agent": a.id}
 	if u.Context != nil {
 		msg["context"] = u.Context
 	}
@@ -768,7 +773,7 @@ func (a *agent) Notice(kind, text string, until int64) {
 	if until > 0 {
 		meta["until"] = until
 	}
-	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": "notice", "text": text, "meta": meta})
+	a.h.send(map[string]any{"type": "output", "agent": a.id, "kind": "notice", "text": text, "meta": meta})
 }
 
 // Live passes what the agent is doing on to the hub, at most every half
@@ -795,28 +800,28 @@ func (a *agent) Live(l Live) {
 		if l.Tasks == nil {
 			l.Tasks = []Task{}
 		}
-		a.h.send(map[string]any{"type": "live", "agent": a.cfg.ID, "todos": l.Todos, "tasks": l.Tasks})
+		a.h.send(map[string]any{"type": "live", "agent": a.id, "todos": l.Todos, "tasks": l.Tasks})
 	})
 }
 
 func (a *agent) Undelivered(tag string) {
-	a.h.send(map[string]any{"type": "undelivered", "agent": a.cfg.ID, "tag": tag})
+	a.h.send(map[string]any{"type": "undelivered", "agent": a.id, "tag": tag})
 }
 
 func (a *agent) Output(kind, text string) {
-	a.h.send(map[string]any{"type": "output", "agent": a.cfg.ID, "kind": kind, "text": text})
+	a.h.send(map[string]any{"type": "output", "agent": a.id, "kind": kind, "text": text})
 }
 
 func (a *agent) Model(name string) {
 	a.mu.Lock()
 	a.model = name
 	a.mu.Unlock()
-	a.h.send(map[string]any{"type": "model", "agent": a.cfg.ID, "model": name})
+	a.h.send(map[string]any{"type": "model", "agent": a.id, "model": name})
 }
 
 func (a *agent) Approval(r ApprovalRequest) {
 	id := "ap-" + rand.Text()
-	msg := map[string]any{"type": "approval", "agent": a.cfg.ID, "id": id, "tool": r.Tool, "input": r.Input,
+	msg := map[string]any{"type": "approval", "agent": a.id, "id": id, "tool": r.Tool, "input": r.Input,
 		"kind": cmp.Or(r.Kind, "tool"), "session": r.Session}
 	if len(r.Questions) > 0 {
 		msg["questions"] = r.Questions
@@ -922,7 +927,7 @@ func (a *agent) deliver(text string, steer bool, tag string, images []string) {
 	// Only the agent's own attachments, whatever path the hub names.
 	var ok []string
 	for _, path := range images {
-		if inAttachDir(a.cfg.ID, path) {
+		if inAttachDir(a.id, path) {
 			ok = append(ok, path)
 		}
 	}
@@ -1072,8 +1077,8 @@ func (a *agent) stopProcess() {
 
 func (a *agent) remove() {
 	a.stopProcess()
-	os.Remove(mcpConfigPath(a.cfg.ID))
-	if dir, err := attachDir(a.cfg.ID); err == nil {
+	os.Remove(mcpConfigPath(a.id))
+	if dir, err := attachDir(a.id); err == nil {
 		os.RemoveAll(dir)
 	}
 }

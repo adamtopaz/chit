@@ -596,6 +596,7 @@ func TestClaudeQuestionsAndPlans(t *testing.T) {
 		t.Errorf("plan sent back = %q", r)
 	}
 	// Between turns there's nothing to steer.
+	ev.waitFor(t, "status idle")
 	if err := p.Steer("and this", "7", nil); err != errNoTurn {
 		t.Errorf("steering between turns: %v", err)
 	}

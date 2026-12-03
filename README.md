@@ -334,7 +334,7 @@ it.
 
 ```
 nix develop                  # Go, Node and a wrangler that runs on NixOS
-go test ./...
+go test -race ./...         # the race detector finds unlocked state
 cd hub && npm install && npx tsc --noEmit
 echo 'ADMIN_TOKEN=a-long-local-token' > .dev.vars
 wrangler dev                 # the hub on http://localhost:8787
