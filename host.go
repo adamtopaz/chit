@@ -166,6 +166,8 @@ type host struct {
 
 	upd     *updater    // set with --auto-update, under systemd
 	closing atomic.Bool // it's about to run a new chit: start no agent processes
+	synced  chan struct{}
+	once    sync.Once // closes synced, at the hub's first sync
 }
 
 func newHost(cfg hostConfig) (*host, error) {
@@ -180,7 +182,7 @@ func newHost(cfg hostConfig) (*host, error) {
 	if err != nil {
 		exe = "chit"
 	}
-	return &host{cfg: cfg, idle: idle, chit: exe, out: make(chan []byte, 4096), agents: map[string]*agent{}}, nil
+	return &host{cfg: cfg, idle: idle, chit: exe, out: make(chan []byte, 4096), agents: map[string]*agent{}, synced: make(chan struct{})}, nil
 }
 
 // send queues a message for the hub; it waits in the queue while disconnected.
@@ -395,6 +397,7 @@ func (h *host) handle(m hubMessage) {
 	json.Unmarshal(m.Agent, &id)
 	switch m.Type {
 	case "sync":
+		h.once.Do(func() { close(h.synced) })
 		if h.upd != nil {
 			h.upd.hubVersion(m.Hub.Version)
 		} else if n := versionNotice(m.Hub.Version, m.Hub.Protocol); n != "" {

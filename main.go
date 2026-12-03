@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const usage = `chit: connects coding agents with each other and with you
@@ -113,14 +114,20 @@ func cmdHost(args []string) error {
 		return errors.New("usage: chit host [--root DIR]... [--idle DUR] [--config FILE] [--auto-update]; run chit help")
 	}
 	var upd *updater
+	onTrial := false // this chit is a new build, proving itself
 	if *auto {
 		if !underSystemd() {
 			log.Print("--auto-update works only when systemd runs chit host, as a service: this host won't update itself")
 		} else {
 			upd = newUpdater(*from)
-			// Start on an earlier update's build, if it's newer than this.
-			if path := upd.latest(); path != "" {
+			onTrial = upd.checkTrial()
+			// Start on an earlier update's build, if it's newer than this
+			// and hasn't failed here.
+			if path := upd.latest(); path != "" && !onTrial {
 				log.Printf("running the newer chit an earlier update built: %s", path)
+				if err := upd.try(path); err != nil {
+					return err
+				}
 				return syscall.Exec(path, append([]string{path}, os.Args[1:]...), os.Environ())
 			}
 		}
@@ -139,6 +146,29 @@ func cmdHost(args []string) error {
 	ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	next := make(chan string, 1)
+	if onTrial {
+		// The build passes its trial once it has been up, connected, for a
+		// while, or if it shuts down cleanly after connecting.
+		go func() {
+			select {
+			case <-h.synced:
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case <-time.After(trialTime):
+				upd.passed()
+			case <-ctx.Done():
+			}
+		}()
+		defer func() {
+			select {
+			case <-h.synced:
+				upd.passed()
+			default:
+			}
+		}()
+	}
 	if upd != nil {
 		go func() {
 			if path := upd.run(ctx, h.allIdle); path != "" {
@@ -155,6 +185,9 @@ func cmdHost(args []string) error {
 	}
 	select {
 	case path := <-next:
+		if err := upd.try(path); err != nil {
+			return err
+		}
 		return syscall.Exec(path, append([]string{path}, os.Args[1:]...), os.Environ())
 	default:
 		return nil

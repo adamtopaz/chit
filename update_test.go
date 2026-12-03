@@ -103,3 +103,55 @@ func TestAllIdle(t *testing.T) {
 		}
 	}
 }
+
+// A build that was being tried when another chit started failed: it's noted
+// as bad, and neither started on nor updated to again.
+func TestUpdateTrials(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	updateRetry = 50 * time.Millisecond
+	defer func() { updateRetry = time.Hour }()
+	fakeNix(t, "99.0.0")
+	u := newUpdater("github:example/chit")
+	u.hubVersion("99.0.0")
+	path := u.run(ctx, func() bool { return true })
+	if path == "" {
+		t.Fatal("no update")
+	}
+
+	// The host switches to it, which crashes: systemd starts this chit again.
+	if err := u.try(path); err != nil {
+		t.Fatal(err)
+	}
+	u2 := newUpdater("github:example/chit")
+	if u2.checkTrial() {
+		t.Error("this chit thinks it's on trial")
+	}
+	if !u2.isBad(path) || u2.trying() != "" {
+		t.Errorf("bad = %v, trying = %q", u2.isBad(path), u2.trying())
+	}
+	if p := u2.latest(); p != "" {
+		t.Errorf("started on the failed build %s", p)
+	}
+	// Updating finds the same build: it's skipped.
+	u2.hubVersion("99.0.0")
+	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	if p := u2.run(short, func() bool { return true }); p != "" {
+		t.Errorf("updated to the failed build %s", p)
+	}
+
+	// A build on trial that's this chit passes when it says so.
+	me := self()
+	if err := u2.try(me); err != nil {
+		t.Fatal(err)
+	}
+	if !u2.checkTrial() {
+		t.Error("this chit, on trial, doesn't know it")
+	}
+	u2.passed()
+	if u2.trying() != "" || u2.isBad(me) {
+		t.Errorf("after passing: trying = %q, bad = %v", u2.trying(), u2.isBad(me))
+	}
+}

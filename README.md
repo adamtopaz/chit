@@ -356,7 +356,14 @@ the host builds the new chit with Nix while it keeps running, and only if that
 worked does it disconnect, stop its agents' processes and run the new chit in
 its place. The build is kept in `~/.local/state/chit`, so after a restart the
 host starts on it. A build that fails, or isn't newer, is tried again an hour
-later. A host started by hand never updates itself. Restarting the host stops
+later. A host started by hand never updates itself.
+
+Each switch to a new build is a trial: the build has to stay up, connected to
+the hub, for 5 minutes, or shut down cleanly after connecting. If it crashes
+before then, systemd starts the service's own chit again, which sees that the
+build failed, notes it as bad and stays as it is: no restart loop. The host
+won't switch to that build again, and waits for the next release. To try a
+bad build again, delete `~/.local/state/chit/bad` and restart the service. Restarting the host stops
 its agents' processes; each agent resumes its session at its next message.
 
 ### What agents can and can't see

@@ -24,10 +24,22 @@ import (
 // The build is kept as a link in chit's state folder, which also keeps Nix
 // from collecting it, so after a reboot the host starts on the latest build
 // at once.
+//
+// Each switch to a build is a trial. Before it, the host notes the build as
+// being tried; the build proves itself by staying up, connected to the hub,
+// for a while, or by shutting down cleanly after connecting. If a host starts
+// and finds another build being tried, that build failed (it crashed, and
+// systemd started the service's own chit again): it's noted as bad, never
+// switched to again, and the host stays on the chit it is, until a newer
+// release comes.
 
 // defaultUpdateFlake is where updates come from. The host names it, never the
 // hub: what a host runs is the machine's decision.
 const defaultUpdateFlake = "github:adamtopaz/chit"
+
+// trialTime is how long a new build has to stay up, connected to the hub,
+// to prove itself.
+var trialTime = 5 * time.Minute
 
 // updateRetry is how long the host waits after an update that failed, or
 // found nothing newer, before trying again (sooner if the hub's version
@@ -113,6 +125,8 @@ func (u *updater) run(ctx context.Context, idle func() bool) string {
 		switch {
 		case err != nil:
 			log.Printf("couldn't update chit: %v; trying again in %v", err, updateRetry)
+		case u.isBad(path):
+			log.Printf("chit %s (%s) failed to start here before; waiting for a newer release", got, path)
 		case compareVersions(got, version) <= 0:
 			log.Printf("the newest chit at %s is %s, no newer than this; trying again in %v", u.flake, got, updateRetry)
 		default:
@@ -176,7 +190,7 @@ func built(link string) (string, string, error) {
 // service still names an older chit.
 func (u *updater) latest() string {
 	path, v, err := built(u.link)
-	if err != nil || compareVersions(v, version) <= 0 {
+	if err != nil || compareVersions(v, version) <= 0 || u.isBad(path) {
 		return ""
 	}
 	self, _ := os.Executable()
@@ -186,6 +200,76 @@ func (u *updater) latest() string {
 		}
 	}
 	return path
+}
+
+// ---------- trials ----------
+
+func (u *updater) file(name string) string { return filepath.Join(filepath.Dir(u.link), name) }
+
+// self is the path of the running chit, with links resolved.
+func self() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if s, err := filepath.EvalSymlinks(exe); err == nil {
+		return s
+	}
+	return exe
+}
+
+// try notes a build as being tried, before switching to it.
+func (u *updater) try(path string) error {
+	if err := os.MkdirAll(filepath.Dir(u.link), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(u.file("trying"), []byte(path+"\n"), 0o600)
+}
+
+func (u *updater) trying() string {
+	b, _ := os.ReadFile(u.file("trying"))
+	return strings.TrimSpace(string(b))
+}
+
+// isBad says whether a build failed to start here before.
+func (u *updater) isBad(path string) bool {
+	b, _ := os.ReadFile(u.file("bad"))
+	for _, l := range strings.Split(string(b), "\n") {
+		if l != "" && l == path {
+			return true
+		}
+	}
+	return false
+}
+
+// checkTrial looks at the trial a host starting finds: if it's another
+// build's, that build failed, and is noted as bad. It returns whether this
+// chit is the one on trial.
+func (u *updater) checkTrial() bool {
+	t := u.trying()
+	if t == "" {
+		return false
+	}
+	if t == self() {
+		return true
+	}
+	log.Printf("chit at %s didn't start properly; staying on this one (chit %s), and not switching to that build again", t, version)
+	b, _ := os.ReadFile(u.file("bad"))
+	lines := append(strings.Fields(string(b)), t)
+	if len(lines) > 10 {
+		lines = lines[len(lines)-10:]
+	}
+	os.WriteFile(u.file("bad"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	os.Remove(u.file("trying"))
+	return false
+}
+
+// passed ends this build's trial: it works.
+func (u *updater) passed() {
+	if u.trying() == self() {
+		os.Remove(u.file("trying"))
+		log.Printf("chit %s works here", version)
+	}
 }
 
 // idle says whether none of the host's agents is in a turn, waiting for the
