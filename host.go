@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -162,6 +163,9 @@ type host struct {
 	mu           sync.Mutex
 	agents       map[string]*agent
 	limitsProbed time.Time // when probeLimits last ran
+
+	upd     *updater    // set with --auto-update, under systemd
+	closing atomic.Bool // it's about to run a new chit: start no agent processes
 }
 
 func newHost(cfg hostConfig) (*host, error) {
@@ -391,7 +395,9 @@ func (h *host) handle(m hubMessage) {
 	json.Unmarshal(m.Agent, &id)
 	switch m.Type {
 	case "sync":
-		if n := versionNotice(m.Hub.Version, m.Hub.Protocol); n != "" {
+		if h.upd != nil {
+			h.upd.hubVersion(m.Hub.Version)
+		} else if n := versionNotice(m.Hub.Version, m.Hub.Protocol); n != "" {
 			log.Print(n)
 		}
 		keep := map[string]bool{}
@@ -845,6 +851,9 @@ func (a *agent) Approval(r ApprovalRequest) {
 // meanwhile, and it doesn't hold a.mu while the runtime starts: a runtime may
 // report events (its session, its model) before Start returns.
 func (a *agent) ensureRunning() (Process, error) {
+	if a.h.closing.Load() {
+		return nil, errors.New("chit host is restarting to update itself; send the message again in a moment")
+	}
 	a.mu.Lock()
 	if a.proc != nil {
 		select {

@@ -309,6 +309,31 @@ chit.nixosModules.default
 chit doesn't write that file, so after rotating the machine's tokens, put the
 new join code there.
 
+Or, on a machine that has joined already, run the host as a systemd user
+service with home-manager. It keeps using `~/.config/chit/host.json`, which
+chit updates itself when tokens are rotated, and with lingering it starts at
+boot, before you log in:
+
+```nix
+# NixOS
+users.users.alice.linger = true;
+
+# home-manager
+systemd.user.services.chit-host = {
+  Unit.Description = "chit host";
+  Service = {
+    ExecStart = "${inputs.chit.packages.${pkgs.system}.default}/bin/chit host --auto-update";
+    Restart = "always";
+    RestartSec = 5;
+    KillMode = "mixed";
+    TimeoutStopSec = 30;
+    # The agents' PATH: claude, codex and the rest, and nix for updates.
+    Environment = [ "PATH=/home/alice/.nix-profile/bin:/etc/profiles/per-user/alice/bin:/run/wrappers/bin:/run/current-system/sw/bin" ];
+  };
+  Install.WantedBy = [ "default.target" ];
+};
+```
+
 ### Updating a machine
 
 The web app shows the hub's version of chit next to its name, and each
@@ -322,7 +347,16 @@ nix run --refresh github:adamtopaz/chit -- host
 ```
 
 (`--refresh` makes Nix fetch the latest commit instead of using its cached
-copy.) On NixOS, update the flake input and switch. Restarting the host stops
+copy.) On NixOS, update the flake input and switch.
+
+A host that systemd runs can update itself instead: with `--auto-update` (the
+module's `autoUpdate`), when the hub runs a newer chit and none of the
+machine's agents is in a turn, waiting for you or running background work,
+the host builds the new chit with Nix while it keeps running, and only if that
+worked does it disconnect, stop its agents' processes and run the new chit in
+its place. The build is kept in `~/.local/state/chit`, so after a restart the
+host starts on it. A build that fails, or isn't newer, is tried again an hour
+later. A host started by hand never updates itself. Restarting the host stops
 its agents' processes; each agent resumes its session at its next message.
 
 ### What agents can and can't see

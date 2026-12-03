@@ -20,7 +20,7 @@ import (
 
 const usage = `chit: connects coding agents with each other and with you
 
-  chit host [--root DIR]... [--idle DUR] [--config FILE]
+  chit host [--root DIR]... [--idle DUR] [--config FILE] [--auto-update]
               connect to the hub and run this machine's agents. The first
               time, it asks for the join code that the hub's web app shows
               when you add a machine (Machines, +), and saves this machine's
@@ -32,6 +32,11 @@ const usage = `chit: connects coding agents with each other and with you
               with no turn or background task running, for DUR (default
               30m; 0 never); its next message resumes its session. Both are
               saved in the configuration.
+              --auto-update, when systemd runs chit host as a service, keeps
+              it on the hub's release: when the hub runs a newer chit and the
+              agents are idle, it builds that with Nix (from
+              github:adamtopaz/chit, or --update-from FLAKE) and runs it in
+              its place. A host started by hand never updates itself.
   chit mcp    the MCP server that gives an agent chit's tools; chit host
               starts it for each agent
   chit version
@@ -101,9 +106,24 @@ func cmdHost(args []string) error {
 	var roots multiFlag
 	config := fs.String("config", defaultConfigPath(), "")
 	idle := fs.String("idle", "", "")
+	auto := fs.Bool("auto-update", false, "")
+	from := fs.String("update-from", defaultUpdateFlake, "")
 	fs.Var(&roots, "root", "")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
-		return errors.New("usage: chit host [--root DIR]... [--idle DUR] [--config FILE]; run chit help")
+		return errors.New("usage: chit host [--root DIR]... [--idle DUR] [--config FILE] [--auto-update]; run chit help")
+	}
+	var upd *updater
+	if *auto {
+		if !underSystemd() {
+			log.Print("--auto-update works only when systemd runs chit host, as a service: this host won't update itself")
+		} else {
+			upd = newUpdater(*from)
+			// Start on an earlier update's build, if it's newer than this.
+			if path := upd.latest(); path != "" {
+				log.Printf("running the newer chit an earlier update built: %s", path)
+				return syscall.Exec(path, append([]string{path}, os.Args[1:]...), os.Environ())
+			}
+		}
 	}
 	cfg, err := setupHost(*config, roots, *idle, os.Stdin)
 	if err != nil {
@@ -113,9 +133,32 @@ func cmdHost(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	h.upd = upd
+	base, restart := context.WithCancel(context.Background())
+	defer restart()
+	ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return h.run(ctx)
+	next := make(chan string, 1)
+	if upd != nil {
+		go func() {
+			if path := upd.run(ctx, h.allIdle); path != "" {
+				// Disconnect and stop the agents (run returns once it has),
+				// then run the new chit in this process's place.
+				h.closing.Store(true)
+				next <- path
+				restart()
+			}
+		}()
+	}
+	if err := h.run(ctx); err != nil {
+		return err
+	}
+	select {
+	case path := <-next:
+		return syscall.Exec(path, append([]string{path}, os.Args[1:]...), os.Environ())
+	default:
+		return nil
+	}
 }
 
 // setupHost loads the configuration at path, asking for a join code on in if

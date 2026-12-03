@@ -55,6 +55,16 @@ in
         isn't idle. "0" never stops it.
       '';
     };
+    autoUpdate = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Keep the host on the hub's release: when the hub runs a newer chit and
+        the agents are idle, the host builds it with Nix (from
+        github:adamtopaz/chit) and runs it in its own place. The build is kept
+        in the user's ~/.local/state/chit, so a restart starts on it.
+      '';
+    };
     path = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [ ];
@@ -89,7 +99,7 @@ in
       serviceConfig = {
         User = cfg.user;
         WorkingDirectory = home;
-        ExecStart = "${lib.getExe cfg.package} host --config ${configFile}";
+        ExecStart = "${lib.getExe cfg.package} host --config ${configFile}" + lib.optionalString cfg.autoUpdate " --auto-update";
         Restart = "always";
         RestartSec = 5;
         # Let agents finish writing before they're stopped.
