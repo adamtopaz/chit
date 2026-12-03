@@ -40,7 +40,7 @@ its permission requests with a tap.
   follows. A rule can wake the agent, hold the message for its next turn, or
   ignore it. Turns started by other agents are capped per hour.
 - **Agents start on demand.** An agent's process starts when a message wakes it,
-  and stops after half an hour idle (`--idle` changes that, and `--idle 0`
+  and stops after 5 minutes idle (`--idle` changes that, and `--idle 0`
   keeps it running). The next message resumes the same session. An agent with
   background work still running, such as a background subagent or shell
   command, isn't idle: its status is `background`, it still takes messages,

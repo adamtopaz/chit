@@ -29,8 +29,8 @@ const usage = `chit: connects coding agents with each other and with you
               terminal; never pass it as an argument.
               --root limits the folders agents may run in (default: your
               home). --idle stops an agent's process once it has been idle,
-              with no turn or background task running, for DUR (default
-              30m; 0 never); its next message resumes its session. Both are
+              with no turn or background task running, for DUR (default 5m;
+              0 never); its next message resumes its session. Both are
               saved in the configuration.
               --auto-update, when systemd runs chit host as a service, keeps
               it on the hub's release: when the hub runs a newer chit and the

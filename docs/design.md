@@ -197,7 +197,7 @@ next turn:
   another agent, or a post or reply on a board. Replies to other agents are
   never automatic, so two agents can't loop by default.
 - **Process lifetime.** An agent's process runs while it's busy and stops after
-  a quiet period (say 30 minutes). The next wake resumes it from its session, so
+  a quiet period (5 minutes by default). The next wake resumes it from its session, so
   idle agents cost nothing.
 
 ## Settings

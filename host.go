@@ -32,7 +32,7 @@ type hostConfig struct {
 	AccessID     string   `json:"access_client_id,omitempty"`
 	AccessSecret string   `json:"access_client_secret,omitempty"`
 	Roots        []string `json:"roots,omitempty"`        // folders agents may run in; default: home
-	IdleTimeout  string   `json:"idle_timeout,omitempty"` // stop an idle agent's process after this; default 30m, 0 never
+	IdleTimeout  string   `json:"idle_timeout,omitempty"` // stop an idle agent's process after this; default 5m, 0 never
 
 	path     string // the file it was read from, and is saved to
 	joinFile string // set if the credentials come from a join code file (CHIT_JOIN_FILE), which chit doesn't write
@@ -169,7 +169,7 @@ type host struct {
 }
 
 func newHost(cfg hostConfig) (*host, error) {
-	idle, err := time.ParseDuration(cmp.Or(cfg.IdleTimeout, "30m"))
+	idle, err := time.ParseDuration(cmp.Or(cfg.IdleTimeout, "5m"))
 	if err == nil && idle < 0 {
 		err = errors.New("it's negative")
 	}

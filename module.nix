@@ -48,7 +48,7 @@ in
     };
     idleTimeout = lib.mkOption {
       type = lib.types.str;
-      default = "30m";
+      default = "5m";
       description = ''
         How long an idle agent's process keeps running before it's stopped; its
         next message resumes it. An agent with background tasks still running
