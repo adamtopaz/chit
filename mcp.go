@@ -107,6 +107,16 @@ var mcpTools = []map[string]any{
 		}, "required": []string{"message"}},
 	},
 	{
+		"name": "notify_human",
+		"description": "Send the human a push notification, on their phone and computers, for something they'd want to know now: " +
+			"say, long work they're waiting on is done, or you're stuck until they act. It's also posted in your conversation with them. " +
+			"Not for every reply: they see your replies anyway. How many you may send an hour is set by the human.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"text":   map[string]any{"type": "string", "description": "What to tell them, in a sentence or two of plain text"},
+			"urgent": map[string]any{"type": "boolean", "description": "Deliver it at once even to a phone that's asleep; otherwise it may wait a few minutes. For what can't wait."},
+		}, "required": []string{"text"}},
+	},
+	{
 		"name":        "list_schedules",
 		"description": "List the messages you've scheduled, with their IDs and when each goes next.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
@@ -172,6 +182,8 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		// Schedules.
 		Message, At, Cron, TZ, Name, ID string
 		InMinutes                       *float64 `json:"in_minutes"`
+		// Notifications.
+		Urgent bool
 	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -310,6 +322,15 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("Scheduled %q (ID %s): %s.", s.Name, s.ID, s.when()), nil
+	case "notify_human":
+		var n struct{ Devices int }
+		if err := c.call("POST", "notify", map[string]any{"text": a.Text, "urgent": a.Urgent}, &n); err != nil {
+			return "", err
+		}
+		if n.Devices == 0 {
+			return "Posted in your conversation with the human. No device took a notification: none is set up, you're muted, or they were looking at your conversation.", nil
+		}
+		return fmt.Sprintf("Sent to %d device%s, and posted in your conversation with the human.", n.Devices, map[bool]string{true: "", false: "s"}[n.Devices == 1]), nil
 	case "list_schedules":
 		var list []scheduleDoc
 		if err := c.call("GET", "schedules", nil, &list); err != nil {

@@ -507,3 +507,11 @@ details.section .section-body { padding-top: 12px; }
   .chip.attach { padding: 6px 11px; }
   .chip.attach svg.i { width: 16px; height: 16px; }
 }
+
+/* Notifications: the page, and an agent's notification in a conversation. */
+.push-flags { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.push-agent { padding: 6px 0; border-top: 1px solid var(--line); }
+.push-agent:first-of-type { border-top: 0; }
+.push-status:empty { display: none; }
+.msg .notified { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--accent); margin: 2px 0 3px; }
+.msg .notified svg.i { width: 12px; height: 12px; }

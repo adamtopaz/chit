@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -536,5 +537,37 @@ func TestMCPSchedules(t *testing.T) {
 	}
 	if s, err := c.tool("cancel_schedule", json.RawMessage(`{"id":"s1"}`)); s != "Cancelled." || err != nil {
 		t.Errorf("cancel = %q, %v", s, err)
+	}
+}
+
+func TestMCPNotify(t *testing.T) {
+	var seen []string
+	devices := 2
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seen = append(seen, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		if devices < 0 {
+			w.WriteHeader(429)
+			w.Write([]byte(`{"error":"You've sent 6 notifications in the last hour, your limit; adam sees your replies anyway."}`))
+			return
+		}
+		w.Write([]byte(`{"devices":` + strconv.Itoa(devices) + `}`))
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "t", http: hub.Client()}
+	s, err := c.tool("notify_human", json.RawMessage(`{"text":"The build is green.","urgent":true}`))
+	if err != nil || s != "Sent to 2 devices, and posted in your conversation with the human." {
+		t.Errorf("notify = %q, %v", s, err)
+	}
+	if want := `POST /api/agent/notify {"text":"The build is green.","urgent":true}`; seen[0] != want {
+		t.Errorf("hub saw %q, want %q", seen[0], want)
+	}
+	devices = 0
+	if s, _ := c.tool("notify_human", json.RawMessage(`{"text":"x"}`)); !strings.HasPrefix(s, "Posted in your conversation with the human. No device") {
+		t.Errorf("no devices = %q", s)
+	}
+	devices = -1
+	if _, err := c.tool("notify_human", json.RawMessage(`{"text":"x"}`)); err == nil || !strings.Contains(err.Error(), "your limit") {
+		t.Errorf("over the limit: %v", err)
 	}
 }

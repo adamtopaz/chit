@@ -103,6 +103,20 @@ its permission requests with a tap.
   Codex's turn has ended, chit tells Codex what finished (the command's exit
   code and the end of its output, or what the subagent said), which starts a
   turn, and the conversation notes that it did.
+- **Push notifications.** On the Notifications page, turn notifications on
+  for each device you use: your computer's browser, or your phone (on an
+  iPhone or iPad, from chit added to the Home Screen: in Safari, Share, then
+  Add to Home Screen). You get one when an agent needs you (an approval, a
+  question or a plan to approve, with what it wants, such as the command), and
+  when an agent sends you one with its `notify_human` tool, which also posts
+  it in your conversation with that agent. How many an agent may send an hour
+  is in its settings, under Automations (6 by default; 0 for none). Each
+  device takes either kind or both; each agent can be muted; and none comes
+  about the conversation in front of you. Tapping one opens the agent. The
+  hub encrypts each notification for the device it goes to, so the push
+  services (Apple's, Google's, Mozilla's) don't see what it says. Approvals,
+  and what an agent marks urgent, are sent as urgent: delivered at once even
+  to a phone that's asleep, where others may wait a few minutes.
 - **Usage.** Each agent's header shows how full its context is after its last
   turn. The Usage page shows each account's usage limits (Claude Code's
   5-hour and weekly windows, Codex's) and when each resets, once per account
@@ -183,6 +197,21 @@ For webhooks (below), give the hub a second hostname that Access doesn't
 cover, and tell it which: add `--domain hooks.example.com --var
 HOOKS_HOST:hooks.example.com`. That hostname serves webhook URLs and nothing
 else, not even the web app; the main hostname stays behind Access.
+
+For push notifications, the hub needs a VAPID key pair, which identifies it
+to the push services. Make one (with Node 20 or later), keep it with your
+deployment's secrets, and give it to the hub as secrets; with
+`VAPID_SUBJECT`, a contact for the push services, such as your hub's URL:
+
+```
+node -e 'const k = require("crypto").generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+  console.log(JSON.stringify({ VAPID_PRIVATE_KEY: k.d, VAPID_PUBLIC_KEY: Buffer.concat([Buffer.from([4]),
+  Buffer.from(k.x, "base64url"), Buffer.from(k.y, "base64url")]).toString("base64url") }))' > push.json
+npx wrangler deploy … --secrets-file push.json --var VAPID_SUBJECT:https://chit.example.com
+```
+
+Don't change the keys once devices take notifications: they'd have to be
+turned on again.
 
 ### Logging in
 

@@ -3,6 +3,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
 import { nextRun, parseCron, validZone } from "./cron";
+import { sendPush, type Vapid } from "./push";
 // The release this hub is, which hosts are compared with; see version.json.
 import release from "../../version.json";
 
@@ -153,6 +154,19 @@ CREATE TABLE IF NOT EXISTS schedules (
   last_at INTEGER,
   created_at INTEGER NOT NULL
 );
+-- The human's devices that take push notifications, and which kinds.
+CREATE TABLE IF NOT EXISTS push_devices (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  endpoint TEXT NOT NULL UNIQUE,         -- the push service's URL for the device
+  p256dh TEXT NOT NULL,                  -- the device's key, to encrypt for it
+  auth TEXT NOT NULL,
+  needs INTEGER NOT NULL DEFAULT 1,      -- when an agent needs the human: an approval, a question or a plan
+  agent INTEGER NOT NULL DEFAULT 1,      -- when an agent notifies the human with notify_human
+  created_at INTEGER NOT NULL,
+  last_ok INTEGER,
+  last_error TEXT
+);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -170,16 +184,18 @@ const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 // Automation is whether and how an agent may schedule messages: not at all,
 // one-off messages, or recurring ones too; to itself only, or to any agent or
 // board; with how many at once, how often a recurring one may run (minutes),
-// and after how many days a recurring one stops (0: never).
+// and after how many days a recurring one stops (0: never). Also how many
+// push notifications an hour it may send the human (0: none).
 interface Automation {
   mode: "none" | "once" | "recurring";
   targets: "self" | "any";
   max: number;
   min_interval: number;
   expire_days: number;
+  notify: number;
 }
 
-const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7 };
+const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6 };
 
 function parseAutomation(v: unknown): Automation {
   const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
@@ -192,6 +208,7 @@ function parseAutomation(v: unknown): Automation {
     max: int(o.max, 1, 100, d.max),
     min_interval: int(o.min_interval, 5, 10080, d.min_interval),
     expire_days: int(o.expire_days, 0, 365, d.expire_days),
+    notify: int(o.notify, 0, 60, d.notify),
   };
 }
 const MAX_BODY = 64 * 1024;
@@ -262,10 +279,57 @@ interface AgentRow {
   usage: string | null; // JSON: how full its context is, and its account's limits, as last reported
   automation: string | null; // JSON: whether and how it may schedule messages (see parseAutomation)
   live: string | null; // JSON: what it's doing beside its replies: {todos, tasks}, as its host last said
+  push_muted: number; // 1 if the human gets no push notifications about it
   status: string;
   token_gen: number;
   created_at: number;
   last_active: number | null;
+}
+
+interface PushDeviceRow {
+  id: string;
+  name: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  needs: number;
+  agent: number;
+  created_at: number;
+  last_ok: number | null;
+  last_error: string | null;
+}
+
+// versionAtLeast says whether a version, such as 2.0.10, is min or later.
+function versionAtLeast(v: string, min: string): boolean {
+  const a = v.split(/[.\-+ ]/).slice(0, 3).map(Number);
+  const b = min.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
+// approvalPreview says in a line what an agent waits for: the command it
+// wants to run, the file it wants to change, its question or its plan.
+function approvalPreview(tool: string, input: unknown, kind: string, meta: { questions?: unknown[]; plan?: string }): string {
+  const i = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  const line = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  if (kind === "question") {
+    const qs = (meta.questions ?? []) as { question?: string }[];
+    const more = qs.length > 1 ? ` (and ${qs.length - 1} more)` : "";
+    return `Asks: ${line(qs[0]?.question) || "a question"}${more}`;
+  }
+  if (kind === "plan") {
+    const first = (meta.plan ?? "").split("\n").map((l) => l.replace(/^[#>*\-\s]+/, "").trim()).find(Boolean);
+    return first ? `Has a plan for you to approve: ${line(first)}` : "Has a plan for you to approve";
+  }
+  if ((tool === "Bash" || tool === "Shell") && i.command) return `Wants to run: ${line(i.command)}`;
+  if (i.file_path) return `Wants to use ${tool} on ${line(i.file_path)}`;
+  if (Array.isArray(i.files) && i.files.length) return `Wants to edit ${line(i.files.join(", "))}`;
+  if (i.url) return `Wants to use ${tool}: ${line(i.url)}`;
+  return `Wants to use ${tool}`;
 }
 
 interface MessageRow {
@@ -468,6 +532,9 @@ export class Hub extends DurableObject<Env> {
     if (!this.row(`SELECT 1 FROM pragma_table_info('approvals') WHERE name = 'kind'`)) {
       this.sql.exec(`ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'tool'`);
       this.sql.exec(`ALTER TABLE approvals ADD COLUMN meta TEXT`);
+    }
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'push_muted'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN push_muted INTEGER NOT NULL DEFAULT 0`);
     }
     // Keep-alive pings from hosts and browsers are answered without waking us.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -743,6 +810,7 @@ export class Hub extends DurableObject<Env> {
       automation: parseAutomation(a.automation ? JSON.parse(a.automation) : null),
       live: a.live ? JSON.parse(a.live) : { todos: [], tasks: [] },
       paused: !!a.paused,
+      push_muted: !!a.push_muted,
       // { context: {used, max, at}, limits: {windows: [{name, used_percent, resets_at, blocked}], at} }
       usage: a.usage ? JSON.parse(a.usage) : null,
       // Your messages to it that wait for its next turn, and how many messages
@@ -903,11 +971,22 @@ export class Hub extends DurableObject<Env> {
       settings: JSON.parse(a.settings),
       session_id: a.session_id,
       token: await this.agentToken(a),
-      instructions: this.instructions(a.name, wake, !!a.maintainer, parseAutomation(a.automation ? JSON.parse(a.automation) : null)),
+      instructions: this.instructions(a.name, wake, !!a.maintainer, parseAutomation(a.automation ? JSON.parse(a.automation) : null), versionAtLeast(this.hostVersion(a.machine_id), "2.0.10")),
     };
   }
 
-  private instructions(agent: string, wake: Wake, maintainer = false, auto: Automation = DEFAULT_AUTOMATION): string {
+  // The version of chit a machine's host last said it runs.
+  private hostVersion(machine: string): string {
+    const m = this.row<{ info: string | null }>(`SELECT info FROM machines WHERE id = ?`, machine);
+    try {
+      return String((m?.info ? JSON.parse(m.info) : {}).version ?? "");
+    } catch {
+      return "";
+    }
+  }
+
+  // notifyTool says whether the agent's host has notify_human (2.0.10 on).
+  private instructions(agent: string, wake: Wake, maintainer = false, auto: Automation = DEFAULT_AUTOMATION, notifyTool = true): string {
     const h = this.humanName();
     const boards = Object.keys(wake.boards);
     return [
@@ -924,6 +1003,9 @@ export class Hub extends DurableObject<Env> {
           `${auto.targets === "self" ? "to yourself only" : "to yourself, another agent or a board"}; for example, to check back on something later instead of waiting for it. ` +
           `At most ${auto.max} at once${auto.mode === "recurring" ? `; a recurring one runs at most every ${auto.min_interval} minutes${auto.expire_days ? ` and stops after ${auto.expire_days} days` : ""}` : ""}. ` +
           `list_schedules shows yours, and cancel_schedule removes one. ${h} sees them, and can change or remove them.`,
+      auto.notify > 0 && notifyTool
+        ? `You may send ${h} a push notification with notify_human, at most ${auto.notify} an hour, for something they'd want to know now: say, long work they're waiting on is done, or you're stuck until they act. Not for every reply: they see your replies anyway.`
+        : "",
     ]
       .filter(Boolean)
       .join("\n");
@@ -1261,6 +1343,65 @@ export class Hub extends DurableObject<Env> {
     return this.humanApi(req, path, url);
   }
 
+  // ---------- push notifications ----------
+
+  private vapid(): Vapid | null {
+    const { VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey } = this.env;
+    if (!publicKey || !privateKey) return null;
+    return { publicKey, privateKey, subject: this.env.VAPID_SUBJECT || "https://github.com/adamtopaz/chit" };
+  }
+
+  // Whether the human is looking at an agent's conversation, in a browser
+  // that's in front: then they need no notification. Browsers say what they
+  // show, and say it again every minute while it's in front.
+  private looking(agentId: string): boolean {
+    const now = Date.now();
+    return this.ctx.getWebSockets("human").some((ws) => {
+      const v = ws.deserializeAttachment() as { view?: string; visible?: boolean; at?: number } | null;
+      return !!v?.visible && v.view === `agent:${agentId}` && now - (v.at ?? 0) < 150_000;
+    });
+  }
+
+  // notify sends a push notification about an agent to the human's devices
+  // that take that kind: "needs" (it needs them) or "agent" (it notifies
+  // them), unless it's muted or they're looking at it. It returns how many
+  // devices took it.
+  private async notify(kind: "needs" | "agent", a: AgentRow, body: string, urgent: boolean): Promise<number> {
+    const vapid = this.vapid();
+    if (!vapid || a.push_muted || this.looking(a.id)) return 0;
+    const devices = this.rows<PushDeviceRow>(`SELECT * FROM push_devices WHERE ${kind === "needs" ? "needs" : "agent"} = 1`);
+    const message = { title: a.name, body: body.slice(0, 300), url: `/?agent=${encodeURIComponent(a.id)}`, tag: `${kind}:${a.id}` };
+    const sent = await Promise.all(devices.map((d) => this.pushTo(d, message, vapid, urgent)));
+    return sent.filter(Boolean).length;
+  }
+
+  // pushTo sends one device a notification. A device whose subscription is
+  // gone (the browser unsubscribed, or the app was removed) is forgotten.
+  private async pushTo(d: PushDeviceRow, message: unknown, vapid: Vapid, urgent: boolean): Promise<boolean> {
+    let error: string;
+    try {
+      const res = await sendPush(d, message, vapid, { urgency: urgent ? "high" : "normal", ttl: 24 * 3600 });
+      const text = await res.text();
+      if (res.status === 404 || res.status === 410) {
+        this.sql.exec(`DELETE FROM push_devices WHERE id = ?`, d.id);
+        return false;
+      }
+      if (res.ok) {
+        this.sql.exec(`UPDATE push_devices SET last_ok = ?, last_error = NULL WHERE id = ?`, Date.now(), d.id);
+        return true;
+      }
+      error = `${res.status} ${text.slice(0, 200)}`.trim();
+    } catch (e) {
+      error = String(e).slice(0, 200);
+    }
+    this.sql.exec(`UPDATE push_devices SET last_error = ? WHERE id = ?`, error, d.id);
+    return false;
+  }
+
+  private deviceView(d: PushDeviceRow) {
+    return { id: d.id, name: d.name, needs: !!d.needs, agent: !!d.agent, created_at: d.created_at, last_ok: d.last_ok, last_error: d.last_error };
+  }
+
   // ---------- the human's API ----------
 
   private async humanApi(req: Request, path: string, url: URL): Promise<Response> {
@@ -1475,6 +1616,7 @@ export class Hub extends DurableObject<Env> {
         if (i.wake !== undefined) this.sql.exec(`UPDATE agents SET wake = ? WHERE id = ?`, JSON.stringify(parseWake(i.wake)), a.id);
         if (i.maintainer !== undefined) this.sql.exec(`UPDATE agents SET maintainer = ? WHERE id = ?`, i.maintainer === true ? 1 : 0, a.id);
         if (i.automation !== undefined) this.sql.exec(`UPDATE agents SET automation = ? WHERE id = ?`, JSON.stringify(parseAutomation(i.automation)), a.id);
+        if (i.push_muted !== undefined) this.sql.exec(`UPDATE agents SET push_muted = ? WHERE id = ?`, i.push_muted === true ? 1 : 0, a.id);
         const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!;
         await this.upsertToHost(fresh);
         this.broadcast({ type: "agent", agent: this.agentView(fresh) });
@@ -1624,6 +1766,50 @@ export class Hub extends DurableObject<Env> {
       const v = this.scheduleView(this.row(`SELECT * FROM schedules WHERE id = ?`, s.id)!);
       this.broadcast({ type: "schedule", schedule: v });
       return json(v);
+    }
+    // Push notifications: the hub's key, for browsers to subscribe with, and
+    // the devices that take them.
+    if (path === "/api/push" && method === "GET") {
+      return json({ key: this.vapid()?.publicKey ?? null, devices: this.rows<PushDeviceRow>(`SELECT * FROM push_devices ORDER BY created_at`).map((d) => this.deviceView(d)) });
+    }
+    if (path === "/api/push/devices" && method === "POST") {
+      const i = await input();
+      const endpoint = str(i.endpoint, "endpoint", 2048);
+      const keys = (i.keys ?? {}) as Record<string, unknown>;
+      const p256dh = str(keys.p256dh, "keys.p256dh", 200);
+      const auth = str(keys.auth, "keys.auth", 100);
+      if (!/^https:\/\//.test(endpoint)) throw new HttpError(400, "endpoint must be an https URL");
+      const old = this.row<PushDeviceRow>(`SELECT * FROM push_devices WHERE endpoint = ?`, endpoint);
+      const id = old?.id ?? crypto.randomUUID();
+      const devName = i.name === undefined ? old?.name ?? "Device" : str(i.name, "name", 60);
+      if (old) {
+        this.sql.exec(`UPDATE push_devices SET name = ?, p256dh = ?, auth = ? WHERE id = ?`, devName, p256dh, auth, id);
+      } else {
+        this.sql.exec(`INSERT INTO push_devices (id, name, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?, ?)`, id, devName, endpoint, p256dh, auth, Date.now());
+      }
+      return json(this.deviceView(this.row<PushDeviceRow>(`SELECT * FROM push_devices WHERE id = ?`, id)!), old ? 200 : 201);
+    }
+    if ((m = path.match(/^\/api\/push\/devices\/([^/]+)(\/test)?$/))) {
+      const d = this.row<PushDeviceRow>(`SELECT * FROM push_devices WHERE id = ?`, m[1]);
+      if (!d) throw new HttpError(404, "no such device");
+      if (m[2] && method === "POST") {
+        const vapid = this.vapid();
+        if (!vapid) throw new HttpError(503, "this hub has no VAPID keys, so it can't send notifications");
+        const ok = await this.pushTo(d, { title: "chit", body: "Notifications work on this device.", url: "/", tag: "test" }, vapid, true);
+        const fresh = this.row<PushDeviceRow>(`SELECT * FROM push_devices WHERE id = ?`, d.id);
+        return json({ ok, error: ok ? null : fresh ? fresh.last_error : "the push service says this device's subscription is gone" });
+      }
+      if (!m[2] && method === "PATCH") {
+        const i = await input();
+        if (i.name !== undefined) this.sql.exec(`UPDATE push_devices SET name = ? WHERE id = ?`, str(i.name, "name", 60), d.id);
+        if (i.needs !== undefined) this.sql.exec(`UPDATE push_devices SET needs = ? WHERE id = ?`, i.needs === true ? 1 : 0, d.id);
+        if (i.agent !== undefined) this.sql.exec(`UPDATE push_devices SET agent = ? WHERE id = ?`, i.agent === true ? 1 : 0, d.id);
+        return json(this.deviceView(this.row<PushDeviceRow>(`SELECT * FROM push_devices WHERE id = ?`, d.id)!));
+      }
+      if (!m[2] && method === "DELETE") {
+        this.sql.exec(`DELETE FROM push_devices WHERE id = ?`, d.id);
+        return json({ ok: true });
+      }
     }
     if (path === "/api/limits/refresh" && method === "POST") {
       // Hosts look up their accounts' limits again, and report them.
@@ -2392,6 +2578,28 @@ export class Hub extends DurableObject<Env> {
         })),
       );
     }
+    if (op === "notify" && req.method === "POST") {
+      // A push notification to the human, posted in the agent's conversation
+      // with them too, within the limit the human set.
+      const i = await input();
+      const text = str(i.text, "text", 1000).trim();
+      if (!text) throw new HttpError(400, "text is empty");
+      const limit = parseAutomation(me.automation ? JSON.parse(me.automation) : null).notify;
+      const h = this.humanName();
+      if (limit <= 0) throw new HttpError(403, `${h} hasn't allowed you to send push notifications.`);
+      const conv = dmConv(me.id, "human");
+      const recent = this.row<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM messages WHERE conv = ? AND sender = ? AND created_at > ? AND meta LIKE '%"notify":true%'`,
+        conv,
+        me.id,
+        Date.now() - 3600_000,
+      )!.n;
+      if (recent >= limit) throw new HttpError(429, `You've sent ${recent} notifications in the last hour, your limit; ${h} sees your replies anyway.`);
+      const urgent = i.urgent === true;
+      this.post({ conv, sender: me.id, kind: "message", body: text, meta: { notify: true, urgent } });
+      const devices = await this.notify("agent", me, text, urgent);
+      return json({ devices });
+    }
     if (op === "schedules" && req.method === "GET") {
       return json(this.rows(`SELECT * FROM schedules WHERE created_by = ? ORDER BY next_at`, me.id).map((s) => ({
         ...this.scheduleView(s),
@@ -2497,6 +2705,14 @@ export class Hub extends DurableObject<Env> {
 
   async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) {
     const att = ws.deserializeAttachment() as { kind: string; machine?: string } | null;
+    if (att?.kind === "human" && typeof data === "string") {
+      // What a browser shows, and whether it's in front.
+      try {
+        const v = JSON.parse(data) as { type?: string; view?: unknown; visible?: unknown };
+        if (v.type === "view") ws.serializeAttachment({ kind: "human", view: String(v.view ?? "").slice(0, 100), visible: v.visible === true, at: Date.now() });
+      } catch {}
+      return;
+    }
     if (att?.kind !== "host" || typeof data !== "string") return;
     let msg: Record<string, unknown>;
     try {
@@ -2695,6 +2911,9 @@ export class Hub extends DurableObject<Env> {
         );
         this.setStatus(a, "approval");
         this.broadcast({ type: "approval", approval: this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, id)!) });
+        // The human hears of it, unless the agent already waits for them.
+        const waiting = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM approvals WHERE agent_id = ? AND status = 'pending'`, a.id)!.n;
+        if (waiting === 1) await this.notify("needs", a, approvalPreview(String(msg.tool ?? "?"), msg.input, kind, meta), true);
         return;
       }
     }

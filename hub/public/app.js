@@ -153,6 +153,7 @@ const ICONS = {
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
   clip: '<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   terminal: '<path d="M4 17l6-5-6-5M12 19h8"/>',
@@ -400,9 +401,19 @@ async function load() {
     issues: () => true,
     usage: () => true,
     automations: () => true,
+    notifications: () => true,
     issue: () => true,
   };
   if (saved && exists[saved.type]?.(saved)) S.view = saved;
+  // A tapped notification opens its agent.
+  const wanted = new URLSearchParams(location.search).get("agent");
+  if (wanted) {
+    if (S.agents.has(wanted)) {
+      S.view = { type: "agent", id: wanted };
+      sessionStorage.setItem("chit-view", JSON.stringify(S.view));
+    }
+    history.replaceState(null, "", "/");
+  }
   // After a reconnection, conversations loaded before it may lack what came
   // meanwhile: forget them, so each loads afresh when it's next opened. The
   // one on screen reloads now.
@@ -416,7 +427,10 @@ function connect() {
   const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`);
   ws = sock;
   let ping;
-  sock.onopen = () => (ping = setInterval(() => sock.readyState === 1 && sock.send("ping"), 25000));
+  sock.onopen = () => {
+    ping = setInterval(() => sock.readyState === 1 && sock.send("ping"), 25000);
+    reportView();
+  };
   sock.onmessage = (e) => {
     if (e.data === "pong") return;
     try {
@@ -520,7 +534,11 @@ function apply(ev) {
   else render();
 }
 
+// A notification from the page itself, while it's in the background, for a
+// browser that doesn't take push notifications from the hub (those come
+// either way, so this one would be a second).
 function notify(text) {
+  if (localStorage.getItem("chit-push-device")) return;
   if (document.hidden && "Notification" in window && Notification.permission === "granted") {
     new Notification("chit", { body: text, icon: "/icon.svg" });
   }
@@ -537,6 +555,8 @@ async function loadMessages(conv) {
 }
 
 function go(view) {
+  // The notifications page loads afresh each time: devices change elsewhere.
+  if (view.type === "notifications") S.push = S.pushMsg = null;
   S.view = view;
   S.replyTo = null;
   sessionStorage.setItem("chit-view", JSON.stringify(view));
@@ -547,6 +567,7 @@ function go(view) {
   }
   document.querySelector(".layout")?.classList.remove("nav-open");
   render();
+  reportView();
 }
 
 // ---------- rendering ----------
@@ -687,6 +708,8 @@ function renderSidebar() {
   kids.push(item("", v.type === "automations", () => go({ type: "automations" }), el("span", { class: "name" }, "Automations"),
     S.schedules.size ? el("span", { class: "sub" }, `${[...S.schedules.values()].filter((s) => s.enabled).length} on`) : null));
 
+  kids.push(item("", v.type === "notifications", () => go({ type: "notifications" }), el("span", { class: "name" }, "Notifications")));
+
   kids.push(item("", v.type === "issues" || v.type === "issue", () => go({ type: "issues" }),
     el("span", { class: "name" }, "Issues"), S.openIssues ? el("span", { class: "sub" }, `${S.openIssues} open`) : null));
 
@@ -744,9 +767,6 @@ function renderSidebar() {
     el("div", { class: "footer" }, el("span", {}, S.human),
       el("span", {},
         S.access ? null : el("button", { class: "link", onclick: passkeysDialog }, "Passkeys"),
-        "Notification" in window && Notification.permission === "default"
-          ? el("button", { class: "link", onclick: () => Notification.requestPermission().then(renderSidebar) }, "Notifications")
-          : null,
         el("button", {
           class: "link",
           onclick: async () => {
@@ -781,6 +801,7 @@ function renderMain() {
   if (v.type === "issues") return renderIssues(main);
   if (v.type === "usage") return renderUsage(main);
   if (v.type === "automations") return renderAutomations(main);
+  if (v.type === "notifications") return renderNotifications(main);
   if (v.type === "issue") return renderIssue(main);
   if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
   renderHome(main);
@@ -1453,6 +1474,163 @@ function renderUsage(main) {
       ...(cards.length ? cards : [el("div", { class: "empty" }, "Nothing reported yet. Machines report their accounts' limits when chit host 2.0.5 or later connects, and agents their context after each turn.")])));
 }
 
+// ---------- notifications ----------
+
+// Push notifications reach a device through its browser's push service; on
+// iPhone and iPad, only through the app added to the Home Screen.
+const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const installed = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+
+function keyBytes(b64) {
+  const s = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+// This device's subscription, if it has one.
+async function pushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+
+// Turns notifications on for this device: the browser asks you, subscribes
+// with the hub's key, and the hub keeps where to send them.
+async function pushOn(key) {
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") {
+    throw new Error(perm === "denied" ? "Notifications are blocked for chit: allow them in your browser's or phone's settings, then try again." : "You didn't allow notifications.");
+  }
+  const reg = await navigator.serviceWorker.ready;
+  const want = keyBytes(key);
+  let sub = await reg.pushManager.getSubscription();
+  // A subscription made with another key won't take the hub's notifications.
+  if (sub && !sameBytes(new Uint8Array(sub.options.applicationServerKey ?? new ArrayBuffer(0)), want)) {
+    await sub.unsubscribe();
+    sub = null;
+  }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+  const d = await api("POST", "/api/push/devices", { ...sub.toJSON(), name: deviceName() });
+  localStorage.setItem("chit-push-device", d.id);
+  return d;
+}
+
+async function pushOff() {
+  const id = localStorage.getItem("chit-push-device");
+  if (id) await api("DELETE", `/api/push/devices/${encodeURIComponent(id)}`).catch(() => {});
+  localStorage.removeItem("chit-push-device");
+  await (await pushSubscription())?.unsubscribe();
+}
+
+// What the page shows: the hub's key and devices, and whether this device
+// has a subscription.
+async function refreshPush() {
+  try {
+    const [hub, sub] = await Promise.all([api("GET", "/api/push"), pushSubscription().catch(() => null)]);
+    S.push = { ...hub, subscribed: !!sub };
+  } catch (e) {
+    S.push = { key: null, devices: [], subscribed: false, error: e.message };
+  }
+  if (S.view.type === "notifications") renderMain();
+}
+
+function renderNotifications(main) {
+  delete main.dataset.page;
+  const head = topbar(el("b", {}, "Notifications"), "Push notifications on your phone and computers");
+  if (!S.push) {
+    main.replaceChildren(head, el("div", { class: "cards" }, el("p", { class: "sub" }, "Loading…")));
+    S.pushLoading ??= refreshPush().finally(() => (S.pushLoading = null));
+    return;
+  }
+  const P = S.push;
+  const mineId = localStorage.getItem("chit-push-device");
+  const mine = P.subscribed ? P.devices.find((d) => d.id === mineId) : null;
+  // What the last thing done here came to: it stays as the page redraws.
+  const status = el("p", { class: `${S.pushMsg?.error ? "error-text" : "sub"} push-status` }, S.pushMsg?.text ?? "");
+  const run = async (what, f) => {
+    S.pushMsg = { text: `${what}…` };
+    renderMain();
+    try {
+      S.pushMsg = { text: (await f()) ?? "" };
+      await refreshPush();
+    } catch (e) {
+      S.pushMsg = { text: e.message, error: true };
+      renderMain();
+    }
+  };
+  const test = async (d) => {
+    const r = await api("POST", `/api/push/devices/${encodeURIComponent(d.id)}/test`);
+    if (!r.ok) throw new Error(`The push service refused it: ${r.error}`);
+    return `Sent a test to ${d.name}.`;
+  };
+
+  // This device.
+  let here;
+  if (P.error) {
+    here = [el("p", { class: "error-text" }, P.error)];
+  } else if (!P.key) {
+    here = [el("p", {}, "This hub can't send notifications yet: it needs VAPID keys. See \"Push notifications\" in chit's README.")];
+  } else if (isIOS() && !installed()) {
+    here = [el("p", {}, "On iPhone and iPad, notifications come to the chit app on your Home Screen: in Safari, tap Share, then Add to Home Screen. Open chit from there, and turn them on on this page.")];
+  } else if (!pushSupported()) {
+    here = [el("p", {}, "This browser can't take push notifications.")];
+  } else if (Notification.permission === "denied") {
+    here = [el("p", {}, "Notifications are blocked for chit in this browser. Allow them in its settings for this site (on a phone, in the phone's settings for the app), then come back.")];
+  } else if (mine) {
+    here = [el("p", {}, `On, as "${mine.name}".`),
+      el("div", { class: "row actions" },
+        el("button", { onclick: () => run("Sending a test", () => test(mine)) }, "Send a test"),
+        el("button", { onclick: () => run("Turning off", async () => (await pushOff(), "Turned off for this device.")) }, "Turn off"))];
+  } else {
+    here = [el("p", {}, "Off for this device."),
+      el("div", { class: "row actions" },
+        el("button", { class: "primary", onclick: () => run("Turning on", async () => test(await pushOn(P.key))) }, icon("bell"), "Turn on notifications"))];
+  }
+
+  // Every device.
+  const deviceCard = (d) => {
+    const flag = (key, label) => el("label", { class: "check" },
+      el("input", { type: "checkbox", checked: d[key], onchange: (e) => run("Saving", async () => (await api("PATCH", `/api/push/devices/${encodeURIComponent(d.id)}`, { [key]: e.target.checked }), "")) }),
+      label);
+    return el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, d.name), d.id === mine?.id ? el("span", { class: "pill" }, "this device") : null),
+      el("div", { class: "sub" }, `added ${ago(d.created_at)}`, d.last_ok ? ` · last notified ${ago(d.last_ok)}` : ""),
+      d.last_error ? el("div", { class: "error-text" }, `Last try failed: ${d.last_error}`) : null,
+      el("div", { class: "push-flags" },
+        flag("needs", "When an agent needs you: an approval, a question or a plan"),
+        flag("agent", "When an agent sends you one")),
+      el("div", { class: "row actions" },
+        el("button", { onclick: () => run("Sending a test", () => test(d)) }, "Send a test"),
+        el("button", { class: "danger", onclick: () => confirm(`Stop notifications to ${d.name}?`) && run("Removing", async () => {
+          if (d.id === mine?.id) await pushOff();
+          else await api("DELETE", `/api/push/devices/${encodeURIComponent(d.id)}`);
+          return `Removed ${d.name}.`;
+        }) }, "Remove")));
+  };
+
+  // Each agent.
+  const agents = [...S.agents.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const agentRowEl = (a) => el("label", { class: "check push-agent" },
+    el("input", { type: "checkbox", checked: !a.push_muted, onchange: (e) => run("Saving", async () => (await api("PATCH", `/api/agents/${a.id}`, { push_muted: !e.target.checked }), "")) }),
+    el("span", {}, el("b", {}, a.name), " ",
+      el("span", { class: "sub" }, a.automation?.notify ? `· may send you ${a.automation.notify} an hour` : "· can't send you any")));
+
+  main.replaceChildren(head,
+    el("div", { class: "cards" },
+      el("p", { class: "sub" }, "You get a notification when an agent needs you (an approval, a question or a plan to approve), and when an agent sends you one with its notify_human tool. None comes about the conversation in front of you."),
+      el("h2", { class: "section-title" }, "This device"),
+      el("div", { class: "card" }, ...here),
+      status,
+      el("h2", { class: "section-title" }, "Devices"),
+      ...(P.devices.length ? P.devices.map(deviceCard) : [el("p", { class: "sub" }, "No device takes notifications yet.")]),
+      el("h2", { class: "section-title" }, "Agents"),
+      el("div", { class: "card" },
+        el("p", { class: "sub" }, "Notifications about these agents. How many an agent may send you an hour is in its settings, under Automations."),
+        ...(agents.length ? agents.map(agentRowEl) : [el("p", { class: "sub" }, "No agents yet.")]))));
+}
+
 // ---------- automations ----------
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -1849,6 +2027,7 @@ function messageEl(m, { cont, quoted, sending, queued }) {
       ? el("button", { type: "button", class: "quote", title: "Show the message it replies to", onclick: () => scrollToMessage(m.reply_to) },
           el("b", {}, quoted ? senderName(quoted) : `#${m.reply_to}`), quoted ? ` ${snippet(quoted.body)}` : " an earlier message")
       : null,
+    m.meta?.notify ? el("div", { class: "notified", title: "Sent to your devices as a push notification" }, icon("bell"), m.meta.urgent ? "Urgent notification" : "Notification") : null,
     m.body?.trim() ? el("div", { class: "bubble md", html: markdown(m.body) }) : null,
     attachmentsEl(m.meta?.attachments ?? m.attachments),
     queued ? queuedActions(S.view.id, m) : null,
@@ -2793,13 +2972,14 @@ async function agentDialog({ machine, agent }) {
     [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
   const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
   // What it may schedule (see Automations).
-  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7 };
+  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6 };
   const auMode = el("select", {}, [["none", "Nothing"], ["once", "One-off messages (reminders)"], ["recurring", "One-off and recurring messages"]].map(([v, l]) => el("option", { value: v, selected: v === au.mode }, l)));
   const auTargets = el("select", {}, [["self", "Only to itself"], ["any", "To itself, other agents and boards"]].map(([v, l]) => el("option", { value: v, selected: v === au.targets }, l)));
   const num = (v, min, max) => el("input", { type: "number", min, max, value: v, style: "width:7em" });
   const auMax = num(au.max, 1, 100);
   const auInterval = num(au.min_interval, 5, 10080);
   const auExpire = num(au.expire_days, 0, 365);
+  const auNotify = num(au.notify ?? 6, 0, 60);
   const recurringOnly = el("div", {},
     field("A recurring message runs at most every (minutes)", auInterval),
     field("Recurring messages stop after (days)", auExpire, "0: never. You can turn one back on under Automations; then it's yours to keep."));
@@ -2811,8 +2991,9 @@ async function agentDialog({ machine, agent }) {
     field("It may schedule", auMode, "With the schedule_message tool: for example, a reminder to check back on a long job."),
     field("To", auTargets),
     field("At most this many at once", auMax),
-    recurringOnly);
-  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value) });
+    recurringOnly,
+    field("Push notifications it may send you, per hour", auNotify, "With the notify_human tool, for what you'd want to know now. 0: none. You get them on the devices you set up under Notifications."));
+  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value) });
   const danger = editing
     ? el("div", { class: "danger-zone" },
         el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),
@@ -2842,7 +3023,28 @@ async function agentDialog({ machine, agent }) {
 
 // ---------- start ----------
 
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  // A notification tapped while the app is open opens its agent.
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data?.type !== "open") return;
+    const id = new URL(e.data.url, location.origin).searchParams.get("agent");
+    if (id && S.agents.has(id)) go({ type: "agent", id });
+  });
+}
+
+// What this browser shows, and whether it's in front, so the hub sends no
+// notification about what you're looking at. It's said again every minute
+// while in front.
+function reportView() {
+  if (ws?.readyState !== 1) return;
+  const v = S.view;
+  ws.send(JSON.stringify({ type: "view", view: v.type === "agent" ? `agent:${v.id}` : v.type, visible: document.visibilityState === "visible" && document.hasFocus() }));
+}
+setInterval(() => document.visibilityState === "visible" && reportView(), 60000);
+addEventListener("focus", reportView);
+addEventListener("blur", reportView);
+document.addEventListener("visibilitychange", reportView);
 document.addEventListener("visibilitychange", () => {
   const conv = convOf(S.view);
   if (!document.hidden && conv && S.unread.get(conv)) {
