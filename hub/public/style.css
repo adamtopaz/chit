@@ -220,8 +220,16 @@ pre.secret { white-space: pre-wrap; margin: 0; }
 /* What the agent is doing: its todo list and tasks, at the end. */
 .live { display: flex; flex-direction: column; gap: 8px; max-width: 640px; }
 .todos { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 8px 12px; font-size: 14px; }
-.todos summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; list-style: none; }
-.todos summary::-webkit-details-marker { display: none; }
+.todos summary, .tasks-ended summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; list-style: none; }
+.todos summary::-webkit-details-marker, .tasks-ended summary::-webkit-details-marker { display: none; }
+/* Finished background commands and subagents, folded in one line. */
+.tasks-ended { font-size: 13px; }
+.tasks-ended > summary { padding: 4px 12px; color: var(--muted); }
+.tasks-ended > summary b { font-weight: 500; }
+.tasks-ended > summary .failed { color: var(--error); }
+.tasks-ended > summary::before { content: "▸"; font-size: 11px; transition: transform .12s; }
+.tasks-ended[open] > summary::before { transform: rotate(90deg); }
+.tasks-ended > .tasks { margin-top: 4px; }
 .todos summary::before { content: "▸"; font-size: 11px; color: var(--muted); transition: transform .12s; }
 .todos[open] summary::before { transform: rotate(90deg); }
 .todos ul { list-style: none; margin: 6px 0 2px; padding: 0; display: flex; flex-direction: column; gap: 3px; }

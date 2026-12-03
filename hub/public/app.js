@@ -2302,21 +2302,46 @@ function taskRow(t) {
 // tasks, as the agent keeps them.
 function liveEl(a) {
   const live = a?.live;
-  if (!live || (!live.todos?.length && !live.tasks?.length)) return null;
+  // Claude Code reports every command as a task, but a command in the
+  // foreground is just a tool call, shown in the conversation already: only
+  // background commands and subagents are shown here.
+  const tasks = (live?.tasks ?? []).filter((t) => t.background || t.kind !== "shell");
+  if (!live?.todos?.length && !tasks.length) return null;
+  // Whether a fold is open, remembered as the conversation redraws.
+  const fold = (key, cls, openByDefault, summary, body) => {
+    const k = `${a.id}:${key}`;
+    const box = el("details", { class: cls, open: liveOpen.get(k) ?? openByDefault }, el("summary", {}, ...summary), body);
+    box.addEventListener("toggle", () => liveOpen.set(k, box.open));
+    return box;
+  };
   const kids = [];
   if (live.todos?.length) {
     const done = live.todos.filter((t) => t.status === "completed").length;
     const all = done === live.todos.length;
-    const box = el("details", { class: "todos", open: !all },
-      el("summary", {}, el("b", {}, "Todo list"), el("span", { class: "sub" }, all ? `all ${done} done` : `${done} of ${live.todos.length} done`)),
+    // A list just finished folds itself, even if it was opened.
+    if (all && liveOpen.get(`${a.id}:todos-was`) === false) liveOpen.delete(`${a.id}:todos`);
+    liveOpen.set(`${a.id}:todos-was`, all);
+    kids.push(fold("todos", "todos", !all,
+      [el("b", {}, "Todo list"), el("span", { class: "sub" }, all ? `all ${done} done` : `${done} of ${live.todos.length} done`)],
       el("ul", {}, live.todos.map((t) => el("li", { class: `todo-${t.status}` },
         el("span", { class: "todo-mark" }, t.status === "completed" ? "✓" : t.status === "in_progress" ? "◐" : "○"),
-        el("span", {}, t.text)))));
-    kids.push(box);
+        el("span", {}, t.text))))));
   }
-  if (live.tasks?.length) kids.push(el("div", { class: "tasks" }, live.tasks.map(taskRow)));
+  const running = tasks.filter((t) => t.status === "running");
+  const ended = tasks.filter((t) => t.status !== "running");
+  if (running.length) kids.push(el("div", { class: "tasks" }, running.map(taskRow)));
+  if (ended.length) {
+    // How they ended: "2 finished: 1 completed, 1 failed".
+    const counts = ["completed", "failed", "stopped"].map((s) => [s, ended.filter((t) => t.status === s).length]).filter(([, n]) => n);
+    const how = counts.length === 1 ? counts[0][0] : counts.map(([s, n]) => `${n} ${s}`).join(", ");
+    kids.push(fold("ended", "tasks-ended", false,
+      [el("b", {}, `${ended.length} finished`), el("span", { class: `sub ${ended.some((t) => t.status === "failed") ? "failed" : ""}` }, how)],
+      el("div", { class: "tasks" }, ended.map(taskRow))));
+  }
   return el("div", { class: "live" }, ...kids);
 }
+
+const liveOpen = new Map(); // agent:fold -> open
 
 // The running tasks' times tick.
 setInterval(() => {

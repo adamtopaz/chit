@@ -96,7 +96,9 @@ its permission requests with a tap.
   shows its todo list (Claude Code's todo tools, which chit turns on, or
   Codex's plan), and its tasks: commands running in the background and
   subagents, with how long each has run and what it's doing, or how it
-  ended. Tasks that ended go when the agent's next turn starts. For Codex, a
+  ended. Those that ended fold into one line, until the agent's next turn
+  starts. Commands in the foreground aren't tasks: they're the agent's tool
+  calls, in the conversation. For Codex, a
   command is in the background when Codex goes on, or ends its turn, while it
   still runs. Claude Code starts a turn by itself when background work
   finishes; Codex doesn't, so when a command or subagent finishes after
