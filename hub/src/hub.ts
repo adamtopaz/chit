@@ -1444,14 +1444,46 @@ export class Hub extends DurableObject<Env> {
     if (path === "/api/messages" && method === "GET") {
       const conv = this.convFromUi(url.searchParams.get("conv") ?? "");
       const before = Number(url.searchParams.get("before") || Number.MAX_SAFE_INTEGER);
-      const limit = Math.min(Number(url.searchParams.get("limit") || 100), 500);
-      const rows = this.rows<MessageRow>(
-        `SELECT * FROM (SELECT * FROM messages WHERE conv = ? AND id < ? ORDER BY id DESC LIMIT ?) ORDER BY id`,
-        conv,
-        before,
-        limit,
-      );
+      const after = url.searchParams.get("after");
+      // With after: the messages from there on, oldest first, such as those
+      // between a search's result and what's loaded. Otherwise the latest.
+      const rows = after
+        ? this.rows<MessageRow>(
+            `SELECT * FROM messages WHERE conv = ? AND id > ? AND id < ? ORDER BY id LIMIT ?`,
+            conv,
+            Number(after) || 0,
+            before,
+            Math.min(Number(url.searchParams.get("limit") || 2000), 5000),
+          )
+        : this.rows<MessageRow>(
+            `SELECT * FROM (SELECT * FROM messages WHERE conv = ? AND id < ? ORDER BY id DESC LIMIT ?) ORDER BY id`,
+            conv,
+            before,
+            Math.min(Number(url.searchParams.get("limit") || 100), 500),
+          );
       return json(rows.map((r) => this.messageView(r)));
+    }
+    if (path === "/api/search" && method === "GET") {
+      // Messages (yours, agents' and boards', not tool activity) and issues
+      // with every word of the query, newest first.
+      const words = (url.searchParams.get("q") ?? "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
+      if (!words.length || words.join(" ").length < 2) return json({ messages: [], issues: [] });
+      const like = (w: string) => `%${w.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+      const msgWhere = words.map(() => `lower(body) LIKE ? ESCAPE '\\'`).join(" AND ");
+      const messages = this.rows<MessageRow>(
+        `SELECT * FROM messages WHERE kind IN ('message', 'event') AND ${msgWhere} ORDER BY id DESC LIMIT 60`,
+        ...words.map(like),
+      )
+        .map((m) => this.messageView(m))
+        .filter((m) => !m.conv.startsWith("agent:") || this.row(`SELECT 1 FROM agents WHERE id = ?`, m.conv.slice(6)))
+        .slice(0, 40)
+        .map((m) => ({ ...m, body: m.body.slice(0, 2000), meta: undefined }));
+      const issueWhere = words.map(() => `(lower(title) LIKE ? ESCAPE '\\' OR lower(body) LIKE ? ESCAPE '\\')`).join(" AND ");
+      const issues = this.rows<{ number: number; title: string; state: string }>(
+        `SELECT number, title, state FROM issues WHERE ${issueWhere} ORDER BY state = 'open' DESC, updated_at DESC LIMIT 10`,
+        ...words.flatMap((w) => [like(w), like(w)]),
+      );
+      return json({ messages, issues });
     }
     if (path === "/api/recent" && method === "GET") {
       // The latest message of each of the most recently active conversations,

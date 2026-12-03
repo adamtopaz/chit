@@ -46,6 +46,8 @@ a { color: var(--accent); }
   padding: calc(12px + var(--safe-t)) 8px calc(12px + var(--safe-b)) calc(8px + var(--safe-l));
   display: flex; flex-direction: column; gap: 2px; }
 .side-head { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 8px 8px; }
+.side-buttons { display: flex; align-items: center; gap: 2px; }
+.side-search { display: flex; padding: 4px; }
 .sidebar h1 { font-size: 18px; margin: 0; cursor: pointer; }
 .hide-side { display: flex; padding: 4px; }
 /* Hidden on bigger screens: the sidebar slides away, and the page's header
@@ -515,3 +517,34 @@ details.section .section-body { padding-top: 12px; }
 .push-status:empty { display: none; }
 .msg .notified { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--accent); margin: 2px 0 3px; }
 .msg .notified svg.i { width: 12px; height: 12px; }
+
+/* Search: a box at the top of the screen, with results under it. */
+.modal:has(> .search-dialog) { align-items: flex-start; padding-top: min(12vh, 96px); }
+.dialog.search-dialog { padding: 0; display: flex; flex-direction: column; overflow: hidden; max-height: min(640px, calc(var(--vv-height, 100dvh) - 48px)); }
+.search-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.search-head > svg.i { width: 18px; height: 18px; color: var(--muted); flex: none; }
+.search-head .search-input, .search-head .search-input:focus, .search-head .search-input:focus-visible { flex: 1; min-width: 0; border: 0; background: none; padding: 6px 0; font-size: 16px; outline: none; box-shadow: none; }
+.search-input::-webkit-search-cancel-button { display: none; }
+.search-esc { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; cursor: pointer; }
+.search-results { overflow-y: auto; overscroll-behavior: contain; padding: 6px; }
+.search-group { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 10px 10px 4px; }
+.search-item { display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 8px 10px; cursor: pointer; min-width: 0; font: inherit; color: inherit; }
+.search-item.sel { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.search-item > .dot { flex: none; margin: 0 3px; }
+.search-kind { flex: none; color: var(--muted); font-size: 12px; display: flex; min-width: 14px; }
+.search-kind svg.i { width: 14px; height: 14px; }
+.search-kind.issue-open { color: var(--idle); }
+.search-label { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+.search-item > .sub { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+.search-msg { min-width: 0; flex: 1; }
+.search-msg-head { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-snippet { font-size: 13px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.search-snippet mark { background: rgb(250 204 21 / .35); color: var(--text); border-radius: 2px; }
+.search-none { padding: 18px 10px; color: var(--muted); text-align: center; font-size: 14px; }
+@media (max-width: 800px) {
+  .modal:has(> .search-dialog) { padding-top: 0; align-items: flex-end; }
+  .dialog.search-dialog { height: calc(var(--vv-height, 100dvh) - var(--safe-t) - 10px); max-height: none; padding: 0; }
+  .search-results { padding-bottom: calc(6px + var(--safe-b)); }
+}
+/* The button that loads a conversation's earlier messages. */
+.earlier { align-self: center; font-size: 13px; padding: 5px 12px; border-radius: 999px; color: var(--muted); }

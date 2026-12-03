@@ -11,6 +11,7 @@ const S = {
   agents: new Map(),
   boards: [],
   agentDms: [],
+  earlier: new Map(), // conv -> whether it has messages before those loaded
   approvals: new Map(),
   openIssues: 0,
   hub: { version: "", protocol: 1 }, // the hub's release, which machines are compared with
@@ -139,6 +140,8 @@ function markdown(text) {
 
 const ICONS = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  hash: '<path d="M5 9h14M5 15h14M10 3 8 21M16 3l-2 18"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   play: '<path d="M7 5l12 7-12 7z" fill="currentColor"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>',
   interrupt: '<path d="M8 5v14M16 5v14"/>',
@@ -546,7 +549,9 @@ function notify(text) {
 
 async function loadMessages(conv) {
   try {
-    S.messages.set(conv, await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}`));
+    const list = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}`);
+    S.messages.set(conv, list);
+    S.earlier.set(conv, list.length >= 100);
   } catch (err) {
     S.messages.set(conv, []);
     console.error(err);
@@ -621,6 +626,194 @@ function render() {
   renderMain();
 }
 
+// ---------- search ----------
+
+// The search dialog (Ctrl+K, ⌘K on a Mac): go to any page, agent, machine,
+// board or conversation between agents, found here at once; and messages and
+// issues with the words, found by the hub as you type.
+function searchDialog() {
+  if (document.querySelector(".search-dialog")) return;
+  const input = el("input", { type: "search", class: "search-input", placeholder: "Search chit",
+    autocomplete: "off", autocapitalize: "none", spellcheck: "false", "aria-label": "Search", enterkeyhint: "go" });
+  const results = el("div", { class: "search-results", role: "listbox" });
+  const box = dialog(el("div", { class: "search-head" }, icon("search"), input, el("kbd", { class: "search-esc", onclick: closeDialog }, "esc")), results);
+  box.classList.add("search-dialog");
+  let items = [];
+  let sel = 0;
+  let found = null; // the hub's results for the query, when they've come
+  let seq = 0;
+  let timer = null;
+
+  const words = () => input.value.toLowerCase().split(/\s+/).filter(Boolean);
+  // The things to go to, best match first.
+  const places = (query) => {
+    const ws = query.map((w) => w.replace(/^#/, "")).filter(Boolean); // #builds finds the board
+    const all = [];
+    const page = (label, view, sub) => all.push({ label, sub, kind: "page", run: () => go(view) });
+    page("Home", { type: "home" }, "page");
+    if (S.approvals.size) page("Waiting for approval", { type: "approvals" }, `${S.approvals.size} waiting`);
+    page("Usage", { type: "usage" }, "page");
+    page("Automations", { type: "automations" }, "schedules and webhooks");
+    page("Notifications", { type: "notifications" }, "push notifications");
+    page("Issues", { type: "issues" }, S.openIssues ? `${S.openIssues} open` : "page");
+    const agents = [...S.agents.values()].sort((a, b) => STATUS_RANK[agentStatus(a)] - STATUS_RANK[agentStatus(b)] || (b.last_active ?? 0) - (a.last_active ?? 0));
+    for (const a of agents) {
+      all.push({ label: a.name, sub: `${agentStatus(a)} · ${S.machines.get(a.machine_id)?.name ?? "?"} · ${a.dir}`, kind: "agent", dot: agentStatus(a),
+        run: () => go({ type: "agent", id: a.id }) });
+    }
+    for (const m of S.machines.values()) all.push({ label: m.name, sub: `machine · ${m.online ? "online" : "offline"}`, kind: "machine", run: () => go({ type: "machine", id: m.id }) });
+    for (const b of S.boards) all.push({ label: b, sub: "board", kind: "board", run: () => go({ type: "board", id: b }) });
+    for (const d of S.agentDms) all.push({ label: d.parties.join(" ↔ "), sub: "between agents", kind: "dm", run: () => go({ type: "dm", id: d.conv }) });
+    if (!ws.length) return all.filter((x) => x.kind !== "machine" && x.kind !== "dm").slice(0, 12);
+    const score = (x) => {
+      const label = x.label.toLowerCase();
+      const text = `${label} ${x.sub.toLowerCase()}`;
+      if (!ws.every((w) => text.includes(w))) return 0;
+      const q = ws.join(" ");
+      return label === q ? 5 : label.startsWith(q) ? 4 : label.split(/[\s._-]+/).some((p) => p.startsWith(ws[0])) ? 3 : label.includes(ws[0]) ? 2 : 1;
+    };
+    return all.map((x) => ({ x, s: score(x) })).filter((r) => r.s > 0).sort((a, b) => b.s - a.s).slice(0, 10).map((r) => r.x);
+  };
+  // Where a message is, in words: to you, to an agent, or in a board or a
+  // conversation between agents.
+  const where = (m) => {
+    if (m.conv.startsWith("agent:")) {
+      const id = m.conv.slice(6);
+      return m.sender === id ? " to you" : ` to ${S.agents.get(id)?.name ?? "an agent"}`;
+    }
+    if (m.conv.startsWith("board:")) return ` in #${m.conv.slice(6)}`;
+    const d = S.agentDms.find((x) => x.conv === m.conv);
+    return ` in ${d ? d.parties.join(" ↔ ") : "a conversation between agents"}`;
+  };
+  // A bit of text around the first word found, with the words marked.
+  const snippetEl = (body, ws) => {
+    const flat = body.replace(/\s+/g, " ").trim();
+    const lower = flat.toLowerCase();
+    const at = Math.max(0, Math.min(...ws.map((w) => lower.indexOf(w)).filter((i) => i >= 0)));
+    const start = Math.max(0, at - 50);
+    const text = (start > 0 ? "…" : "") + flat.slice(start, start + 170) + (start + 170 < flat.length ? "…" : "");
+    const re = new RegExp(ws.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "gi");
+    const out = [];
+    let last = 0;
+    for (const m of text.matchAll(re)) {
+      out.push(text.slice(last, m.index), el("mark", {}, m[0]));
+      last = m.index + m[0].length;
+    }
+    out.push(text.slice(last));
+    return el("div", { class: "search-snippet" }, ...out);
+  };
+
+  const draw = () => {
+    const ws = words();
+    items = [];
+    const groups = [];
+    const group = (title, list, row) => {
+      if (!list.length) return;
+      groups.push(el("div", { class: "search-group" }, title));
+      for (const x of list) {
+        const i = items.length;
+        items.push(x);
+        groups.push(el("button", { type: "button", class: `search-item ${i === sel ? "sel" : ""}`, role: "option", "data-i": i,
+          onclick: () => choose(i), onmousemove: () => select(i) }, ...row(x)));
+      }
+    };
+    group(ws.length ? "Go to" : "Jump to", places(ws), (x) => [
+      x.dot ? el("span", { class: `dot ${x.dot}` }) : el("span", { class: "search-kind" }, icon({ page: "chevron", machine: "terminal", board: "hash", dm: "agent" }[x.kind] ?? "chevron")),
+      el("span", { class: "search-label" }, x.label), el("span", { class: "sub" }, x.sub)]);
+    if (found) {
+      group("Issues", found.issues.map((i) => ({ ...i, run: () => go({ type: "issue", id: i.number }) })), (i) => [
+        el("span", { class: `search-kind issue-${i.state}`, title: i.state }, `#${i.number}`), el("span", { class: "search-label" }, i.title), i.state === "closed" ? el("span", { class: "sub" }, "closed") : null]);
+      group("Messages", found.messages.map((m) => ({ ...m, run: () => openMessage(m.conv, m.id) })), (m) => [
+        el("div", { class: "search-msg" },
+          el("div", { class: "search-msg-head" }, el("b", {}, m.sender_name), el("span", { class: "sub" }, `${where(m)} · ${ago(m.created_at)}`)),
+          snippetEl(m.body, ws))]);
+    }
+    if (!items.length) groups.push(el("div", { class: "search-none" }, found || ws.join("").length < 2 ? "Nothing found." : "Searching…"));
+    results.replaceChildren(...groups);
+  };
+  const select = (i) => {
+    if (i === sel) return;
+    results.querySelector(".search-item.sel")?.classList.remove("sel");
+    sel = i;
+    const b = results.querySelector(`.search-item[data-i="${i}"]`);
+    b?.classList.add("sel");
+    return b;
+  };
+  const choose = (i) => {
+    const x = items[i];
+    if (!x) return;
+    closeDialog();
+    x.run();
+  };
+  const ask = () => {
+    clearTimeout(timer);
+    const q = words().join(" ");
+    found = null;
+    if (q.length < 2) return;
+    const mine = ++seq;
+    timer = setTimeout(async () => {
+      try {
+        const r = await api("GET", `/api/search?q=${encodeURIComponent(q)}`);
+        if (mine !== seq) return;
+        found = r;
+      } catch {
+        if (mine !== seq) return;
+        found = { messages: [], issues: [] };
+      }
+      draw();
+    }, 200);
+  };
+  input.addEventListener("input", () => {
+    sel = 0;
+    ask();
+    draw();
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!items.length) return;
+      const b = select((sel + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+      b?.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      choose(sel);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeDialog();
+    }
+  });
+  draw();
+  input.focus();
+}
+
+// openMessage opens a message's conversation at the message, loading the
+// messages from it on if they aren't loaded.
+async function openMessage(conv, id) {
+  const view = conv.startsWith("agent:") ? { type: "agent", id: conv.slice(6) } : conv.startsWith("board:") ? { type: "board", id: conv.slice(6) } : { type: "dm", id: conv };
+  if (!S.messages.has(conv)) await loadMessages(conv);
+  const list = S.messages.get(conv) ?? [];
+  if (list.length && list[0].id > id) {
+    try {
+      const older = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&after=${id - 1}&before=${list[0].id}`);
+      S.messages.set(conv, [...older, ...list]);
+      S.earlier.set(conv, true);
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  go(view);
+  requestAnimationFrame(() => scrollToMessage(id));
+}
+
+// Ctrl+K (⌘K on a Mac) opens search, or closes it.
+document.addEventListener("keydown", (e) => {
+  if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && document.querySelector(".layout")) {
+    e.preventDefault();
+    if (document.querySelector(".search-dialog")) closeDialog();
+    else searchDialog();
+  }
+});
+
 // ---------- versions ----------
 
 // compareVersions compares two major.minor.patch versions, each possibly with
@@ -693,7 +886,9 @@ function renderSidebar() {
   const badge = (conv) => (S.unread.get(conv) ? el("span", { class: "badge" }, S.unread.get(conv)) : null);
   const kids = [el("div", { class: "side-head" },
     el("h1", { title: "Home", onclick: () => go({ type: "home" }) }, "chit", S.hub.version ? el("span", { class: "vtag", title: "The hub's version of chit" }, S.hub.version) : null),
-    el("button", { class: "link hide-side", title: "Hide the sidebar (Ctrl+\\)", "aria-label": "Hide the sidebar", onclick: toggleSidebar }, icon("sidebar")))];
+    el("span", { class: "side-buttons" },
+      el("button", { class: "link side-search", title: `Search (${navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl+"}K)`, "aria-label": "Search", onclick: searchDialog }, icon("search")),
+      el("button", { class: "link hide-side", title: "Hide the sidebar (Ctrl+\\)", "aria-label": "Hide the sidebar", onclick: toggleSidebar }, icon("sidebar"))))];
 
   // Home: what needs you, recent conversations, and every agent and machine.
   const unread = [...S.unread.values()].reduce((n, c) => n + c, 0);
@@ -2214,8 +2409,32 @@ function renderMessages(keepScroll) {
   }
   if (working) kids.push(working);
   if (!kids.length && !aps.length) kids.push(el("div", { class: "empty" }, emptyConversation()));
+  if (S.earlier.get(conv) && list.length) kids.unshift(el("button", { type: "button", class: "earlier", onclick: (e) => loadEarlier(conv, e.currentTarget) }, "Show earlier messages"));
   thread.replaceChildren(...kids);
   scroll();
+}
+
+// loadEarlier loads the 100 messages before those shown, keeping what's on
+// screen where it is.
+async function loadEarlier(conv, button) {
+  const list = S.messages.get(conv);
+  if (!list?.length) return;
+  button.disabled = true;
+  button.textContent = "Loading…";
+  try {
+    const older = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&before=${list[0].id}&limit=100`);
+    S.messages.set(conv, [...older, ...S.messages.get(conv)]);
+    S.earlier.set(conv, older.length >= 100);
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = "Couldn't load them: try again";
+    return;
+  }
+  if (convOf(S.view) !== conv) return;
+  const box = document.getElementById("messages");
+  const fromBottom = box.scrollHeight - box.scrollTop;
+  renderMessages(true);
+  box.scrollTop = box.scrollHeight - fromBottom;
 }
 
 async function act(agent, action) {

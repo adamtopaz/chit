@@ -103,6 +103,11 @@ its permission requests with a tap.
   Codex's turn has ended, chit tells Codex what finished (the command's exit
   code and the end of its output, or what the subagent said), which starts a
   turn, and the conversation notes that it did.
+- **Search.** Ctrl+K (⌘K on a Mac), or the magnifier at the top of the
+  sidebar, finds pages, agents, machines and boards as you type, and the
+  messages and issues with your words; Enter or a tap opens one, and a
+  message opens in its conversation, scrolled to it. A conversation shows its
+  latest 100 messages, and "Show earlier messages" loads more.
 - **Push notifications.** On the Notifications page, turn notifications on
   for each device you use: your computer's browser, or your phone (on an
   iPhone or iPad, from chit added to the Home Screen: in Safari, Share, then
