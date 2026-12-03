@@ -556,3 +556,19 @@ details.section .section-body { padding-top: 12px; }
 }
 /* The button that loads a conversation's earlier messages. */
 .earlier { align-self: center; font-size: 13px; padding: 5px 12px; border-radius: 999px; color: var(--muted); }
+
+/* Scrollbars on computers: thin, quiet and without arrow buttons, instead of
+   the wide classic ones Chromium draws on Linux and Windows. (Phones overlay
+   their own.) Chromium and Safari take the -webkit- rules; Firefox the
+   standard properties, which would otherwise override them in Chromium. */
+@media (any-pointer: fine) {
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 45%, transparent); border-radius: 10px;
+    border: 2px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted) 75%, transparent); }
+  ::-webkit-scrollbar-button { display: none; }
+  @supports not selector(::-webkit-scrollbar) {
+    * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; }
+  }
+}
