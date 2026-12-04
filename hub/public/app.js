@@ -129,7 +129,9 @@ function markdown(text) {
   } catch {
     html = `<p>${esc(text)}</p>`;
   }
-  html = DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "form", "button", "textarea", "select"] });
+  html = DOMPurify.sanitize(html, { FORBID_TAGS: ["style", "form", "button", "textarea", "select"],
+    // The default list, and file: (agents link files so; the viewer opens them).
+    ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i });
   const out = mathOut;
   return html.replace(/<(span|div) class="math-ph[^"]*" data-math="(\d+)"><\/\1>/g, (m, tag, i) =>
     out[i] === undefined ? m : `<${tag} class="${tag === "div" ? "math-block" : "math"}">${out[i]}</${tag}>`,
@@ -141,6 +143,9 @@ function markdown(text) {
 const ICONS = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   hash: '<path d="M5 9h14M5 15h14M10 3 8 21M16 3l-2 18"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  external: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
+  download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   play: '<path d="M7 5l12 7-12 7z" fill="currentColor"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>',
@@ -684,7 +689,8 @@ function render() {
       el("div", { class: `layout ${hidden ? "side-collapsed" : ""}` },
         el("aside", { class: "sidebar", id: "sidebar" }),
         el("div", { class: "scrim", onclick: closeNav }),
-        el("main", { class: "main", id: "main" })),
+        el("main", { class: "main", id: "main" }),
+        el("aside", { class: "viewer", id: "viewer", hidden: true })),
     );
   }
   renderSidebar();
@@ -877,6 +883,187 @@ document.addEventListener("keydown", (e) => {
     if (document.querySelector(".search-dialog")) closeDialog();
     else searchDialog();
   }
+});
+
+// ---------- files agents name ----------
+
+// Agents name files in their messages: as links ([notes](docs/notes.md),
+// file:///…) or in code (`hub/src/hub.ts:1471`). Clicking one opens it in the
+// viewer, read from the agent's machine: Markdown rendered, text with line
+// numbers (at the line, if one is given), PDFs and images as themselves.
+
+const FILE_EXTS = "md|markdown|txt|text|log|pdf|png|jpe?g|gif|webp|svg|csv|tsv|json|jsonc|ya?ml|toml|ini|cfg|conf|xml|html?|css|m?[jt]sx?|cjs|go|mod|sum|nix|py|rs|c|h|cc|cpp|hpp|java|kt|rb|sh|bash|zsh|fish|sql|lean|tex|bib|el|lua|hs|ml|r|jl|swift|scala|php|pl|diff|patch|lock|rst|org|adoc";
+// A path with a known extension, optionally :line or :line:column.
+const FILE_RE = new RegExp(`^(?:file://)?(?:~|\\.{1,2})?/?(?:[\\w@.+\\-]+/)*[\\w@+\\-][\\w@.+\\-]*\\.(?:${FILE_EXTS})(?::\\d+(?::\\d+)?)?$`, "i");
+
+// fileAgent is the agent whose machine a message's files are on: the agent
+// of the conversation, or the agent that wrote it.
+function fileAgent(m) {
+  if (S.view.type === "agent") return S.view.id;
+  return S.agents.has(m.sender) ? m.sender : null;
+}
+
+// splitLine takes a line number off a path: path:12, path:12:3 or path#L12.
+function splitLine(ref) {
+  const m = ref.match(/^(.*?)(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/);
+  return m ? { path: m[1], line: Number(m[2] || m[3]) } : { path: ref, line: 0 };
+}
+
+// fileLinks makes the files a rendered message names open in the viewer.
+function fileLinks(box, agentId) {
+  if (!agentId) return box;
+  for (const a of box.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href");
+    if (/^(https?|mailto|tel|sms|xmpp|matrix|callto|cid|ftp):/i.test(href) || href.startsWith("#")) continue;
+    let ref = href;
+    try {
+      ref = decodeURI(href);
+    } catch {}
+    a.classList.add("file-link");
+    a.removeAttribute("target");
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      openFile(agentId, splitLine(ref.replace(/^file:\/\//, "")));
+    });
+  }
+  for (const c of box.querySelectorAll("code")) {
+    if (c.closest("pre, a")) continue;
+    const text = c.textContent.trim();
+    if (!FILE_RE.test(text)) continue;
+    c.classList.add("file-link");
+    c.setAttribute("role", "link");
+    c.setAttribute("tabindex", "0");
+    c.title = "Open this file";
+    const open = () => openFile(agentId, splitLine(text.replace(/^file:\/\//, "")));
+    c.addEventListener("click", open);
+    c.addEventListener("keydown", (e) => e.key === "Enter" && open());
+  }
+  return box;
+}
+
+const fileURL = (agentId, path, download) =>
+  `/api/agents/${encodeURIComponent(agentId)}/file?path=${encodeURIComponent(path)}${download ? "&download=1" : ""}`;
+
+let viewerSeq = 0;
+let viewerBlob = null; // the blob URL the viewer shows, to let go of
+
+// openFile opens a file in the viewer.
+async function openFile(agentId, { path, line }) {
+  const pane = document.getElementById("viewer");
+  if (!pane) return;
+  const mine = ++viewerSeq;
+  const name = path.split("/").pop();
+  const close = () => closeViewer();
+  const head = (sub, ...actions) =>
+    el("header", { class: "viewer-head" },
+      icon("file"),
+      el("div", { class: "title" }, el("div", { class: "name" }, name), el("div", { class: "sub" }, sub)),
+      el("div", { class: "actions" }, ...actions,
+        el("button", { class: "icon", title: "Close (Esc)", "aria-label": "Close", onclick: close }, icon("x"))));
+  pane.hidden = false;
+  document.querySelector(".layout")?.classList.add("viewing");
+  pane.replaceChildren(head(path), el("div", { class: "viewer-body" }, el("p", { class: "sub" }, "Loading…")));
+  let res;
+  try {
+    res = await fetch(fileURL(agentId, path), { credentials: "same-origin" });
+  } catch (e) {
+    res = null;
+  }
+  if (mine !== viewerSeq) return;
+  if (!res?.ok) {
+    let msg = res ? `${res.status} ${res.statusText}` : "chit couldn't reach the hub";
+    try {
+      msg = (await res.json()).error || msg;
+    } catch {}
+    pane.replaceChildren(head(path), el("div", { class: "viewer-body" }, el("p", { class: "error-text" }, msg)));
+    return;
+  }
+  const kind = res.headers.get("X-Chit-Kind");
+  const real = decodeURIComponent(res.headers.get("X-Chit-Path") || path);
+  const blob = await res.blob();
+  if (mine !== viewerSeq) return;
+  if (viewerBlob) URL.revokeObjectURL(viewerBlob);
+  viewerBlob = null;
+  const sub = `${real} · ${sizeText(blob.size)}`;
+  const openTab = el("a", { class: "button icon", href: fileURL(agentId, real), target: "_blank", rel: "noopener", title: "Open in a new tab", "aria-label": "Open in a new tab" }, icon("external"));
+  const save = el("a", { class: "button icon", href: fileURL(agentId, real, true), title: "Download", "aria-label": "Download" }, icon("download"));
+  const dir = real.slice(0, real.lastIndexOf("/") + 1);
+  // A link or image in a Markdown file, relative to it.
+  const near = (href) => {
+    try {
+      return decodeURIComponent(new URL(href, "file://" + dir).pathname);
+    } catch {
+      return href;
+    }
+  };
+  let body;
+  if (kind === "markdown" || kind === "text") {
+    const text = await blob.text();
+    const lines = text.replace(/\n$/, "").split("\n");
+    const source = el("div", { class: "code-view" }, lines.map((l, i) => el("div", { class: `ln ${i + 1 === line ? "hl" : ""}`, "data-n": i + 1 }, l || " ")));
+    if (kind === "markdown") {
+      const rendered = el("div", { class: "md viewer-md", html: markdown(text) });
+      for (const img of rendered.querySelectorAll("img[src]")) {
+        const src = img.getAttribute("src");
+        if (!/^(https?|data):/i.test(src)) img.src = fileURL(agentId, near(src));
+      }
+      for (const a of rendered.querySelectorAll("a[href]")) {
+        const href = a.getAttribute("href");
+        if (/^[a-z][a-z+.\-]*:/i.test(href) && !href.startsWith("file:")) continue;
+        if (href.startsWith("#")) continue;
+        a.classList.add("file-link");
+        a.removeAttribute("target");
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          openFile(agentId, splitLine(href.startsWith("file:") ? decodeURI(href.slice(7)) : near(href.replace(/#.*$/, ""))));
+        });
+      }
+      const showSource = line > 0;
+      source.hidden = !showSource;
+      rendered.hidden = showSource;
+      const toggle = el("button", { class: "chip", onclick: () => {
+        source.hidden = !source.hidden;
+        rendered.hidden = !rendered.hidden;
+        toggle.textContent = source.hidden ? "Source" : "Rendered";
+      } }, showSource ? "Rendered" : "Source");
+      pane.replaceChildren(head(sub, toggle, openTab, save), body = el("div", { class: "viewer-body" }, rendered, source));
+    } else {
+      pane.replaceChildren(head(sub, openTab, save), body = el("div", { class: "viewer-body" }, source));
+    }
+    if (line > 0) requestAnimationFrame(() => body.querySelector(".ln.hl")?.scrollIntoView({ block: "center" }));
+    return;
+  }
+  if (kind === "pdf" || kind === "image") {
+    viewerBlob = URL.createObjectURL(blob);
+    const show = kind === "image"
+      ? el("img", { class: "viewer-img", src: viewerBlob, alt: name })
+      : PHONE.matches
+        // Phones show a PDF in a frame as one page at most: open it whole.
+        ? el("div", { class: "viewer-pdf-phone" }, el("p", {}, "PDFs open in your phone's viewer."),
+            el("a", { class: "button primary", href: fileURL(agentId, real), target: "_blank", rel: "noopener" }, "Open the PDF"))
+        : el("iframe", { class: "viewer-pdf", src: viewerBlob, title: name });
+    pane.replaceChildren(head(sub, openTab, save), el("div", { class: `viewer-body ${kind}` }, show));
+    return;
+  }
+  pane.replaceChildren(head(sub, save), el("div", { class: "viewer-body" },
+    el("p", {}, "chit can't show this kind of file."), el("a", { class: "button", href: fileURL(agentId, real, true) }, icon("download"), "Download it")));
+}
+
+function closeViewer() {
+  viewerSeq++;
+  const pane = document.getElementById("viewer");
+  if (pane) {
+    pane.hidden = true;
+    pane.replaceChildren();
+  }
+  document.querySelector(".layout")?.classList.remove("viewing");
+  if (viewerBlob) URL.revokeObjectURL(viewerBlob);
+  viewerBlob = null;
+}
+
+// Esc closes the viewer, when no dialog is open.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !document.getElementById("viewer")?.hidden && document.getElementById("modal")?.hidden) closeViewer();
 });
 
 // ---------- versions ----------
@@ -2288,7 +2475,7 @@ function messageEl(m, { cont, quoted, sending, queued }) {
           el("b", {}, quoted ? senderName(quoted) : `#${m.reply_to}`), quoted ? ` ${snippet(quoted.body)}` : " an earlier message")
       : null,
     m.meta?.notify ? el("div", { class: "notified", title: "Sent to your devices as a push notification" }, icon("bell"), m.meta.urgent ? "Urgent notification" : "Notification") : null,
-    m.body?.trim() ? el("div", { class: "bubble md", html: markdown(m.body) }) : null,
+    m.body?.trim() ? fileLinks(el("div", { class: "bubble md", html: markdown(m.body) }), fileAgent(m)) : null,
     attachmentsEl(m.meta?.attachments ?? m.attachments),
     queued ? queuedActions(S.view.id, m) : null,
     S.view.type === "board" && !sending ? el("button", { type: "button", class: "link reply", onclick: () => replyTo(m) }, "Reply") : null);

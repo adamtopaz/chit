@@ -406,6 +406,19 @@ function b64Bytes(s: string): Uint8Array {
 const MAX_ATTACHMENT = 25 << 20;
 const MAX_ATTACHMENTS = 10;
 const ATTACH_CHUNK = 384 << 10;
+const MAX_FILE = 20 << 20; // the largest file an agent names that the web app reads
+
+// looksLikeText says whether bytes are text: UTF-8, without NULs.
+function looksLikeText(b: Uint8Array): boolean {
+  const head = b.subarray(0, 8192);
+  if (head.includes(0)) return false;
+  try {
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(head.length < b.length ? head.subarray(0, head.length - 4) : head);
+    return true;
+  } catch {
+    return false;
+  }
+}
 const MODEL_IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 function b64urlBytes(s: string): Uint8Array {
@@ -1897,6 +1910,12 @@ export class Hub extends DurableObject<Env> {
       }
       throw new HttpError(405, "method not allowed");
     }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/file$/)) && method === "GET") {
+      // A file the agent's message names, read from its machine.
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      return this.agentFile(a, str(url.searchParams.get("path"), "path", 4096), url.searchParams.get("download") === "1");
+    }
     if ((m = path.match(/^\/api\/agents\/([^/]+)\/queue\/(\d+)$/)) && method === "POST") {
       // A message of the human's that waits for the agent's next turn: send it
       // now (into the turn under way, if any), or take it back.
@@ -2006,6 +2025,46 @@ export class Hub extends DurableObject<Env> {
       Date.now(),
     );
     return this.attachmentView(this.row(`SELECT * FROM attachments WHERE id = ?`, id)!);
+  }
+
+  // agentFile reads a file an agent named from its machine, which checks it's
+  // inside the folders it allows and holds no credentials. Text comes as
+  // text/plain whatever it is, so nothing in it runs; PDFs and images as
+  // themselves; anything else downloads.
+  private async agentFile(a: AgentRow, path: string, download: boolean): Promise<Response> {
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    let real = path;
+    for (;;) {
+      const r = (await this.rpc(a.machine_id, "read_file", { agent: a.id, path, offset: got, length: ATTACH_CHUNK }, 30000)) as { data: string; size: number; path: string };
+      real = r.path;
+      const b = b64Bytes(r.data);
+      parts.push(b);
+      got += b.length;
+      if (!b.length || got >= r.size || got > MAX_FILE) break;
+    }
+    const out = new Uint8Array(got);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    const name = real.split("/").pop() ?? "file";
+    const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+    const image = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" }[ext];
+    const kind = ext === "pdf" ? "pdf" : image ? "image" : ["md", "markdown"].includes(ext) ? "markdown" : looksLikeText(out) ? "text" : "binary";
+    const type = kind === "pdf" ? "application/pdf" : image ?? (kind === "binary" ? "application/octet-stream" : "text/plain; charset=utf-8");
+    const headers: Record<string, string> = {
+      "Content-Type": download ? "application/octet-stream" : type,
+      "Content-Disposition": `${download || kind === "binary" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+      "X-Chit-Path": encodeURIComponent(real),
+      "X-Chit-Kind": kind,
+    };
+    // Browsers won't show a PDF in a sandbox; everything else gets one.
+    if (kind !== "pdf") headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+    return new Response(out, { headers });
   }
 
   // download reads an attachment back from the agent's machine.

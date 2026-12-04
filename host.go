@@ -545,6 +545,14 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 		return deleteFile(f.Agent, f.ID)
 	case "list_dir":
 		return h.listDir(p.Path)
+	case "read_file":
+		// A file an agent's message names, for the human to read.
+		var f struct {
+			Agent, Path    string
+			Offset, Length int64
+		}
+		json.Unmarshal(params, &f)
+		return h.readFile(f.Agent, f.Path, f.Offset, f.Length)
 	case "list_sessions":
 		rt, ok := runtimes[p.Runtime]
 		if !ok {

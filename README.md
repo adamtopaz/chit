@@ -110,6 +110,15 @@ its permission requests with a tap.
   turn, and the conversation notes that it did.
 - **On phones**, the sidebar is a drawer: swipe right to open it, left to
   close it, or use the menu button.
+- **Files agents name.** A file an agent names in a message, as a link
+  (`[notes](docs/notes.md)`, `file:///…`) or in code (`hub/src/hub.ts:1471`),
+  opens in a viewer beside the conversation (over it, on phones), read from
+  the agent's machine: Markdown rendered (its relative links and images
+  work), text and code with line numbers, at the line if one is given, and
+  PDFs and images as themselves; anything else downloads. Paths are relative
+  to the agent's folder. Only files inside the folders the machine allows
+  are shown, up to 20 MB, and never ones that may hold credentials (`~/.ssh`,
+  chit's own configuration, other tools' logins, `.env` files, private keys).
 - **Search.** Ctrl+K (⌘K on a Mac), or the magnifier at the top of the
   sidebar, finds pages, agents, machines and boards as you type, and the
   messages and issues with your words; Enter or a tap opens one, and a
