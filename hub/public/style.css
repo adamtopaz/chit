@@ -62,8 +62,12 @@ a { color: var(--accent); }
 .item.active { background: color-mix(in srgb, var(--accent) 20%, transparent); }
 .item .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .sub { font-size: 12px; color: var(--muted); }
+/* A machine's row: its fold arrow (--fold wide), icon and name; its agents
+   start where its name does, past the icon, under a line from the arrow. */
+.sidebar { --fold: 22px; }
 .item.machine { padding-left: 2px; gap: 6px; }
-.item.agent { padding-left: 37px; }
+button.fold { width: var(--fold); }
+.item.agent { padding-left: calc(var(--fold) + 30px); }
 /* Machines head their groups: an icon that's green when online, a stronger
    name, and room before each; their agents hang from a guide line. */
 .item.machine .name { font-weight: 600; }
@@ -72,7 +76,7 @@ a { color: var(--accent); }
 .machine-icon.online { color: var(--idle); }
 .item.agent + .item.machine, .item.machine + .item.machine { margin-top: 6px; }
 .item.agent { position: relative; font-size: 14px; }
-.item.agent::before { content: ""; position: absolute; left: 13px; top: -2px; bottom: -2px; border-left: 1.5px solid var(--line); }
+.item.agent::before { content: ""; position: absolute; left: calc(2px + var(--fold) / 2); top: -2px; bottom: -2px; border-left: 1.5px solid var(--line); }
 .item.agent .dot { width: 7px; height: 7px; }
 .item .count { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 0 6px; }
 button.fold { padding: 4px; display: flex; color: var(--muted); }
@@ -521,8 +525,8 @@ details.section .section-body { padding-top: 12px; }
 @media (pointer: coarse) {
   input, select, textarea { font-size: 16px; }
   button.link { min-height: 36px; min-width: 36px; padding: 6px 8px; }
-  button.fold { min-height: 36px; min-width: 32px; justify-content: center; }
-  .item.agent::before { left: 18px; }
+  button.fold { min-height: 36px; justify-content: center; }
+  .sidebar { --fold: 36px; } /* button.link's min-width here */
   button.pill { padding: 4px 10px; }
   .msg .quote { padding-top: 5px; padding-bottom: 5px; }
   .sidebar h2 { margin-top: 8px; margin-bottom: 0; }
