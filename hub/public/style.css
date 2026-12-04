@@ -1,19 +1,56 @@
 :root {
-  --bg: #f6f7f9; --panel: #ffffff; --side: #eef0f4; --text: #1c1f26; --muted: #6b7280;
-  --line: #dde1e8; --accent: #3b6fd8; --accent-text: #fff; --mine: #dbe6fb; --theirs: #ffffff;
-  --code-bg: #f0f2f6;
-  --idle: #2e9d5b; --working: #3b6fd8; --approval: #d98316; --error: #d1453b; --stopped: #9aa0aa; --throttled: #8b5cf6;
   --radius: 12px; font-synthesis: none;
   --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px);
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
+/* Themes. "System" (no data-theme) follows the device: Light, or Dark.
+   theme.js sets data-theme on <html> before the page draws; the theme
+   cards' previews set it on themselves. */
+:root, [data-theme="light"] {
+  --bg: #f6f7f9; --panel: #ffffff; --side: #eef0f4; --text: #1c1f26; --muted: #6b7280;
+  --line: #dde1e8; --accent: #3b6fd8; --accent-text: #fff; --mine: #dbe6fb; --theirs: #ffffff;
+  --code-bg: #f0f2f6;
+  --idle: #2e9d5b; --working: #3b6fd8; --approval: #d98316; --error: #d1453b; --stopped: #9aa0aa; --throttled: #8b5cf6;
+  color-scheme: light;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme]) {
     --bg: #16181d; --panel: #1d2027; --side: #121418; --text: #e6e8ec; --muted: #9097a3;
     --line: #2c303a; --accent: #7aa2f7; --accent-text: #0e1116; --mine: #26324a; --theirs: #1f232b;
     --code-bg: #14161b;
+    color-scheme: dark;
   }
+}
+[data-theme="dark"] {
+  --bg: #16181d; --panel: #1d2027; --side: #121418; --text: #e6e8ec; --muted: #9097a3;
+  --line: #2c303a; --accent: #7aa2f7; --accent-text: #0e1116; --mine: #26324a; --theirs: #1f232b;
+  --code-bg: #14161b;
+  color-scheme: dark;
+}
+/* Paper: warm and light, with a terracotta accent. */
+[data-theme="paper"] {
+  --bg: #f5f0e6; --panel: #fffcf5; --side: #ece4d4; --text: #2e2924; --muted: #73685b;
+  --line: #e0d6c3; --accent: #b0532a; --accent-text: #fff; --mine: #f1dccd; --theirs: #fffcf5;
+  --code-bg: #efe8da;
+  --idle: #4a8a3a; --working: #b0532a; --approval: #c27a12; --error: #b83a2e; --stopped: #a59b8c; --throttled: #7c5cc4;
+  color-scheme: light;
+}
+/* Midnight: deep navy, with a teal accent. */
+[data-theme="midnight"] {
+  --bg: #0d1424; --panel: #131c31; --side: #0a101d; --text: #e1e7f3; --muted: #8d99b3;
+  --line: #22304d; --accent: #4fd1c5; --accent-text: #03201d; --mine: #123a45; --theirs: #16213a;
+  --code-bg: #0b1120;
+  --idle: #4ade80; --working: #4fd1c5; --approval: #f5a524; --error: #f26d6d; --stopped: #6b7896; --throttled: #a78bfa;
+  color-scheme: dark;
+}
+/* Forest: dark green, with a gold accent. */
+[data-theme="forest"] {
+  --bg: #111915; --panel: #17211c; --side: #0d1410; --text: #e1ebe4; --muted: #8fa398;
+  --line: #26352d; --accent: #e3b35b; --accent-text: #1d1503; --mine: #2c3a27; --theirs: #1a2520;
+  --code-bg: #0e1511;
+  --idle: #5cc98a; --working: #e3b35b; --approval: #f08c3a; --error: #ef6b5b; --stopped: #6f8278; --throttled: #b49af5;
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
 /* hidden means hidden, whatever display a class gives the element. */
@@ -625,4 +662,31 @@ a.button.primary { background: var(--accent); color: var(--accent-text); border-
 @media (max-width: 800px), (pointer: coarse) and (max-height: 520px) {
   .viewer { position: fixed; inset: 0; z-index: 8; width: auto; border-left: 0; }
   .viewer-head { padding-left: calc(14px + var(--safe-l)); }
+}
+
+/* The theme picker: a card for each theme, with a small picture of chit in
+   it (its own colours, from its data-theme). */
+.theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.theme-card { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 8px; padding: 8px; text-align: left;
+  border: 1.5px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.theme-card:hover { border-color: var(--muted); }
+.theme-card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.theme-card .tc-text { display: flex; flex-direction: column; gap: 1px; padding: 0 2px 2px; }
+.theme-card .tc-text .sub { font-size: 12px; line-height: 1.35; }
+.tp-split { display: flex; border-radius: 8px; overflow: hidden; }
+.tp-split .tp { border-radius: 0; flex: 1; }
+.tp-split .tp-side { width: 22%; }
+.tp { display: flex; height: 74px; border-radius: 8px; overflow: hidden; background: var(--bg); border: 1px solid var(--line); }
+.tp i { display: block; }
+.tp-side { width: 30%; background: var(--side); border-right: 1px solid var(--line); padding: 8px 6px; display: flex; flex-direction: column; gap: 5px; }
+.tp-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--idle); }
+.tp-line { height: 5px; border-radius: 3px; background: var(--muted); opacity: .55; }
+.tp-line.short { width: 60%; }
+.tp-main { flex: 1; position: relative; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
+.tp-bubble { height: 13px; border-radius: 5px; }
+.tp-bubble.theirs { width: 70%; background: var(--theirs); border: 1px solid var(--line); }
+.tp-bubble.mine { width: 55%; align-self: flex-end; background: var(--mine); }
+.tp-send { position: absolute; right: 8px; bottom: 7px; width: 22px; height: 11px; border-radius: 4px; background: var(--accent); }
+@media (max-width: 800px) {
+  .theme-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
 }

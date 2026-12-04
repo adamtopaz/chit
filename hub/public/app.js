@@ -727,6 +727,7 @@ function searchDialog() {
     page("Usage", { type: "usage" }, "page");
     page("Automations", { type: "automations" }, "schedules and webhooks");
     page("Notifications", { type: "notifications" }, "push notifications");
+    all.push({ label: "Theme", sub: `colours · ${THEMES.find((t) => t.id === currentTheme())?.name ?? "System"}`, kind: "page", run: themeDialog });
     page("Issues", { type: "issues" }, S.openIssues ? `${S.openIssues} open` : "page");
     const agents = [...S.agents.values()].sort((a, b) => STATUS_RANK[agentStatus(a)] - STATUS_RANK[agentStatus(b)] || (b.last_active ?? 0) - (a.last_active ?? 0));
     for (const a of agents) {
@@ -1067,6 +1068,73 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !document.getElementById("viewer")?.hidden && document.getElementById("modal")?.hidden) closeViewer();
 });
 
+// ---------- themes ----------
+
+// The themes, with the colour of the browser's and phone's bars for each.
+// Each device keeps its own choice; theme.js applies it before the page draws.
+const THEMES = [
+  { id: "system", name: "System", about: "Light or dark, as this device is" },
+  { id: "light", name: "Light", about: "Cool greys, blue accent", bar: "#ffffff" },
+  { id: "dark", name: "Dark", about: "Charcoal, blue accent", bar: "#1d2027" },
+  { id: "paper", name: "Paper", about: "Warm and light, terracotta accent", bar: "#fffcf5" },
+  { id: "midnight", name: "Midnight", about: "Deep navy, teal accent", bar: "#131c31" },
+  { id: "forest", name: "Forest", about: "Dark green, gold accent", bar: "#17211c" },
+];
+
+function currentTheme() {
+  return document.documentElement.dataset.theme || "system";
+}
+
+function setTheme(id) {
+  const t = THEMES.find((x) => x.id === id) ?? THEMES[0];
+  const metas = document.querySelectorAll('meta[name="theme-color"]');
+  if (t.id === "system") {
+    delete document.documentElement.dataset.theme;
+    localStorage.removeItem("chit-theme");
+    // As index.html has them: the light bar, and the dark one.
+    metas.forEach((m, i) => {
+      m.setAttribute("content", i ? "#1d2027" : "#ffffff");
+      m.setAttribute("media", `(prefers-color-scheme: ${i ? "dark" : "light"})`);
+    });
+  } else {
+    document.documentElement.dataset.theme = t.id;
+    localStorage.setItem("chit-theme", t.id);
+    metas.forEach((m) => {
+      m.setAttribute("content", t.bar);
+      m.removeAttribute("media");
+    });
+  }
+}
+
+// A theme's card: a small picture of chit in it, its name and what it's like.
+function themePreview(id) {
+  const mock = (theme) =>
+    el("div", { class: "tp", "data-theme": theme },
+      el("div", { class: "tp-side" }, el("i", { class: "tp-dot" }), el("i", { class: "tp-line" }), el("i", { class: "tp-line short" })),
+      el("div", { class: "tp-main" },
+        el("i", { class: "tp-bubble theirs" }), el("i", { class: "tp-bubble mine" }), el("i", { class: "tp-send" })));
+  return id === "system" ? el("div", { class: "tp-split" }, mock("light"), mock("dark")) : mock(id);
+}
+
+function themeDialog() {
+  const grid = el("div", { class: "theme-grid", role: "radiogroup", "aria-label": "Theme" });
+  const draw = () => {
+    const cur = currentTheme();
+    grid.replaceChildren(...THEMES.map((t) =>
+      el("button", { type: "button", class: `theme-card ${t.id === cur ? "sel" : ""}`, role: "radio", "aria-checked": String(t.id === cur),
+        onclick: () => { setTheme(t.id); draw(); } },
+        themePreview(t.id),
+        el("div", { class: "tc-text" }, el("b", {}, t.name), el("span", { class: "sub" }, t.about)))));
+  };
+  draw();
+  dialog(
+    el("h2", {}, "Theme"),
+    el("p", { class: "sub dialog-sub" }, "For this device: your phone and computers each keep their own."),
+    grid,
+    el("div", { class: "buttons" }, el("button", { class: "primary", onclick: closeDialog }, "Done")),
+  );
+}
+
 // ---------- versions ----------
 
 // compareVersions compares two major.minor.patch versions, each possibly with
@@ -1214,6 +1282,7 @@ function renderSidebar() {
   kids.push(
     el("div", { class: "footer" }, el("span", {}, S.human),
       el("span", {},
+        el("button", { class: "link", onclick: themeDialog }, "Theme"),
         S.access ? null : el("button", { class: "link", onclick: passkeysDialog }, "Passkeys"),
         el("button", {
           class: "link",

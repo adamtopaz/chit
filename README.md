@@ -108,6 +108,9 @@ its permission requests with a tap.
   Codex's turn has ended, chit tells Codex what finished (the command's exit
   code and the end of its output, or what the subagent said), which starts a
   turn, and the conversation notes that it did.
+- **Themes.** Theme, at the foot of the sidebar (or in search), picks one for
+  this device: System (light or dark, as the device is), Light, Dark, Paper,
+  Midnight or Forest.
 - **On phones**, the sidebar is a drawer: swipe right to open it, left to
   close it, or use the menu button.
 - **Files agents name.** A file an agent names in a message, as a link
