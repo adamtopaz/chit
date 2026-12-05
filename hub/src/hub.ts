@@ -1878,6 +1878,12 @@ export class Hub extends DurableObject<Env> {
         return json({ ok: true });
       }
     }
+    if ((m = path.match(/^\/api\/machines\/([^/]+)\/limits\/refresh$/)) && method === "POST") {
+      // One machine looks up its accounts' limits again.
+      if (!this.row(`SELECT 1 FROM machines WHERE id = ?`, m[1])) throw new HttpError(404, "no such machine");
+      if (!this.toHost(m[1], { type: "refresh_limits" })) throw new HttpError(409, "the machine is offline");
+      return json({ ok: true });
+    }
     if (path === "/api/limits/refresh" && method === "POST") {
       // Hosts look up their accounts' limits again, and report them.
       let asked = 0;

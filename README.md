@@ -146,6 +146,7 @@ its permission requests with a tap.
   5-hour and weekly windows, Codex's) and when each resets, once per account
   however many machines use it, and every agent's context. Hosts look up
   their accounts and limits when they connect and when you press Refresh
+  (on the Usage page for every machine, or on a machine's page for that one)
   (without starting a turn: it costs nothing), and agents report them as
   they work. The sidebar shows the most-used limit once it passes 80%. When an agent hits a usage limit, its conversation
   says so and when the limit resets, instead of showing an error; when its

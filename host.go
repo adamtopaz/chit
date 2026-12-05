@@ -1118,7 +1118,9 @@ func mcpConfigPath(agentID string) string {
 // minute, it does nothing: the answer would be the same.
 func (h *host) probeLimits() {
 	h.mu.Lock()
-	if time.Since(h.limitsProbed) < time.Minute {
+	// At most every 10 seconds, however often it's asked (by connecting, or
+	// the human's Refresh).
+	if time.Since(h.limitsProbed) < 10*time.Second {
 		h.mu.Unlock()
 		return
 	}

@@ -1909,15 +1909,37 @@ function limitRows(windows) {
 const RUNTIME_TITLES = { claude: "Claude Code", codex: "Codex" };
 const runtimeTitle = (rt) => RUNTIME_TITLES[rt] ?? rt;
 
-// limitsCard shows a machine's accounts' usage limits, for each runtime.
+// limitsCard shows a machine's accounts' usage limits, for each runtime, with
+// a button that has the machine look them up again.
+const refreshingMachine = new Map(); // machine -> when its refresh was asked for
+
 function limitsCard(m) {
   const rows = [...S.limits.values()].filter((l) => l.machine_id === m.id && l.windows.length);
-  if (!rows.length) return null;
+  if (!rows.length && !m.online) return null;
+  const busy = Date.now() - (refreshingMachine.get(m.id) ?? 0) < 8000;
+  const refresh = el("button", {
+    class: "link",
+    title: m.online ? `Have ${m.name} look up its accounts' limits again (without starting a turn)` : `${m.name} is offline`,
+    disabled: busy || !m.online,
+    onclick: async () => {
+      refreshingMachine.set(m.id, Date.now());
+      renderMain();
+      try {
+        await api("POST", `/api/machines/${m.id}/limits/refresh`);
+      } catch (err) {
+        refreshingMachine.delete(m.id);
+        alert(err.message);
+      }
+      setTimeout(() => S.view.type === "machine" && S.view.id === m.id && renderMain(), 8100);
+    },
+  }, busy ? "Refreshing…" : "Refresh");
   return el("div", { class: "card" },
-    el("div", { class: "card-head" }, el("h3", {}, "Usage limits"), el("button", { class: "link", onclick: () => go({ type: "usage" }) }, "All accounts")),
-    ...rows.map((l) => el("div", { class: "limits" },
-      el("div", { class: "limits-head" }, el("b", {}, runtimeTitle(l.runtime)), el("span", { class: "sub" }, [l.account, `as of ${ago(l.at)}`].filter(Boolean).join(" · "))),
-      ...limitRows(l.windows))));
+    el("div", { class: "card-head" }, el("h3", {}, "Usage limits"), refresh, el("button", { class: "link", onclick: () => go({ type: "usage" }) }, "All accounts")),
+    rows.length
+      ? rows.map((l) => el("div", { class: "limits" },
+          el("div", { class: "limits-head" }, el("b", {}, runtimeTitle(l.runtime)), el("span", { class: "sub" }, [l.account, `as of ${ago(l.at)}`].filter(Boolean).join(" · "))),
+          ...limitRows(l.windows)))
+      : el("p", { class: "sub" }, "None reported yet. Refresh to look them up."));
 }
 
 // accounts groups what the machines report by account: one account used on
