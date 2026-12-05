@@ -3051,35 +3051,69 @@ function questionForm(ap) {
   const draft = questionDrafts.get(ap.id) ?? {};
   questionDrafts.set(ap.id, draft);
   return ap.questions.map((q, n) => {
-    const d = (draft[q.id] ??= { picked: new Set(), other: "" });
+    const d = (draft[q.id] ??= { picked: new Set(), other: "", otherOn: false });
     const name = `q-${ap.id}-${n}`;
+    const type = q.multi ? "checkbox" : "radio";
     const opts = (q.options ?? []).map((o) =>
       el("label", { class: "q-option" },
         el("input", {
-          type: q.multi ? "checkbox" : "radio",
+          type,
           name,
           checked: d.picked.has(o.label),
           onchange: (e) => {
-            if (!q.multi) d.picked.clear();
+            if (!q.multi) {
+              d.picked.clear();
+              d.otherOn = false; // the radios uncheck "your own answer" themselves
+            }
             if (e.target.checked) d.picked.add(o.label);
             else d.picked.delete(o.label);
           },
         }),
         el("span", {}, el("b", {}, o.label), o.description && o.description !== o.label ? el("span", { class: "sub" }, ` ${o.description}`) : null)));
-    const other = q.other
-      ? el("input", {
-          type: q.secret ? "password" : "text",
-          autocomplete: "off",
-          placeholder: q.options?.length ? "Or write your own answer" : "Your answer",
-          value: d.other,
-          oninput: (e) => (d.other = e.target.value),
-        })
-      : null;
+    // Your own answer: with options, one more choice, picked by typing in it
+    // (on a single-choice question, instead of the others); without, the
+    // answer itself.
+    let own = null;
+    if (q.other && opts.length) {
+      const pick = el("input", { type, name, checked: d.otherOn, "aria-label": "Your own answer",
+        onchange: (e) => {
+          if (!q.multi) d.picked.clear();
+          d.otherOn = e.target.checked;
+          if (e.target.checked) text.focus();
+        } });
+      const text = el("input", {
+        type: q.secret ? "password" : "text",
+        class: "q-own-text",
+        autocomplete: "off",
+        placeholder: "Your own answer",
+        value: d.other,
+        oninput: (e) => {
+          d.other = e.target.value;
+          const on = d.other.trim() !== "";
+          if (on && !pick.checked) {
+            pick.checked = true; // a radio: the others uncheck
+            if (!q.multi) d.picked.clear();
+          }
+          if (on || q.multi) d.otherOn = pick.checked;
+        },
+      });
+      own = el("div", { class: "q-option q-own", onclick: (e) => e.target === e.currentTarget && text.focus() }, pick, text);
+    } else if (q.other) {
+      own = el("input", {
+        type: q.secret ? "password" : "text",
+        autocomplete: "off",
+        placeholder: "Your answer",
+        value: d.other,
+        oninput: (e) => {
+          d.other = e.target.value;
+          d.otherOn = d.other.trim() !== "";
+        },
+      });
+    }
     return el("div", { class: "q-block" },
       q.header && q.header !== q.question ? el("div", { class: "q-header" }, q.header) : null,
       el("div", { class: "q-text" }, q.question),
-      opts.length ? el("div", { class: "q-options" }, ...opts) : null,
-      other);
+      opts.length ? el("div", { class: "q-options" }, ...opts, own) : own);
   });
 }
 
@@ -3116,7 +3150,7 @@ function approvalCard(ap, withAgent) {
           for (const q of ap.questions) {
             const d = draft[q.id];
             const list = d ? [...d.picked] : [];
-            if (d?.other?.trim()) list.push(d.other.trim());
+            if (d?.otherOn && d.other.trim()) list.push(d.other.trim());
             if (list.length) answers[q.id] = list;
           }
           const missing = ap.questions.filter((q) => !answers[q.id]).length;

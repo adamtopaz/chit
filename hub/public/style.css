@@ -452,6 +452,10 @@ pre.secret { white-space: pre-wrap; margin: 0; }
 .q-option:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .q-option input { width: auto; margin-top: 4px; flex: none; }
 .q-option:has(input:checked) { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+/* "Your own answer": a choice like the others, with its text box. */
+.q-own { align-items: center; cursor: text; }
+.q-own input[type=radio], .q-own input[type=checkbox] { margin-top: 0; cursor: pointer; }
+.q-own .q-own-text { flex: 1; min-width: 0; margin: -2px 0; }
 /* A plan to review, rendered, scrolling if long. */
 .plan-body { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; max-height: 50vh; overflow-y: auto; }
 .card.approval.plan { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
