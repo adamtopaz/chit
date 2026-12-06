@@ -108,6 +108,11 @@ its permission requests with a tap.
   Codex's turn has ended, chit tells Codex what finished (the command's exit
   code and the end of its output, or what the subagent said), which starts a
   turn, and the conversation notes that it did.
+- **Dictation.** The microphone under the message box (in browsers that
+  have speech recognition: Chrome and Safari, not Firefox) types what you
+  say into the box as you say it; tap it again, send, or type to stop. The
+  browser does the recognizing: Chrome sends the audio to Google, Safari to
+  Apple.
 - **Themes.** Theme, at the foot of the sidebar (or in search), picks one for
   this device: System (light or dark, as the device is), Light, Dark, Paper,
   Midnight or Forest.

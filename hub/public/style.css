@@ -360,6 +360,12 @@ pre.secret { white-space: pre-wrap; margin: 0; }
 .composer .bottom-row .controls { flex: 1; flex-basis: auto; margin-top: 0; }
 .chip.attach { flex: none; align-self: stretch; padding: 2px 8px; background: none; color: var(--muted); }
 .chip.attach svg.i { width: 14px; height: 14px; opacity: 1; }
+.chip.mic { flex: none; align-self: stretch; padding: 2px 8px; background: none; color: var(--muted); }
+.chip.mic svg.i { width: 14px; height: 14px; opacity: 1; }
+/* Dictating: the button glows, and pulses. */
+.chip.mic.on { color: var(--accent-text); background: var(--error); border-color: var(--error); animation: mic-pulse 1.4s ease-in-out infinite; }
+@keyframes mic-pulse { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--error) 30%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .chip.mic.on { animation: none; } }
 .composer.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
 /* Attachments in the composer, before sending. */
 .att-drafts { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -574,6 +580,8 @@ details.section .section-body { padding-top: 12px; }
   .chip { font-size: 13px; padding: 6px 9px 6px 12px; }
   .chip.attach { padding: 6px 11px; }
   .chip.attach svg.i { width: 16px; height: 16px; }
+  .chip.mic { padding: 6px 11px; }
+  .chip.mic svg.i { width: 16px; height: 16px; }
 }
 
 /* Notifications: the page, and an agent's notification in a conversation. */

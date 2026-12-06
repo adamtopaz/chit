@@ -161,6 +161,7 @@ const ICONS = {
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
   bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
   clip: '<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
@@ -1135,6 +1136,98 @@ function themeDialog() {
   );
 }
 
+// ---------- dictation ----------
+
+// Dictation, with the browser's speech recognition (Chrome sends the audio to
+// Google, Safari to Apple): what you say goes into the message box as you
+// say it, after what's there; tap again, send, or start typing to stop.
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let dictation = null; // { rec, conv, base, final }
+
+function micButton(conv) {
+  if (!SpeechRecognition) return null;
+  const on = dictation?.conv === conv;
+  return el("button", {
+    type: "button",
+    class: `chip mic ${on ? "on" : ""}`,
+    title: on ? "Stop dictating" : "Dictate",
+    "aria-label": on ? "Stop dictating" : "Dictate",
+    "aria-pressed": String(on),
+    onclick: () => (dictation?.conv === conv ? stopDictation() : startDictation(conv)),
+  }, icon("mic"));
+}
+
+// The message box of conv, if it's on screen.
+function composerBox(conv) {
+  return convOf(S.view) === conv ? document.querySelector("form.composer textarea") : null;
+}
+
+function drawMic() {
+  for (const b of document.querySelectorAll("form.composer .chip.mic")) b.replaceWith(micButton(convOf(S.view)));
+}
+
+function startDictation(conv) {
+  stopDictation();
+  const ta = composerBox(conv);
+  if (!ta) return;
+  const rec = new SpeechRecognition();
+  rec.lang = navigator.language || "en-US";
+  rec.continuous = true;
+  rec.interimResults = true;
+  const base = ta.value && !/\s$/.test(ta.value) ? ta.value + " " : ta.value;
+  const d = (dictation = { rec, conv, base, final: "" });
+  rec.onresult = (e) => {
+    if (dictation !== d) return;
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) d.final += r[0].transcript;
+      else interim += r[0].transcript;
+    }
+    const text = d.base + d.final + interim;
+    S.drafts.set(conv, text);
+    const box = composerBox(conv);
+    if (box) {
+      box.value = text;
+      growTextarea(box);
+      box.scrollTop = box.scrollHeight;
+    }
+  };
+  rec.onerror = (e) => {
+    if (dictation !== d) return;
+    const why = {
+      "not-allowed": "chit isn't allowed to use the microphone: allow it in your browser's settings (on a phone, in its settings for the browser or the app), then try again.",
+      "service-not-allowed": "This browser doesn't allow dictation here. On an iPhone, try chit in Safari rather than from the Home Screen.",
+      "audio-capture": "No microphone was found.",
+      network: "Dictation needs the browser's speech service, which couldn't be reached.",
+      "language-not-supported": `Dictation isn't available in ${rec.lang}.`,
+    }[e.error];
+    stopDictation();
+    if (why) alert(why);
+  };
+  // Browsers stop listening after a silence, or a while.
+  rec.onend = () => dictation === d && stopDictation();
+  try {
+    rec.start();
+  } catch (err) {
+    dictation = null;
+    alert(`Dictation didn't start: ${err.message}`);
+  }
+  drawMic();
+  ta.focus();
+}
+
+function stopDictation() {
+  const d = dictation;
+  if (!d) return;
+  dictation = null;
+  try {
+    d.rec.stop();
+  } catch {}
+  // What was said, final or not, stays in the box.
+  drawMic();
+}
+
 // ---------- versions ----------
 
 // compareVersions compares two major.minor.patch versions, each possibly with
@@ -1759,6 +1852,8 @@ function composerFor(conv) {
       growTextarea(e.target);
     },
     onkeydown: (e) => {
+      // Typing takes over from dictation.
+      if (dictation && !e.isComposing && e.key.length === 1) stopDictation();
       if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
       if (e.ctrlKey || e.metaKey) {
         // Sends the other way: steer instead of queue, or the reverse.
@@ -1802,6 +1897,7 @@ function composerFor(conv) {
       },
       onsubmit: async (e) => {
         e.preventDefault();
+        stopDictation();
         const body = ta.value;
         const drafts = attachDrafts.get(conv) ?? [];
         if (drafts.some((d) => d.status === "uploading")) return alert("Wait for the attachments to finish uploading.");
@@ -1847,11 +1943,12 @@ function composerFor(conv) {
       agentId ? el("div", { class: "att-drafts", hidden: true }) : null,
       ta),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
-    // Under the message box: attach, then the agent's model and effort.
-    agentId
+    // Under the message box: attach, dictate, then the agent's model and effort.
+    agentId || SpeechRecognition
       ? el("div", { class: "bottom-row" },
-          el("button", { type: "button", class: "chip attach", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")),
-          agentControls(S.agents.get(agentId)))
+          agentId ? el("button", { type: "button", class: "chip attach", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")) : null,
+          micButton(conv),
+          agentId ? agentControls(S.agents.get(agentId)) : null)
       : null,
   );
   requestAnimationFrame(() => {
