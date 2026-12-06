@@ -161,7 +161,6 @@ const ICONS = {
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
-  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
   bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
   clip: '<path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
@@ -567,8 +566,6 @@ async function loadMessages(conv) {
 }
 
 function go(view) {
-  // Dictation belongs to the page it started on.
-  if (dictation && convOf(view) !== dictation.conv) stopDictation();
   // The notifications page loads afresh each time: devices change elsewhere.
   if (view.type === "notifications") S.push = S.pushMsg = null;
   S.view = view;
@@ -1136,223 +1133,6 @@ function themeDialog() {
     grid,
     el("div", { class: "buttons" }, el("button", { class: "primary", onclick: closeDialog }, "Done")),
   );
-}
-
-// ---------- dictation ----------
-
-// Dictation, with the browser's speech recognition (Chrome sends the audio to
-// Google, Safari to Apple): what you say goes into the message box as you
-// say it, after what's there; tap again, send, or start typing to stop.
-const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-let dictation = null; // { rec, conv, base, final }
-
-function micButton(conv) {
-  if (!SpeechRecognition) return null;
-  const on = dictation?.conv === conv;
-  return el("button", {
-    type: "button",
-    class: `chip mic ${on ? "on" : ""}`,
-    title: on ? "Stop dictating" : "Dictate",
-    "aria-label": on ? "Stop dictating" : "Dictate",
-    "aria-pressed": String(on),
-    onclick: () => (dictation?.conv === conv ? stopDictation() : startDictation(conv)),
-  }, icon("mic"));
-}
-
-// The message box of conv, if it's on screen.
-function composerBox(conv) {
-  return convOf(S.view) === conv ? document.querySelector("form.composer textarea") : null;
-}
-
-function drawMic() {
-  for (const b of document.querySelectorAll("form.composer .chip.mic")) b.replaceWith(micButton(convOf(S.view)));
-}
-
-// Browsers hand over each phrase as said, some (Safari) without the space
-// before it: join them with one.
-const joinSpoken = (a, b) => (a && b && !/\s$/.test(a) && !/^\s/.test(b) ? `${a} ${b}` : a + b);
-
-// One recognizer for the page's whole life: on iPhones, a second one starts
-// (the mic turns red) but never hears anything. It listens for one
-// dictation at a time; a dictation is one or more of its sessions, since
-// browsers stop listening after a pause or a while (Safari soon), and a new
-// session starts after what the last heard, until the dictation is stopped
-// or two sessions in a row hear nothing.
-let recognizer = null;
-let listening = null; // the dictation its session is for, until the session ends
-let nextUp = null; // a dictation waiting for that session to end, to start
-
-// A trace of what the speech service says, beside the mic, while
-// dictation's trouble on iPhones is worked out (temporary).
-let dictTrace = [];
-function traceDictation(t) {
-  const last = dictTrace.at(-1);
-  const m = last?.match(/^(.*)×(\d+)$/);
-  if (last === t) dictTrace[dictTrace.length - 1] = `${t}×2`;
-  else if (m && m[1] === t) dictTrace[dictTrace.length - 1] = `${t}×${Number(m[2]) + 1}`;
-  else dictTrace.push(t);
-  dictTrace = dictTrace.slice(-16);
-  for (const e of document.querySelectorAll(".dict-trace")) e.textContent = dictTrace.join(" · ");
-}
-
-function theRecognizer() {
-  if (recognizer) return recognizer;
-  const rec = new SpeechRecognition();
-  // On iPhones, a continuous session after the first gets a silent mic; try
-  // a session per phrase there, chained as sessions are anyway (an
-  // experiment, with the trace on).
-  rec.continuous = !isIOS();
-  rec.interimResults = true;
-  for (const ev of ["start", "audiostart", "soundstart", "speechstart", "speechend", "soundend", "audioend", "nomatch"]) {
-    rec[`on${ev}`] = () => traceDictation(ev.replace("start", "↑").replace("end", "↓"));
-  }
-  rec.onresult = (e) => {
-    traceDictation("result");
-    if (listening && listening === dictation) dictationHeard(listening, e);
-  };
-  rec.onerror = (e) => {
-    traceDictation(`error:${e.error}`);
-    if (listening && listening === dictation) dictationFailed(e);
-  };
-  rec.onend = () => {
-    traceDictation("end");
-    const d = listening;
-    listening = null;
-    if (nextUp) {
-      const n = nextUp;
-      nextUp = null;
-      if (n === dictation) listenFor(n);
-      return;
-    }
-    if (d && d === dictation) dictationEnded(d);
-  };
-  return (recognizer = rec);
-}
-
-// listenFor starts a session for dictation d, or, if the recognizer is
-// still in another, as soon as that ends.
-function listenFor(d) {
-  const rec = theRecognizer();
-  // A session stopped a while ago, whose end the browser never said, is over.
-  if (listening && listening !== dictation && Date.now() - (listening.stoppedAt ?? 0) > 1500) {
-    traceDictation("forgot it");
-    listening = null;
-  }
-  if (listening) {
-    nextUp = d;
-    try {
-      endSession(rec);
-    } catch {}
-    return;
-  }
-  rec.lang = navigator.language || "en-US";
-  d.before = d.base && !/\s$/.test(d.base) ? d.base + " " : d.base;
-  d.heard = "";
-  d.got = false;
-  listening = d;
-  try {
-    traceDictation("start()");
-    rec.start();
-  } catch (err) {
-    traceDictation(`threw:${err.name}`);
-    listening = null;
-    if (err.name !== "InvalidStateError") throw err;
-    // Still in a session: end it, and start when it has.
-    nextUp = d;
-    try {
-      rec.abort();
-    } catch {}
-  }
-}
-
-function dictationHeard(d, e) {
-  // The session's whole text, from all it has heard: browsers (Safari) can
-  // resend or renumber earlier phrases, so it's rebuilt each time.
-  let text = "";
-  for (const r of e.results) text = joinSpoken(text, r[0].transcript);
-  d.got = d.got || text.trim() !== "";
-  d.heard = text;
-  const all = d.before + text;
-  S.drafts.set(d.conv, all);
-  const box = composerBox(d.conv);
-  if (box) {
-    box.value = all;
-    growTextarea(box);
-    box.scrollTop = box.scrollHeight;
-  }
-}
-
-function dictationFailed(e) {
-  if (e.error === "no-speech" || e.error === "aborted") return; // the session's end decides
-  const why = {
-    "not-allowed": "chit isn't allowed to use the microphone: allow it in your browser's settings (on a phone, in its settings for the browser or the app), then try again.",
-    "service-not-allowed": "This browser doesn't allow dictation here. On an iPhone, try chit in Safari rather than from the Home Screen.",
-    "audio-capture": "No microphone was found.",
-    network: "Dictation needs the browser's speech service, which couldn't be reached.",
-    "language-not-supported": `Dictation isn't available in ${navigator.language}.`,
-  }[e.error];
-  stopDictation();
-  if (why) alert(why);
-}
-
-function dictationEnded(d) {
-  d.silent = d.got ? 0 : (d.silent ?? 0) + 1;
-  if (d.silent >= 2) return stopDictation();
-  // Listen again, after what this session heard.
-  d.base = d.before + d.heard;
-  try {
-    listenFor(d);
-  } catch {
-    stopDictation();
-  }
-}
-
-function startDictation(conv) {
-  stopDictation();
-  const ta = composerBox(conv);
-  if (!ta) return;
-  const d = (dictation = { conv, base: ta.value, silent: 0 });
-  dictTrace = [];
-  try {
-    listenFor(d);
-  } catch (err) {
-    dictation = null;
-    alert(`Dictation didn't start: ${err.message}`);
-  }
-  drawMic();
-  // On phones, the keyboard stays down: its own dictation may take the mic.
-  if (!matchMedia("(pointer: coarse)").matches) ta.focus();
-}
-
-// endSession ends the recognizer's session: on iPhones by aborting it, as
-// stopping there leaves it going.
-function endSession(rec) {
-  traceDictation(isIOS() ? "abort()" : "stop()");
-  if (isIOS()) rec.abort();
-  else rec.stop();
-}
-
-function stopDictation() {
-  const d = dictation;
-  if (!d) return;
-  dictation = null;
-  if (nextUp === d) nextUp = null;
-  if (listening === d) {
-    d.stoppedAt = Date.now();
-    try {
-      endSession(recognizer);
-    } catch {}
-    // A browser that doesn't end the session when asked: make it.
-    setTimeout(() => {
-      if (listening !== d) return;
-      traceDictation("abort()");
-      try {
-        recognizer.abort();
-      } catch {}
-    }, 1000);
-  }
-  // What was said, final or not, stays in the box.
-  drawMic();
 }
 
 // ---------- versions ----------
@@ -1979,8 +1759,6 @@ function composerFor(conv) {
       growTextarea(e.target);
     },
     onkeydown: (e) => {
-      // Typing takes over from dictation.
-      if (dictation && !e.isComposing && e.key.length === 1) stopDictation();
       if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
       if (e.ctrlKey || e.metaKey) {
         // Sends the other way: steer instead of queue, or the reverse.
@@ -2024,7 +1802,6 @@ function composerFor(conv) {
       },
       onsubmit: async (e) => {
         e.preventDefault();
-        stopDictation();
         const body = ta.value;
         const drafts = attachDrafts.get(conv) ?? [];
         if (drafts.some((d) => d.status === "uploading")) return alert("Wait for the attachments to finish uploading.");
@@ -2070,14 +1847,12 @@ function composerFor(conv) {
       agentId ? el("div", { class: "att-drafts", hidden: true }) : null,
       ta),
     el("button", { class: "primary", "aria-label": "Send" }, icon("send"), el("span", { class: "send-label" }, "Send")),
-    // Under the message box: attach, dictate, then the agent's model and effort.
-    agentId || SpeechRecognition
+    // Under the message box: attach, then the agent's model and effort.
+    agentId
       ? el("div", { class: "bottom-row" },
-          agentId ? el("button", { type: "button", class: "chip attach", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")) : null,
-          micButton(conv),
-          agentId ? agentControls(S.agents.get(agentId)) : null)
+          el("button", { type: "button", class: "chip attach", title: "Attach files (or paste, or drop them here)", "aria-label": "Attach files", onclick: () => picker.click() }, icon("clip")),
+          agentControls(S.agents.get(agentId)))
       : null,
-    SpeechRecognition ? el("div", { class: "dict-trace", title: "What the speech service says (temporary, to fix dictation)" }, dictTrace.join(" · ")) : null,
   );
   requestAnimationFrame(() => {
     growTextarea(ta);
