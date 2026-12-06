@@ -1178,13 +1178,16 @@ function startDictation(conv) {
   const d = (dictation = { rec, conv, base, final: "" });
   rec.onresult = (e) => {
     if (dictation !== d) return;
+    // Browsers hand over each phrase as said, some (Safari) without the
+    // space before it: join them with one.
+    const join = (a, b) => (a && b && !/\s$/.test(a) && !/^\s/.test(b) ? `${a} ${b}` : a + b);
     let interim = "";
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const r = e.results[i];
-      if (r.isFinal) d.final += r[0].transcript;
-      else interim += r[0].transcript;
+      if (r.isFinal) d.final = join(d.final, r[0].transcript);
+      else interim = join(interim, r[0].transcript);
     }
-    const text = d.base + d.final + interim;
+    const text = d.base + join(d.final, interim);
     S.drafts.set(conv, text);
     const box = composerBox(conv);
     if (box) {
