@@ -1172,106 +1172,130 @@ function drawMic() {
 // before it: join them with one.
 const joinSpoken = (a, b) => (a && b && !/\s$/.test(a) && !/^\s/.test(b) ? `${a} ${b}` : a + b);
 
+// One recognizer for the page's whole life: on iPhones, a second one starts
+// (the mic turns red) but never hears anything. It listens for one
+// dictation at a time; a dictation is one or more of its sessions, since
+// browsers stop listening after a pause or a while (Safari soon), and a new
+// session starts after what the last heard, until the dictation is stopped
+// or two sessions in a row hear nothing.
+let recognizer = null;
+let listening = null; // the dictation its session is for, until the session ends
+let nextUp = null; // a dictation waiting for that session to end, to start
+
+function theRecognizer() {
+  if (recognizer) return recognizer;
+  const rec = (recognizer = new SpeechRecognition());
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = (e) => listening && listening === dictation && dictationHeard(listening, e);
+  rec.onerror = (e) => listening && listening === dictation && dictationFailed(e);
+  rec.onend = () => {
+    const d = listening;
+    listening = null;
+    if (nextUp) {
+      const n = nextUp;
+      nextUp = null;
+      if (n === dictation) listenFor(n);
+      return;
+    }
+    if (d && d === dictation) dictationEnded(d);
+  };
+  return rec;
+}
+
+// listenFor starts a session for dictation d, or, if the recognizer is
+// still in another, as soon as that ends.
+function listenFor(d) {
+  const rec = theRecognizer();
+  // A session stopped a while ago, whose end the browser never said, is over.
+  if (listening && listening !== dictation && Date.now() - (listening.stoppedAt ?? 0) > 1500) listening = null;
+  if (listening) {
+    nextUp = d;
+    try {
+      rec.stop();
+    } catch {}
+    return;
+  }
+  rec.lang = navigator.language || "en-US";
+  d.before = d.base && !/\s$/.test(d.base) ? d.base + " " : d.base;
+  d.heard = "";
+  d.got = false;
+  listening = d;
+  try {
+    rec.start();
+  } catch (err) {
+    listening = null;
+    if (err.name !== "InvalidStateError") throw err;
+    nextUp = d; // still in a session: start when it ends
+  }
+}
+
+function dictationHeard(d, e) {
+  // The session's whole text, from all it has heard: browsers (Safari) can
+  // resend or renumber earlier phrases, so it's rebuilt each time.
+  let text = "";
+  for (const r of e.results) text = joinSpoken(text, r[0].transcript);
+  d.got = d.got || text.trim() !== "";
+  d.heard = text;
+  const all = d.before + text;
+  S.drafts.set(d.conv, all);
+  const box = composerBox(d.conv);
+  if (box) {
+    box.value = all;
+    growTextarea(box);
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function dictationFailed(e) {
+  if (e.error === "no-speech" || e.error === "aborted") return; // the session's end decides
+  const why = {
+    "not-allowed": "chit isn't allowed to use the microphone: allow it in your browser's settings (on a phone, in its settings for the browser or the app), then try again.",
+    "service-not-allowed": "This browser doesn't allow dictation here. On an iPhone, try chit in Safari rather than from the Home Screen.",
+    "audio-capture": "No microphone was found.",
+    network: "Dictation needs the browser's speech service, which couldn't be reached.",
+    "language-not-supported": `Dictation isn't available in ${navigator.language}.`,
+  }[e.error];
+  stopDictation();
+  if (why) alert(why);
+}
+
+function dictationEnded(d) {
+  d.silent = d.got ? 0 : (d.silent ?? 0) + 1;
+  if (d.silent >= 2) return stopDictation();
+  // Listen again, after what this session heard.
+  d.base = d.before + d.heard;
+  try {
+    listenFor(d);
+  } catch {
+    stopDictation();
+  }
+}
+
 function startDictation(conv) {
   stopDictation();
   const ta = composerBox(conv);
   if (!ta) return;
-  // A dictation is one or more listening sessions: browsers stop listening
-  // after a pause or a while (Safari soon), and a new one starts, after what
-  // the last one heard, until you stop it, or two in a row hear nothing.
-  const d = (dictation = { conv, rec: null, base: ta.value, heard: "", silent: 0 });
-  const listen = () => {
-    const rec = new SpeechRecognition();
-    d.rec = rec;
-    rec.lang = navigator.language || "en-US";
-    rec.continuous = true;
-    rec.interimResults = true;
-    const before = d.base && !/\s$/.test(d.base) ? d.base + " " : d.base;
-    let got = false;
-    rec.onresult = (e) => {
-      if (dictation !== d || d.rec !== rec) return;
-      // The session's whole text, from all it has heard: browsers (Safari)
-      // can resend or renumber earlier phrases, so it's rebuilt each time.
-      let text = "";
-      for (const r of e.results) text = joinSpoken(text, r[0].transcript);
-      got = got || text.trim() !== "";
-      d.heard = text;
-      const all = before + text;
-      S.drafts.set(conv, all);
-      const box = composerBox(conv);
-      if (box) {
-        box.value = all;
-        growTextarea(box);
-        box.scrollTop = box.scrollHeight;
-      }
-    };
-    rec.onerror = (e) => {
-      if (dictation !== d || d.rec !== rec) return;
-      if (e.error === "no-speech" || e.error === "aborted") return; // onend decides
-      const why = {
-        "not-allowed": "chit isn't allowed to use the microphone: allow it in your browser's settings (on a phone, in its settings for the browser or the app), then try again.",
-        "service-not-allowed": "This browser doesn't allow dictation here. On an iPhone, try chit in Safari rather than from the Home Screen.",
-        "audio-capture": "No microphone was found.",
-        network: "Dictation needs the browser's speech service, which couldn't be reached.",
-        "language-not-supported": `Dictation isn't available in ${rec.lang}.`,
-      }[e.error];
-      stopDictation();
-      if (why) alert(why);
-    };
-    rec.onend = () => {
-      if (dictation !== d || d.rec !== rec) return;
-      d.silent = got ? 0 : d.silent + 1;
-      if (d.silent >= 2) return stopDictation();
-      // Listen again, after what this session heard.
-      d.base = before + d.heard;
-      d.heard = "";
-      try {
-        listen();
-      } catch {
-        stopDictation();
-      }
-    };
-    rec.start();
-  };
-  // A browser listens in one session at a time: wait for the last to end.
-  const begin = () => {
-    if (dictation !== d) return;
-    try {
-      listen();
-    } catch (err) {
-      dictation = null;
-      drawMic();
-      alert(`Dictation didn't start: ${err.message}`);
-    }
-  };
+  const d = (dictation = { conv, base: ta.value, silent: 0 });
+  try {
+    listenFor(d);
+  } catch (err) {
+    dictation = null;
+    alert(`Dictation didn't start: ${err.message}`);
+  }
   drawMic();
   ta.focus();
-  if (ending && !ending.done) ending.promise.then(begin);
-  else begin();
 }
-
-// The last session's recognizer, ending: a new one can't start until it has.
-let ending = null; // { promise, done }
 
 function stopDictation() {
   const d = dictation;
   if (!d) return;
   dictation = null;
-  const rec = d.rec;
-  if (rec) {
-    const e = { done: false };
-    e.promise = new Promise((resolve) => {
-      const done = () => {
-        e.done = true;
-        resolve();
-      };
-      rec.onresult = rec.onerror = null;
-      rec.onend = done;
-      setTimeout(done, 1500); // in case a browser doesn't say
-    });
-    ending = e;
+  if (nextUp === d) nextUp = null;
+  if (listening === d) {
+    d.stoppedAt = Date.now();
     try {
-      rec.abort();
+      recognizer.stop();
     } catch {}
   }
   // What was said, final or not, stays in the box.
