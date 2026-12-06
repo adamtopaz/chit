@@ -1198,7 +1198,10 @@ function traceDictation(t) {
 function theRecognizer() {
   if (recognizer) return recognizer;
   const rec = new SpeechRecognition();
-  rec.continuous = true;
+  // On iPhones, a continuous session after the first gets a silent mic; try
+  // a session per phrase there, chained as sessions are anyway (an
+  // experiment, with the trace on).
+  rec.continuous = !isIOS();
   rec.interimResults = true;
   for (const ev of ["start", "audiostart", "soundstart", "speechstart", "speechend", "soundend", "audioend", "nomatch"]) {
     rec[`on${ev}`] = () => traceDictation(ev.replace("start", "↑").replace("end", "↓"));
@@ -1238,7 +1241,7 @@ function listenFor(d) {
   if (listening) {
     nextUp = d;
     try {
-      rec.stop();
+      endSession(rec);
     } catch {}
     return;
   }
@@ -1321,6 +1324,14 @@ function startDictation(conv) {
   if (!matchMedia("(pointer: coarse)").matches) ta.focus();
 }
 
+// endSession ends the recognizer's session: on iPhones by aborting it, as
+// stopping there leaves it going.
+function endSession(rec) {
+  traceDictation(isIOS() ? "abort()" : "stop()");
+  if (isIOS()) rec.abort();
+  else rec.stop();
+}
+
 function stopDictation() {
   const d = dictation;
   if (!d) return;
@@ -1328,9 +1339,8 @@ function stopDictation() {
   if (nextUp === d) nextUp = null;
   if (listening === d) {
     d.stoppedAt = Date.now();
-    traceDictation("stop()");
     try {
-      recognizer.stop();
+      endSession(recognizer);
     } catch {}
     // A browser that doesn't end the session when asked: make it.
     setTimeout(() => {
