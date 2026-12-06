@@ -1182,14 +1182,37 @@ let recognizer = null;
 let listening = null; // the dictation its session is for, until the session ends
 let nextUp = null; // a dictation waiting for that session to end, to start
 
+// A trace of what the speech service says, beside the mic, while
+// dictation's trouble on iPhones is worked out (temporary).
+let dictTrace = [];
+function traceDictation(t) {
+  const last = dictTrace.at(-1);
+  const m = last?.match(/^(.*)×(\d+)$/);
+  if (last === t) dictTrace[dictTrace.length - 1] = `${t}×2`;
+  else if (m && m[1] === t) dictTrace[dictTrace.length - 1] = `${t}×${Number(m[2]) + 1}`;
+  else dictTrace.push(t);
+  dictTrace = dictTrace.slice(-16);
+  for (const e of document.querySelectorAll(".dict-trace")) e.textContent = dictTrace.join(" · ");
+}
+
 function theRecognizer() {
   if (recognizer) return recognizer;
-  const rec = (recognizer = new SpeechRecognition());
+  const rec = new SpeechRecognition();
   rec.continuous = true;
   rec.interimResults = true;
-  rec.onresult = (e) => listening && listening === dictation && dictationHeard(listening, e);
-  rec.onerror = (e) => listening && listening === dictation && dictationFailed(e);
+  for (const ev of ["start", "audiostart", "soundstart", "speechstart", "speechend", "soundend", "audioend", "nomatch"]) {
+    rec[`on${ev}`] = () => traceDictation(ev.replace("start", "↑").replace("end", "↓"));
+  }
+  rec.onresult = (e) => {
+    traceDictation("result");
+    if (listening && listening === dictation) dictationHeard(listening, e);
+  };
+  rec.onerror = (e) => {
+    traceDictation(`error:${e.error}`);
+    if (listening && listening === dictation) dictationFailed(e);
+  };
   rec.onend = () => {
+    traceDictation("end");
     const d = listening;
     listening = null;
     if (nextUp) {
@@ -1200,7 +1223,7 @@ function theRecognizer() {
     }
     if (d && d === dictation) dictationEnded(d);
   };
-  return rec;
+  return (recognizer = rec);
 }
 
 // listenFor starts a session for dictation d, or, if the recognizer is
@@ -1208,7 +1231,10 @@ function theRecognizer() {
 function listenFor(d) {
   const rec = theRecognizer();
   // A session stopped a while ago, whose end the browser never said, is over.
-  if (listening && listening !== dictation && Date.now() - (listening.stoppedAt ?? 0) > 1500) listening = null;
+  if (listening && listening !== dictation && Date.now() - (listening.stoppedAt ?? 0) > 1500) {
+    traceDictation("forgot it");
+    listening = null;
+  }
   if (listening) {
     nextUp = d;
     try {
@@ -1222,11 +1248,17 @@ function listenFor(d) {
   d.got = false;
   listening = d;
   try {
+    traceDictation("start()");
     rec.start();
   } catch (err) {
+    traceDictation(`threw:${err.name}`);
     listening = null;
     if (err.name !== "InvalidStateError") throw err;
-    nextUp = d; // still in a session: start when it ends
+    // Still in a session: end it, and start when it has.
+    nextUp = d;
+    try {
+      rec.abort();
+    } catch {}
   }
 }
 
@@ -1277,6 +1309,7 @@ function startDictation(conv) {
   const ta = composerBox(conv);
   if (!ta) return;
   const d = (dictation = { conv, base: ta.value, silent: 0 });
+  dictTrace = [];
   try {
     listenFor(d);
   } catch (err) {
@@ -1284,7 +1317,8 @@ function startDictation(conv) {
     alert(`Dictation didn't start: ${err.message}`);
   }
   drawMic();
-  ta.focus();
+  // On phones, the keyboard stays down: its own dictation may take the mic.
+  if (!matchMedia("(pointer: coarse)").matches) ta.focus();
 }
 
 function stopDictation() {
@@ -1294,9 +1328,18 @@ function stopDictation() {
   if (nextUp === d) nextUp = null;
   if (listening === d) {
     d.stoppedAt = Date.now();
+    traceDictation("stop()");
     try {
       recognizer.stop();
     } catch {}
+    // A browser that doesn't end the session when asked: make it.
+    setTimeout(() => {
+      if (listening !== d) return;
+      traceDictation("abort()");
+      try {
+        recognizer.abort();
+      } catch {}
+    }, 1000);
   }
   // What was said, final or not, stays in the box.
   drawMic();
@@ -2024,6 +2067,7 @@ function composerFor(conv) {
           micButton(conv),
           agentId ? agentControls(S.agents.get(agentId)) : null)
       : null,
+    SpeechRecognition ? el("div", { class: "dict-trace", title: "What the speech service says (temporary, to fix dictation)" }, dictTrace.join(" · ")) : null,
   );
   requestAnimationFrame(() => {
     growTextarea(ta);

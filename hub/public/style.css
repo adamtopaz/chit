@@ -702,3 +702,6 @@ a.button.primary { background: var(--accent); color: var(--accent-text); border-
 @media (max-width: 800px) {
   .theme-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
 }
+/* What the speech service says, beside the mic (temporary). */
+.composer .dict-trace { flex-basis: 100%; font-family: var(--mono); font-size: 10.5px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; line-height: 1.3; margin-top: -2px; }
+.composer .dict-trace:empty { display: none; }
