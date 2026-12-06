@@ -567,6 +567,8 @@ async function loadMessages(conv) {
 }
 
 function go(view) {
+  // Dictation belongs to the page it started on.
+  if (dictation && convOf(view) !== dictation.conv) stopDictation();
   // The notifications page loads afresh each time: devices change elsewhere.
   if (view.type === "notifications") S.push = S.pushMsg = null;
   S.view = view;
@@ -1166,67 +1168,112 @@ function drawMic() {
   for (const b of document.querySelectorAll("form.composer .chip.mic")) b.replaceWith(micButton(convOf(S.view)));
 }
 
+// Browsers hand over each phrase as said, some (Safari) without the space
+// before it: join them with one.
+const joinSpoken = (a, b) => (a && b && !/\s$/.test(a) && !/^\s/.test(b) ? `${a} ${b}` : a + b);
+
 function startDictation(conv) {
   stopDictation();
   const ta = composerBox(conv);
   if (!ta) return;
-  const rec = new SpeechRecognition();
-  rec.lang = navigator.language || "en-US";
-  rec.continuous = true;
-  rec.interimResults = true;
-  const base = ta.value && !/\s$/.test(ta.value) ? ta.value + " " : ta.value;
-  const d = (dictation = { rec, conv, base, final: "" });
-  rec.onresult = (e) => {
-    if (dictation !== d) return;
-    // Browsers hand over each phrase as said, some (Safari) without the
-    // space before it: join them with one.
-    const join = (a, b) => (a && b && !/\s$/.test(a) && !/^\s/.test(b) ? `${a} ${b}` : a + b);
-    let interim = "";
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const r = e.results[i];
-      if (r.isFinal) d.final = join(d.final, r[0].transcript);
-      else interim = join(interim, r[0].transcript);
-    }
-    const text = d.base + join(d.final, interim);
-    S.drafts.set(conv, text);
-    const box = composerBox(conv);
-    if (box) {
-      box.value = text;
-      growTextarea(box);
-      box.scrollTop = box.scrollHeight;
-    }
-  };
-  rec.onerror = (e) => {
-    if (dictation !== d) return;
-    const why = {
-      "not-allowed": "chit isn't allowed to use the microphone: allow it in your browser's settings (on a phone, in its settings for the browser or the app), then try again.",
-      "service-not-allowed": "This browser doesn't allow dictation here. On an iPhone, try chit in Safari rather than from the Home Screen.",
-      "audio-capture": "No microphone was found.",
-      network: "Dictation needs the browser's speech service, which couldn't be reached.",
-      "language-not-supported": `Dictation isn't available in ${rec.lang}.`,
-    }[e.error];
-    stopDictation();
-    if (why) alert(why);
-  };
-  // Browsers stop listening after a silence, or a while.
-  rec.onend = () => dictation === d && stopDictation();
-  try {
+  // A dictation is one or more listening sessions: browsers stop listening
+  // after a pause or a while (Safari soon), and a new one starts, after what
+  // the last one heard, until you stop it, or two in a row hear nothing.
+  const d = (dictation = { conv, rec: null, base: ta.value, heard: "", silent: 0 });
+  const listen = () => {
+    const rec = new SpeechRecognition();
+    d.rec = rec;
+    rec.lang = navigator.language || "en-US";
+    rec.continuous = true;
+    rec.interimResults = true;
+    const before = d.base && !/\s$/.test(d.base) ? d.base + " " : d.base;
+    let got = false;
+    rec.onresult = (e) => {
+      if (dictation !== d || d.rec !== rec) return;
+      // The session's whole text, from all it has heard: browsers (Safari)
+      // can resend or renumber earlier phrases, so it's rebuilt each time.
+      let text = "";
+      for (const r of e.results) text = joinSpoken(text, r[0].transcript);
+      got = got || text.trim() !== "";
+      d.heard = text;
+      const all = before + text;
+      S.drafts.set(conv, all);
+      const box = composerBox(conv);
+      if (box) {
+        box.value = all;
+        growTextarea(box);
+        box.scrollTop = box.scrollHeight;
+      }
+    };
+    rec.onerror = (e) => {
+      if (dictation !== d || d.rec !== rec) return;
+      if (e.error === "no-speech" || e.error === "aborted") return; // onend decides
+      const why = {
+        "not-allowed": "chit isn't allowed to use the microphone: allow it in your browser's settings (on a phone, in its settings for the browser or the app), then try again.",
+        "service-not-allowed": "This browser doesn't allow dictation here. On an iPhone, try chit in Safari rather than from the Home Screen.",
+        "audio-capture": "No microphone was found.",
+        network: "Dictation needs the browser's speech service, which couldn't be reached.",
+        "language-not-supported": `Dictation isn't available in ${rec.lang}.`,
+      }[e.error];
+      stopDictation();
+      if (why) alert(why);
+    };
+    rec.onend = () => {
+      if (dictation !== d || d.rec !== rec) return;
+      d.silent = got ? 0 : d.silent + 1;
+      if (d.silent >= 2) return stopDictation();
+      // Listen again, after what this session heard.
+      d.base = before + d.heard;
+      d.heard = "";
+      try {
+        listen();
+      } catch {
+        stopDictation();
+      }
+    };
     rec.start();
-  } catch (err) {
-    dictation = null;
-    alert(`Dictation didn't start: ${err.message}`);
-  }
+  };
+  // A browser listens in one session at a time: wait for the last to end.
+  const begin = () => {
+    if (dictation !== d) return;
+    try {
+      listen();
+    } catch (err) {
+      dictation = null;
+      drawMic();
+      alert(`Dictation didn't start: ${err.message}`);
+    }
+  };
   drawMic();
   ta.focus();
+  if (ending && !ending.done) ending.promise.then(begin);
+  else begin();
 }
+
+// The last session's recognizer, ending: a new one can't start until it has.
+let ending = null; // { promise, done }
 
 function stopDictation() {
   const d = dictation;
   if (!d) return;
   dictation = null;
-  try {
-    d.rec.stop();
-  } catch {}
+  const rec = d.rec;
+  if (rec) {
+    const e = { done: false };
+    e.promise = new Promise((resolve) => {
+      const done = () => {
+        e.done = true;
+        resolve();
+      };
+      rec.onresult = rec.onerror = null;
+      rec.onend = done;
+      setTimeout(done, 1500); // in case a browser doesn't say
+    });
+    ending = e;
+    try {
+      rec.abort();
+    } catch {}
+  }
   // What was said, final or not, stays in the box.
   drawMic();
 }
