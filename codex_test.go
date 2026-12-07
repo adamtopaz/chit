@@ -210,6 +210,11 @@ func fakeCodex() {
 					slow = turn
 					continue
 				}
+			case strings.Contains(text, "ASYNCQ"):
+				// Questions asked without waiting: in an agent message.
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{
+					"type": "agentMessage", "id": "m-q", "text": "A question for you.", "delivery": "async",
+					"questions": []any{map[string]any{"title": "Which approach?", "options": []any{"Fast", "Careful"}}, map[string]any{"title": "Anything else?"}}}})
 			case strings.Contains(text, "CHIT"):
 				var r struct{ Action string }
 				json.Unmarshal(ask("mcpServer/elicitation/request", map[string]any{"serverName": "chit", "message": "Allow?", "mode": "form"}), &r)
@@ -731,4 +736,33 @@ func TestCodexBackgroundWork(t *testing.T) {
 	if !strings.HasPrefix(got, "output text echo: [chit] Background work you started has finished.\n\nSubagent completed: helper\n\nIt said:\nhi from child, accept [") {
 		t.Errorf("wake = %q", got)
 	}
+}
+
+// Questions asked without waiting (request_user_input_async) come as an
+// async question card, with the message's text before it; the agent isn't
+// held up.
+func TestCodexAsyncQuestions(t *testing.T) {
+	useFakeCodex(t)
+	ev := &approvalEvents{events: newEvents(), got: make(chan ApprovalRequest, 4)}
+	p, err := codexRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	p.Send("ASYNCQ please", nil)
+	if got := ev.waitFor(t, "output text"); got != "output text A question for you." {
+		t.Errorf("text = %q", got)
+	}
+	var r ApprovalRequest
+	select {
+	case r = <-ev.got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no question")
+	}
+	if !r.Async || r.Kind != "question" || len(r.Questions) != 2 || r.Questions[0].ID != "0" || r.Questions[0].Question != "Which approach?" ||
+		len(r.Questions[0].Options) != 2 || r.Questions[0].Options[1].Label != "Careful" || !r.Questions[1].Other || len(r.Questions[1].Options) != 0 {
+		t.Errorf("question = %+v", r)
+	}
+	// The turn goes on to its end: nothing waits.
+	ev.waitFor(t, "status idle")
 }

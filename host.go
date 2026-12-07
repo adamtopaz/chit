@@ -846,6 +846,12 @@ func (a *agent) Approval(r ApprovalRequest) {
 	if r.Plan != "" {
 		msg["plan"] = r.Plan
 	}
+	if r.Async {
+		// The hub answers these itself, with a message: nothing to keep.
+		msg["async"] = true
+		a.h.send(msg)
+		return
+	}
 	a.mu.Lock()
 	a.approvals[id] = msg
 	if a.approvalIDs == nil {

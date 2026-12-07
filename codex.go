@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -961,6 +962,7 @@ func (p *codexProcess) handle(m codexMessage) {
 			if strings.TrimSpace(it.Text) != "" {
 				p.ev.Output("text", it.Text)
 			}
+			p.asyncQuestions(it)
 		case "commandExecution":
 			p.commandDone(it)
 		default:
@@ -1065,6 +1067,30 @@ func (p *codexProcess) handle(m codexMessage) {
 			p.ev.Output("error", n.Error.Message)
 		}
 	}
+}
+
+// asyncQuestions passes on the questions an agent message asks without
+// waiting (request_user_input_async): the human gets a question card, whose
+// answers the hub sends the agent as a message.
+func (p *codexProcess) asyncQuestions(it codexItem) {
+	var qs []Question
+	for i, q := range it.Questions {
+		if strings.TrimSpace(q.Title) == "" {
+			continue
+		}
+		var opts []Option
+		for _, o := range q.Options {
+			if strings.TrimSpace(o) != "" {
+				opts = append(opts, Option{Label: o})
+			}
+		}
+		qs = append(qs, Question{ID: strconv.Itoa(i), Question: q.Title, Options: opts, Other: true})
+	}
+	if len(qs) == 0 {
+		return
+	}
+	in, _ := json.Marshal(map[string]any{"questions": it.Questions})
+	p.ev.Approval(ApprovalRequest{ID: "async-" + it.ID, Tool: "Questions", Input: in, Kind: "question", Questions: qs, Async: true})
 }
 
 // describeItem describes, on one line, a tool the agent started to use, or

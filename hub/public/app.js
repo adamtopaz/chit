@@ -3140,7 +3140,9 @@ function approvalCard(ap, withAgent) {
   if (ap.kind === "question") {
     body = questionForm(ap);
     buttons.push(
-      button("Skip", "danger", { allow: false }, "Don't answer; the agent goes on without your answers"),
+      ap.async
+        ? button("Dismiss", "danger", { allow: false }, "Put the questions aside: the agent didn't wait for them (a note still goes to it)")
+        : button("Skip", "danger", { allow: false }, "Don't answer; the agent goes on without your answers"),
       el("button", {
         type: "button",
         class: "primary",

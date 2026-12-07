@@ -144,6 +144,12 @@ type codexItem struct {
 		Message *string
 	} `json:"agentsStates"`
 	Text string
+	// An agent message's questions, asked without waiting (Codex's
+	// request_user_input_async).
+	Questions []struct {
+		Title   string
+		Options []string
+	}
 }
 
 // codexActs are the items by which Codex goes on to something else.

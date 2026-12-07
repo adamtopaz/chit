@@ -178,6 +178,9 @@ type ApprovalRequest struct {
 	Session   bool // the human may allow it for the rest of the session
 	Questions []Question
 	Plan      string // Markdown
+	// Async questions don't hold the agent up: it asked and went on, and the
+	// answers reach it as a message from the human, which the hub sends.
+	Async bool
 }
 
 // Question is one question an agent asks. The answer to it is one or more of

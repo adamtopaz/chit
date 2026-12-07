@@ -68,6 +68,10 @@ its permission requests with a tap.
     answer. **Plans** (Claude Code leaving plan mode) come as the plan
     itself: approve it, asking before edits or allowing them (which becomes
     the agent's permission mode), or keep planning.
+  - Codex's **questions asked without waiting** (`request_user_input_async`)
+    come as a question card too, but the agent goes on: answering sends your
+    answers to it as your message, whenever you like; Dismiss puts them
+    aside, as does simply sending it a message.
   - **Replying** to an agent that waits on you answers what it waits for: your
     reply denies the request, skips the questions, or sends the plan back,
     with your reply as the reason.

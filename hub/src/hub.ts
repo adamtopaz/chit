@@ -965,6 +965,9 @@ export class Hub extends DurableObject<Env> {
       kind: a.kind ?? "tool", // tool, question or plan
       session: !!meta.session, // it may be allowed for the rest of the session
       questions: meta.questions ?? [],
+      // Asked without waiting (Codex's async questions): the answers go to
+      // the agent as a message from the human.
+      async: !!meta.async,
       plan: meta.plan ?? "",
       input: JSON.parse(a.input as string),
       status: a.status,
@@ -1562,7 +1565,12 @@ export class Hub extends DurableObject<Env> {
         // A reply to an agent that waits on the human answers what it waits
         // for: it denies the request, or sends back the plan or the
         // questions, with the reply as the reason.
-        const waiting = this.rows(`SELECT * FROM approvals WHERE agent_id = ? AND status = 'pending' ORDER BY created_at`, agentId);
+        const pending = this.rows(`SELECT * FROM approvals WHERE agent_id = ? AND status = 'pending' ORDER BY created_at`, agentId);
+        const isAsync = (ap: Row) => !!(ap.meta && JSON.parse(ap.meta as string).async);
+        // Questions asked without waiting are put aside by a message: the
+        // agent reads it as it would answers.
+        for (const ap of pending.filter(isAsync)) this.dismissApproval(ap);
+        const waiting = pending.filter((ap) => !isAsync(ap));
         if (waiting.length) {
           const v = this.post({ conv, sender: "human", kind: "message", body: text, reply_to: reply }, false);
           for (const ap of waiting) await this.answerApproval(ap, { allow: false, note: text });
@@ -2431,6 +2439,7 @@ export class Hub extends DurableObject<Env> {
       }
     }
     const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, ap.agent_id as string);
+    if (meta.async) return this.answerAsync(ap, meta, a, allow, answers ?? {}, note);
     let mode = "";
     if (allow && ap.kind === "plan" && typeof i.mode === "string" && a) {
       const m = this.row(`SELECT info FROM machines WHERE id = ?`, a.machine_id);
@@ -2462,6 +2471,37 @@ export class Hub extends DurableObject<Env> {
     const view = this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, ap.id)!);
     this.broadcast({ type: "approval", approval: view });
     return view;
+  }
+
+  // answerAsync answers questions an agent asked without waiting: the
+  // answers (and any note) go to it as a message from the human, as if typed.
+  private answerAsync(ap: Row, meta: Record<string, unknown>, a: AgentRow | null | undefined, allow: boolean, answers: Record<string, string[]>, note: string) {
+    const lines: string[] = [];
+    if (allow) {
+      for (const q of (meta.questions ?? []) as { id: string; question: string }[]) {
+        const got = answers[q.id];
+        if (got?.length) lines.push(`> ${q.question}\n\n${got.join(", ")}`);
+      }
+    }
+    if (note.trim()) lines.push(note.trim());
+    this.sql.exec(
+      `UPDATE approvals SET status = ?, note = ?, meta = ?, resolved_at = ? WHERE id = ?`,
+      allow ? "allowed" : "denied",
+      note,
+      JSON.stringify({ ...meta, answer: { answers } }),
+      Date.now(),
+      ap.id,
+    );
+    if (a && lines.length) this.post({ conv: dmConv(a.id, "human"), sender: "human", kind: "message", body: lines.join("\n\n") });
+    const view = this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, ap.id)!);
+    this.broadcast({ type: "approval", approval: view });
+    return view;
+  }
+
+  // dismissApproval puts aside questions asked without waiting, unanswered.
+  private dismissApproval(ap: Row) {
+    this.sql.exec(`UPDATE approvals SET status = 'expired', resolved_at = ? WHERE id = ?`, Date.now(), ap.id);
+    this.broadcast({ type: "approval", approval: this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, ap.id)!) });
   }
 
   private convFromUi(c: string): string {
@@ -2973,7 +3013,12 @@ export class Hub extends DurableObject<Env> {
         const next = a.status === "throttled" && resting ? "throttled" : status;
         this.setStatus(a, next, session);
         if (status === "idle" || status === "stopped") {
-          this.sql.exec(`UPDATE approvals SET status = 'expired' WHERE agent_id = ? AND status = 'pending'`, a.id);
+          // What it waited for is over; questions it asked without waiting
+          // stay, for the human to answer when they like.
+          this.sql.exec(
+            `UPDATE approvals SET status = 'expired' WHERE agent_id = ? AND status = 'pending' AND COALESCE(json_extract(meta, '$.async'), 0) = 0`,
+            a.id,
+          );
         }
         if (resting && next !== "throttled") this.dispatch(a.id);
         if (typeof msg.error === "string" && msg.error) {
@@ -3005,7 +3050,8 @@ export class Hub extends DurableObject<Env> {
         const id = String(msg.id ?? "");
         const existing = this.row(`SELECT * FROM approvals WHERE id = ?`, id);
         if (existing) {
-          if (existing.status === "allowed" || existing.status === "denied") {
+          const done = existing.status === "allowed" || existing.status === "denied";
+          if (done && !(existing.meta && JSON.parse(existing.meta as string).async)) {
             // Answered while the host was away: answer again, the same way.
             const given = existing.meta ? (JSON.parse(existing.meta as string).answer ?? {}) : {};
             this.toHost(machine, { type: "answer", agent: a.id, id, allow: existing.status === "allowed", note: existing.note ?? "", ...given });
@@ -3017,6 +3063,7 @@ export class Hub extends DurableObject<Env> {
           session: msg.session === true,
           questions: Array.isArray(msg.questions) ? msg.questions.slice(0, 20) : undefined,
           plan: typeof msg.plan === "string" ? msg.plan.slice(0, 100_000) : undefined,
+          async: msg.async === true && kind === "question" ? true : undefined,
         };
         this.sql.exec(
           `INSERT INTO approvals (id, agent_id, tool, input, kind, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -3028,7 +3075,8 @@ export class Hub extends DurableObject<Env> {
           JSON.stringify(meta),
           Date.now(),
         );
-        this.setStatus(a, "approval");
+        // An agent that asked without waiting isn't waiting.
+        if (!meta.async) this.setStatus(a, "approval");
         this.broadcast({ type: "approval", approval: this.approvalView(this.row(`SELECT * FROM approvals WHERE id = ?`, id)!) });
         // The human hears of it, unless the agent already waits for them.
         const waiting = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM approvals WHERE agent_id = ? AND status = 'pending'`, a.id)!.n;
