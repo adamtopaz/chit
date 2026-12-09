@@ -571,3 +571,31 @@ func TestMCPNotify(t *testing.T) {
 		t.Errorf("over the limit: %v", err)
 	}
 }
+
+func TestMCPShowPage(t *testing.T) {
+	var seen []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seen = append(seen, string(b))
+		switch {
+		case strings.Contains(string(b), `"missing.md"`):
+			w.WriteHeader(404)
+			w.Write([]byte(`{"error":"missing.md isn't in your pages folder, /w/.chit: write it there first (pages are the files at the folder's top)"}`))
+		case strings.Contains(string(b), `"report.md"`):
+			w.Write([]byte(`{"dir":"/w/.chit","pages":[{"name":"report.md"}],"page":"report.md"}`))
+		default:
+			w.Write([]byte(`{"dir":"/w/.chit","pages":[{"name":"chart.html"},{"name":"report.md"}],"page":"report.md"}`))
+		}
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "t", http: hub.Client()}
+	if s, err := c.tool("show_page", json.RawMessage(`{"name":"report.md"}`)); err != nil || s != "The human now sees report.md first among your pages, in /w/.chit." {
+		t.Errorf("show = %q, %v", s, err)
+	}
+	if _, err := c.tool("show_page", json.RawMessage(`{"name":"missing.md"}`)); err == nil || !strings.Contains(err.Error(), "isn't in your pages folder, /w/.chit") {
+		t.Errorf("missing: %v", err)
+	}
+	if s, err := c.tool("show_page", nil); err != nil || s != "Your pages folder is /w/.chit. Your pages: chart.html, report.md. The human sees report.md first." {
+		t.Errorf("no name = %q, %v", s, err)
+	}
+}

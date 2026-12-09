@@ -108,11 +108,12 @@ var mcpTools = []map[string]any{
 	},
 	{
 		"name": "show_page",
-		"description": "Choose which of your pages the human sees first, by its file name in your pages folder (your instructions say where it is). " +
-			"Your pages are the files at the top of that folder; write them with your usual tools.",
+		"description": "Your pages are content you keep for the human, which they see in chit: the files at the top of the .chit folder in your working directory " +
+			"(Markdown, HTML, PDF, images or text), written with your usual tools. With a name, this chooses the page they see first; it must be there already. " +
+			"Without one, it tells you the folder's full path and the pages in it.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-			"name": map[string]any{"type": "string", "description": "The page's file name, such as report.md"},
-		}, "required": []string{"name"}},
+			"name": map[string]any{"type": "string", "description": "The page's file name, such as report.md; leave it out to see your pages folder and pages"},
+		}},
 	},
 	{
 		"name": "notify_human",
@@ -331,10 +332,29 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		}
 		return fmt.Sprintf("Scheduled %q (ID %s): %s.", s.Name, s.ID, s.when()), nil
 	case "show_page":
-		if err := c.call("POST", "page", map[string]any{"name": a.Name}, nil); err != nil {
+		var r struct {
+			Dir   string
+			Page  string
+			Pages []struct{ Name string }
+		}
+		if err := c.call("POST", "page", map[string]any{"name": strings.TrimSpace(a.Name)}, &r); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("The human now sees %s first among your pages.", a.Name), nil
+		if strings.TrimSpace(a.Name) != "" {
+			return fmt.Sprintf("The human now sees %s first among your pages, in %s.", r.Page, r.Dir), nil
+		}
+		if len(r.Pages) == 0 {
+			return fmt.Sprintf("Your pages folder is %s, with no pages yet (make it if it isn't there). Pages are the files at its top.", r.Dir), nil
+		}
+		var names []string
+		for _, p := range r.Pages {
+			names = append(names, p.Name)
+		}
+		first := ""
+		if r.Page != "" {
+			first = fmt.Sprintf(" The human sees %s first.", r.Page)
+		}
+		return fmt.Sprintf("Your pages folder is %s. Your pages: %s.%s", r.Dir, strings.Join(names, ", "), first), nil
 	case "notify_human":
 		var n struct{ Devices int }
 		if err := c.call("POST", "notify", map[string]any{"text": a.Text, "urgent": a.Urgent}, &n); err != nil {

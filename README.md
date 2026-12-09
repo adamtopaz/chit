@@ -121,7 +121,8 @@ its permission requests with a tap.
   working directory: the files at its top are its pages (Markdown, HTML, PDF,
   images or text), and subfolders hold what they use, such as images. Agents
   write them with their usual tools, and its `show_page` tool picks the one
-  you see first. The Pages button on an agent's conversation opens them in the
+  you see first (it must exist), or, without a name, tells the agent its
+  pages folder's path and pages. The Pages button on an agent's conversation opens them in the
   viewer, with a menu of the others (picking one there makes it the one shown
   first). They follow changes as the agent works. HTML pages may run scripts
   and load outside libraries, in a sandbox that can't reach chit, your login

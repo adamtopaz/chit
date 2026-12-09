@@ -2854,13 +2854,21 @@ export class Hub extends DurableObject<Env> {
       );
     }
     if (op === "page" && req.method === "POST") {
-      // The page the human sees first; its host lists its pages afresh.
-      const n = str((await input()).name, "name", 200).trim();
-      if (!n || n.includes("/")) throw new HttpError(400, "give the page's file name, as it is in your pages folder");
+      // The agent's pages, as its machine has them now; with a name, the page
+      // the human sees first, which must be one of them.
+      const n = String((await input()).name ?? "").trim();
+      if (n.includes("/")) throw new HttpError(400, "give the page's file name, as it is at the top of your pages folder");
+      const r = (await this.rpc(me.machine_id, "list_pages", { agent: me.id }, 15000)) as { dir?: string; pages?: { name: string }[] } | { name: string }[];
+      // Hosts before 2.0.20 answer with the list alone.
+      const pages = Array.isArray(r) ? r : r.pages ?? [];
+      const dir = (!Array.isArray(r) && r.dir) || `${me.dir.replace(/\/+$/, "")}/.chit`;
+      if (!n) return json({ dir, pages, page: pages.some((p) => p.name === me.page) ? me.page : null });
+      if (!pages.some((p) => p.name === n)) {
+        throw new HttpError(404, `${n} isn't in your pages folder, ${dir}: write it there first (pages are the files at the folder's top)`);
+      }
       this.sql.exec(`UPDATE agents SET page = ? WHERE id = ?`, n, me.id);
-      this.toHost(me.machine_id, { type: "scan_pages", agent: me.id });
       this.broadcast({ type: "agent", agent: this.agentView(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, me.id)!) });
-      return json({ ok: true });
+      return json({ dir, pages, page: n });
     }
     if (op === "notify" && req.method === "POST") {
       // A push notification to the human, posted in the agent's conversation
