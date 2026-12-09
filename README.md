@@ -117,6 +117,18 @@ its permission requests with a tap.
   Midnight or Forest.
 - **On phones**, the sidebar is a drawer: swipe right to open it, left to
   close it, or use the menu button.
+- **Pages.** An agent can keep pages for you in a `.chit` folder in its
+  working directory: the files at its top are its pages (Markdown, HTML, PDF,
+  images or text), and subfolders hold what they use, such as images. Agents
+  write them with their usual tools, and its `show_page` tool picks the one
+  you see first. The Pages button on an agent's conversation opens them in the
+  viewer, with a menu of the others (picking one there makes it the one shown
+  first). They follow changes as the agent works. HTML pages may run scripts
+  and load outside libraries, in a sandbox that can't reach chit, your login
+  or its API: they're served by a signed link (valid for six hours) on the
+  webhooks hostname when the hub has one, another site from the web app's.
+  chit doesn't make or remove the folder; agents that share a working
+  directory share their pages.
 - **Files agents name.** A file an agent names in a message, as a link
   (`[notes](docs/notes.md)`, `file:///…`) or in code (`hub/src/hub.ts:1471`),
   opens in a viewer beside the conversation (over it, on phones), read from
@@ -224,8 +236,9 @@ npx wrangler deploy --config path/to/chit/hub/wrangler.jsonc \
 
 For webhooks (below), give the hub a second hostname that Access doesn't
 cover, and tell it which: add `--domain hooks.example.com --var
-HOOKS_HOST:hooks.example.com`. That hostname serves webhook URLs and nothing
-else, not even the web app; the main hostname stays behind Access.
+HOOKS_HOST:hooks.example.com`. That hostname serves webhook URLs and agents'
+HTML pages (by signed links) and nothing else, not even the web app; the main
+hostname stays behind Access.
 
 For push notifications, the hub needs a VAPID key pair, which identifies it
 to the push services. Make one (with Node 20 or later), keep it with your

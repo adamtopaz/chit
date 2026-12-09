@@ -454,6 +454,11 @@ func (h *host) handle(m hubMessage) {
 				a.answer(m.ID, Answer{Allow: m.Allow, Note: m.Note, Session: m.Session, Answers: m.Answers, Mode: m.Mode})
 			})
 		}
+	case "scan_pages":
+		// The agent chose a page to show: the hub wants its pages as they are.
+		if a := h.agent(id); a != nil {
+			go a.reportPages(true)
+		}
 	case "refresh_limits":
 		go h.probeLimits()
 	case "rpc":
@@ -545,6 +550,24 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 		return deleteFile(f.Agent, f.ID)
 	case "list_dir":
 		return h.listDir(p.Path)
+	case "list_pages", "read_page":
+		var f struct {
+			Agent, Name    string
+			Offset, Length int64
+		}
+		json.Unmarshal(params, &f)
+		a := h.agent(f.Agent)
+		if a == nil {
+			return nil, errors.New("no such agent on this machine")
+		}
+		dir, err := a.pagesDir()
+		if err != nil {
+			return nil, err
+		}
+		if method == "list_pages" {
+			return listPages(dir)
+		}
+		return readPage(dir, f.Name, f.Offset, f.Length)
 	case "read_file":
 		// A file an agent's message names, for the human to read.
 		var f struct {
@@ -684,6 +707,7 @@ type agent struct {
 	// process), so the hub gets IDs of its own, which never do.
 	approvalIDs map[string]string
 	lastText    string // the last message sent, to send again if resuming fails
+	pagesSent   string // the pages last reported, as JSON
 	model       string // the model's full name, as the runtime last reported it
 }
 
@@ -730,6 +754,7 @@ func (a *agent) fail(err string) {
 // resync tells the hub this agent's state, after connecting or being added.
 func (a *agent) resync() {
 	a.report()
+	a.reportPages(true)
 	a.mu.Lock()
 	var pending []map[string]any
 	for _, ap := range a.approvals {
@@ -769,6 +794,10 @@ func (a *agent) Status(status, sessionID string) {
 	}
 	a.mu.Unlock()
 	a.report()
+	if status == "idle" || status == "background" {
+		// A turn's end: its pages may have changed.
+		go a.reportPages(false)
+	}
 	if stopNow {
 		a.do(a.stopIfIdle)
 	}
@@ -896,8 +925,9 @@ func (a *agent) ensureRunning() (Process, error) {
 		return nil, err
 	}
 	attach, _ := attachDir(cfg.ID)
+	instructions := strings.TrimSpace(cfg.Instructions + "\n" + pagesNote(pagesFolder(dir)))
 	spec := AgentSpec{ID: cfg.ID, Name: cfg.Name, Dir: dir, SessionID: session,
-		Instructions: cfg.Instructions, Settings: cfg.Settings, MCPConfig: mcp, AttachDir: attach}
+		Instructions: instructions, Settings: cfg.Settings, MCPConfig: mcp, AttachDir: attach}
 	p, err := rt.Start(spec, a)
 	if err != nil {
 		return nil, err
@@ -1043,6 +1073,9 @@ func (a *agent) update(cfg agentConfig) {
 		a.session = *cfg.SessionID
 	}
 	restart := old.Dir != cfg.Dir || old.Instructions != cfg.Instructions || old.Token != cfg.Token || old.Runtime != cfg.Runtime
+	if old.Dir != cfg.Dir {
+		go a.reportPages(true) // a new folder, with pages of its own
+	}
 	live := map[string]string{}
 	if a.rt != nil {
 		for _, s := range a.rt.Settings() {
@@ -1107,6 +1140,40 @@ func (a *agent) remove() {
 	if dir, err := attachDir(a.id); err == nil {
 		os.RemoveAll(dir)
 	}
+}
+
+// pagesDir is the agent's pages folder, in its working directory.
+func (a *agent) pagesDir() (string, error) {
+	a.mu.Lock()
+	dir := a.cfg.Dir
+	a.mu.Unlock()
+	real, err := a.h.checkDir(dir)
+	if err != nil {
+		return "", err
+	}
+	return pagesFolder(real), nil
+}
+
+// reportPages tells the hub the agent's pages, if they changed since it last
+// did (or always, with force).
+func (a *agent) reportPages(force bool) {
+	dir, err := a.pagesDir()
+	if err != nil {
+		return
+	}
+	pages, err := listPages(dir)
+	if err != nil {
+		return
+	}
+	b, _ := json.Marshal(pages)
+	a.mu.Lock()
+	same := string(b) == a.pagesSent
+	a.pagesSent = string(b)
+	a.mu.Unlock()
+	if same && !force {
+		return
+	}
+	a.h.send(map[string]any{"type": "pages", "agent": a.id, "pages": pages})
 }
 
 // mcpConfigPath is where an agent's MCP configuration goes: a private,

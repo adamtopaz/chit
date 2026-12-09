@@ -694,3 +694,8 @@ a.button.primary { background: var(--accent); color: var(--accent-text); border-
 @media (max-width: 800px) {
   .theme-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
 }
+
+/* An agent's pages, in the viewer: HTML fills it, in its sandbox. */
+.viewer-body.page-html { padding: 0; display: flex; }
+.viewer-page { flex: 1; border: 0; width: 100%; height: 100%; background: #fff; }
+.viewer-head .page-menu { max-width: 11em; }

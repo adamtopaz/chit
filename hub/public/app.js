@@ -143,6 +143,8 @@ function markdown(text) {
 const ICONS = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   hash: '<path d="M5 9h14M5 15h14M10 3 8 21M16 3l-2 18"/>',
+  pages: '<path d="M8 7V5a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2h-2"/><path d="M13 7H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/><path d="M6 12h6M6 16h4"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   external: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
   download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
@@ -483,6 +485,7 @@ function apply(ev) {
     }
     case "agent":
       S.agents.set(ev.agent.id, ev.agent);
+      if (viewing?.agentId === ev.agent.id) pagesChanged(ev.agent);
       break;
     case "agent_removed":
       S.agents.delete(ev.id);
@@ -1053,6 +1056,7 @@ async function openFile(agentId, { path, line }) {
 
 function closeViewer() {
   viewerSeq++;
+  viewing = null;
   const pane = document.getElementById("viewer");
   if (pane) {
     pane.hidden = true;
@@ -1061,6 +1065,146 @@ function closeViewer() {
   document.querySelector(".layout")?.classList.remove("viewing");
   if (viewerBlob) URL.revokeObjectURL(viewerBlob);
   viewerBlob = null;
+}
+
+// ---------- agents' pages ----------
+
+// An agent's pages are the files in .chit in its folder, as its host lists
+// them; the viewer shows one, with a menu of the others. The agent, or you,
+// choose the one shown first.
+let viewing = null; // { agentId, name, modified }: the page the viewer shows
+
+// pageURL is where the hub serves a page, or a file in the pages folder.
+const pageURL = (agentId, name, download) =>
+  `/api/agents/${encodeURIComponent(agentId)}/pages/${name.split("/").map(encodeURIComponent).join("/")}${download ? "?download=1" : ""}`;
+
+function pageToShow(a, name) {
+  const names = (a.pages ?? []).map((p) => p.name);
+  return names.includes(name) ? name : names.includes(a.page) ? a.page : names[0];
+}
+
+// pagesChanged follows an agent's pages while they're open: the list, and
+// the page itself if it was rewritten, or gone.
+function pagesChanged(a) {
+  if (!viewing || viewing.agentId !== a.id) return;
+  if (!a.pages?.length) return closeViewer();
+  const p = a.pages.find((x) => x.name === viewing.name);
+  if (!p || p.modified !== viewing.modified) openPages(a.id, p ? viewing.name : undefined);
+  else document.querySelector("#viewer .page-menu")?.replaceWith(pageMenu(a, viewing.name));
+}
+
+function pageMenu(a, current) {
+  const sel = el("select", {
+    "aria-label": "Page",
+    onchange: (e) => {
+      openPages(a.id, e.target.value);
+      api("PATCH", `/api/agents/${a.id}`, { page: e.target.value }).catch(() => {});
+    },
+  }, (a.pages ?? []).map((p) => el("option", { value: p.name, selected: p.name === current }, p.name)));
+  return el("label", { class: "chip page-menu", title: "Show another page (it becomes the one shown first)" },
+    el("span", { class: "t" }, `${(a.pages ?? []).length} pages`), icon("down"), sel);
+}
+
+async function openPages(agentId, want) {
+  const a = S.agents.get(agentId);
+  const pane = document.getElementById("viewer");
+  if (!a || !pane) return;
+  const name = pageToShow(a, want);
+  if (!name) return;
+  const info = a.pages.find((p) => p.name === name);
+  const mine = ++viewerSeq;
+  viewing = { agentId, name, modified: info?.modified ?? 0 };
+  const url = pageURL(agentId, name);
+  const head = (sub, ...actions) =>
+    el("header", { class: "viewer-head" },
+      icon("pages"),
+      el("div", { class: "title" }, el("div", { class: "name" }, name), el("div", { class: "sub" }, sub)),
+      el("div", { class: "actions" },
+        a.pages.length > 1 ? pageMenu(a, name) : null,
+        ...actions,
+        el("button", { class: "icon", title: "Reload", "aria-label": "Reload", onclick: () => openPages(agentId, name) }, icon("refresh")),
+        el("button", { class: "icon", title: "Close (Esc)", "aria-label": "Close", onclick: () => closeViewer() }, icon("x"))));
+  const sub = `${a.name}'s page${info?.modified ? ` · updated ${ago(info.modified)}` : ""}`;
+  const openTab = el("a", { class: "button icon", href: url, target: "_blank", rel: "noopener", title: "Open in a new tab", "aria-label": "Open in a new tab" }, icon("external"));
+  const save = el("a", { class: "button icon", href: pageURL(agentId, name, true), title: "Download", "aria-label": "Download" }, icon("download"));
+  pane.hidden = false;
+  document.querySelector(".layout")?.classList.add("viewing");
+  if (viewerBlob) URL.revokeObjectURL(viewerBlob);
+  viewerBlob = null;
+  // HTML runs in a frame of its own, sandboxed, from a signed link to the
+  // pages folder (on another site when the hub has one), so that what it
+  // loads by relative path comes too, though it has no login of chit's.
+  if (/\.html?$/i.test(name)) {
+    pane.replaceChildren(head(sub, save), el("div", { class: "viewer-body" }, el("p", { class: "sub" }, "Loading…")));
+    let base;
+    try {
+      base = (await api("GET", `/api/agents/${encodeURIComponent(agentId)}/page-link`)).base;
+    } catch (err) {
+      if (mine === viewerSeq) pane.replaceChildren(head(sub, save), el("div", { class: "viewer-body" }, el("p", { class: "error-text" }, err.message)));
+      return;
+    }
+    if (mine !== viewerSeq) return;
+    const src = base + name.split("/").map(encodeURIComponent).join("/");
+    const tab = el("a", { class: "button icon", href: src, target: "_blank", rel: "noopener", title: "Open in a new tab", "aria-label": "Open in a new tab" }, icon("external"));
+    pane.replaceChildren(head(sub, tab, save), el("div", { class: "viewer-body page-html" },
+      el("iframe", { class: "viewer-page", src, title: name,
+        sandbox: "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads" })));
+    return;
+  }
+  pane.replaceChildren(head(sub), el("div", { class: "viewer-body" }, el("p", { class: "sub" }, "Loading…")));
+  let res = null;
+  try {
+    res = await fetch(url, { credentials: "same-origin" });
+  } catch {}
+  if (mine !== viewerSeq) return;
+  if (!res?.ok) {
+    let msg = res ? `${res.status} ${res.statusText}` : "chit couldn't reach the hub";
+    try {
+      msg = (await res.json()).error || msg;
+    } catch {}
+    pane.replaceChildren(head(sub), el("div", { class: "viewer-body" }, el("p", { class: "error-text" }, msg)));
+    return;
+  }
+  const kind = res.headers.get("X-Chit-Kind");
+  const blob = await res.blob();
+  if (mine !== viewerSeq) return;
+  let body;
+  if (kind === "markdown") {
+    const rendered = el("div", { class: "md viewer-md", html: markdown(await blob.text()) });
+    // Its images and links, relative to the pages folder.
+    const inFolder = (href) => !/^[a-z][a-z+.\-]*:/i.test(href) && !href.startsWith("#") && !href.startsWith("/");
+    for (const img of rendered.querySelectorAll("img[src]")) {
+      const src = img.getAttribute("src");
+      if (inFolder(src)) img.src = pageURL(agentId, src.replace(/^\.\//, ""));
+    }
+    for (const link of rendered.querySelectorAll("a[href]")) {
+      const href = link.getAttribute("href");
+      if (!inFolder(href)) continue;
+      const target = href.replace(/^\.\//, "").replace(/#.*$/, "");
+      link.removeAttribute("target");
+      link.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (a.pages.some((p) => p.name === target)) openPages(agentId, target);
+        else window.open(pageURL(agentId, target), "_blank", "noopener");
+      });
+    }
+    body = rendered;
+  } else if (kind === "text") {
+    const lines = (await blob.text()).replace(/\n$/, "").split("\n");
+    body = el("div", { class: "code-view" }, lines.map((l, i) => el("div", { class: "ln", "data-n": i + 1 }, l || " ")));
+  } else if (kind === "image") {
+    viewerBlob = URL.createObjectURL(blob);
+    body = el("img", { class: "viewer-img", src: viewerBlob, alt: name });
+  } else if (kind === "pdf") {
+    viewerBlob = URL.createObjectURL(blob);
+    body = PHONE.matches
+      ? el("div", { class: "viewer-pdf-phone" }, el("p", {}, "PDFs open in your phone's viewer."),
+          el("a", { class: "button primary", href: url, target: "_blank", rel: "noopener" }, "Open the PDF"))
+      : el("iframe", { class: "viewer-pdf", src: viewerBlob, title: name });
+  } else {
+    body = el("div", {}, el("p", {}, "chit can't show this kind of file."), el("a", { class: "button", href: pageURL(agentId, name, true) }, icon("download"), "Download it"));
+  }
+  pane.replaceChildren(head(sub, openTab, save), el("div", { class: `viewer-body ${kind === "pdf" ? "pdf" : kind === "image" ? "image" : ""}` }, body));
 }
 
 // Esc closes the viewer, when no dialog is open.
@@ -1468,6 +1612,7 @@ function renderConversation(main) {
       ["idle", "working", "approval", "background"].includes(st)
         ? iconButton("stop", "Stop", () => act(a, "stop"))
         : iconButton("play", "Start", () => act(a, "start"), { disabled: st === "offline" }),
+      a.pages?.length ? iconButton("pages", `Pages (${a.pages.length})`, () => openPages(a.id)) : null,
       iconButton("gear", "Settings", () => agentDialog({ agent: a })),
     );
   } else if (v.type === "board") {

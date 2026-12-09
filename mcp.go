@@ -107,6 +107,14 @@ var mcpTools = []map[string]any{
 		}, "required": []string{"message"}},
 	},
 	{
+		"name": "show_page",
+		"description": "Choose which of your pages the human sees first, by its file name in your pages folder (your instructions say where it is). " +
+			"Your pages are the files at the top of that folder; write them with your usual tools.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"name": map[string]any{"type": "string", "description": "The page's file name, such as report.md"},
+		}, "required": []string{"name"}},
+	},
+	{
 		"name": "notify_human",
 		"description": "Send the human a push notification, on their phone and computers, for something they'd want to know now: " +
 			"say, long work they're waiting on is done, or you're stuck until they act. It's also posted in your conversation with them. " +
@@ -322,6 +330,11 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("Scheduled %q (ID %s): %s.", s.Name, s.ID, s.when()), nil
+	case "show_page":
+		if err := c.call("POST", "page", map[string]any{"name": a.Name}, nil); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("The human now sees %s first among your pages.", a.Name), nil
 	case "notify_human":
 		var n struct{ Devices int }
 		if err := c.call("POST", "notify", map[string]any{"text": a.Text, "urgent": a.Urgent}, &n); err != nil {

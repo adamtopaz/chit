@@ -280,6 +280,8 @@ interface AgentRow {
   automation: string | null; // JSON: whether and how it may schedule messages (see parseAutomation)
   live: string | null; // JSON: what it's doing beside its replies: {todos, tasks}, as its host last said
   push_muted: number; // 1 if the human gets no push notifications about it
+  pages: string | null; // JSON: its pages, as its host last listed them: [{name, size, modified}]
+  page: string | null; // the page shown first, as it or the human chose
   status: string;
   token_gen: number;
   created_at: number;
@@ -546,6 +548,10 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec(`ALTER TABLE approvals ADD COLUMN kind TEXT NOT NULL DEFAULT 'tool'`);
       this.sql.exec(`ALTER TABLE approvals ADD COLUMN meta TEXT`);
     }
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'pages'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN pages TEXT`);
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN page TEXT`);
+    }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'push_muted'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN push_muted INTEGER NOT NULL DEFAULT 0`);
     }
@@ -609,6 +615,42 @@ export class Hub extends DurableObject<Env> {
     const msg = `${a.id}.${a.token_gen}`;
     const sig = await crypto.subtle.sign("HMAC", await this.secret, new TextEncoder().encode(msg));
     return `chit_agent_${msg}.${b64url(sig)}`;
+  }
+
+  // A link to an agent's pages folder, for HTML pages to load from with what
+  // they use: served on the webhooks hostname when there is one (another
+  // site, outside Access, with no cookies of chit's), and signed instead of
+  // logged in to, for six hours. It names the web app's origin, the only one
+  // that may frame it.
+  private async pageLink(a: AgentRow, origin: string): Promise<string> {
+    const payload = b64url(new TextEncoder().encode(JSON.stringify({ e: Date.now() + 6 * 3600_000, o: origin })));
+    const sig = await crypto.subtle.sign("HMAC", await this.secret, new TextEncoder().encode(`page.${a.id}.${payload}`));
+    const host = this.env.HOOKS_HOST ? `https://${this.env.HOOKS_HOST}` : origin;
+    return `${host}/page/${encodeURIComponent(a.id)}/${payload}.${b64url(sig)}/`;
+  }
+
+  // pageByLink serves a file of an agent's pages folder by a page link.
+  private async pageByLink(url: URL): Promise<Response> {
+    const m = url.pathname.match(/^\/page\/([^/]+)\/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\/(.+)$/);
+    if (!m) throw new HttpError(404, "not found");
+    const [, id, payload, sig, rest] = m;
+    let ok = false;
+    let claims: { e?: number; o?: string } = {};
+    try {
+      ok = await crypto.subtle.verify("HMAC", await this.secret, b64urlBytes(sig), new TextEncoder().encode(`page.${decodeURIComponent(id)}.${payload}`));
+      claims = JSON.parse(new TextDecoder().decode(b64urlBytes(payload)));
+    } catch {}
+    if (!ok || !claims.e || claims.e < Date.now() || !claims.o) throw new HttpError(403, "this page link isn't valid any more: open the page in chit again");
+    const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, decodeURIComponent(id));
+    if (!a) throw new HttpError(404, "no such agent");
+    let name = rest;
+    try {
+      name = decodeURIComponent(rest);
+    } catch {}
+    const res = await this.pageFile(a, name, url.searchParams.get("download") === "1", claims.o);
+    // What a page loads (modules, fonts) comes from its own sandboxed origin.
+    res.headers.set("Access-Control-Allow-Origin", "*");
+    return res;
   }
 
   // ---------- Cloudflare Access ----------
@@ -846,6 +888,9 @@ export class Hub extends DurableObject<Env> {
       live: a.live ? JSON.parse(a.live) : { todos: [], tasks: [] },
       paused: !!a.paused,
       push_muted: !!a.push_muted,
+      // Its pages (files in .chit in its folder), and the one shown first.
+      pages: a.pages ? JSON.parse(a.pages) : [],
+      page: a.page,
       // { context: {used, max, at}, limits: {windows: [{name, used_percent, resets_at, blocked}], at} }
       usage: a.usage ? JSON.parse(a.usage) : null,
       // Your messages to it that wait for its next turn, and how many messages
@@ -1327,6 +1372,8 @@ export class Hub extends DurableObject<Env> {
     const url = new URL(req.url);
     // A webhook's request: its URL's secret is its authority.
     if (url.pathname.startsWith("/hook/")) return this.hook(req, url);
+    // A page link's signature is its authority.
+    if (url.pathname.startsWith("/page/") && req.method === "GET") return this.pageByLink(url);
     const path = url.pathname;
     const method = req.method;
 
@@ -1692,6 +1739,7 @@ export class Hub extends DurableObject<Env> {
         if (i.maintainer !== undefined) this.sql.exec(`UPDATE agents SET maintainer = ? WHERE id = ?`, i.maintainer === true ? 1 : 0, a.id);
         if (i.automation !== undefined) this.sql.exec(`UPDATE agents SET automation = ? WHERE id = ?`, JSON.stringify(parseAutomation(i.automation)), a.id);
         if (i.push_muted !== undefined) this.sql.exec(`UPDATE agents SET push_muted = ? WHERE id = ?`, i.push_muted === true ? 1 : 0, a.id);
+        if (i.page !== undefined) this.sql.exec(`UPDATE agents SET page = ? WHERE id = ?`, i.page === null ? null : str(i.page, "page", 200), a.id);
         const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!;
         await this.upsertToHost(fresh);
         this.broadcast({ type: "agent", agent: this.agentView(fresh) });
@@ -1924,6 +1972,21 @@ export class Hub extends DurableObject<Env> {
       }
       throw new HttpError(405, "method not allowed");
     }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/page-link$/)) && method === "GET") {
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      return json({ base: await this.pageLink(a, url.origin) });
+    }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/pages\/(.+)$/)) && method === "GET") {
+      // A page, or a file a page uses (by its path in the pages folder).
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      let name = m[2];
+      try {
+        name = decodeURIComponent(name);
+      } catch {}
+      return this.pageFile(a, name, url.searchParams.get("download") === "1");
+    }
     if ((m = path.match(/^\/api\/agents\/([^/]+)\/file$/)) && method === "GET") {
       // A file the agent's message names, read from its machine.
       const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
@@ -2078,6 +2141,59 @@ export class Hub extends DurableObject<Env> {
     };
     // Browsers won't show a PDF in a sandbox; everything else gets one.
     if (kind !== "pdf") headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+    return new Response(out, { headers });
+  }
+
+  // pageFile reads one of an agent's pages, or a file a page uses, from its
+  // machine. HTML runs in a sandbox of its own (scripts and outside
+  // libraries, but no access to chit, its login or its API); text and
+  // Markdown come as text, for the web app to show; PDFs and images as
+  // themselves.
+  private async pageFile(a: AgentRow, name: string, download: boolean, frameAncestor = "'self'"): Promise<Response> {
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    let modified = 0;
+    for (;;) {
+      const r = (await this.rpc(a.machine_id, "read_page", { agent: a.id, name, offset: got, length: ATTACH_CHUNK }, 30000)) as { data: string; size: number; modified: number };
+      modified = r.modified;
+      const b = b64Bytes(r.data);
+      parts.push(b);
+      got += b.length;
+      if (!b.length || got >= r.size || got > MAX_FILE) break;
+    }
+    const out = new Uint8Array(got);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    const base = name.split("/").pop() ?? "page";
+    const ext = base.includes(".") ? base.split(".").pop()!.toLowerCase() : "";
+    const media: Record<string, string> = {
+      png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
+      css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json",
+      woff2: "font/woff2", woff: "font/woff", csv: "text/csv; charset=utf-8",
+    };
+    const kind = ext === "pdf" ? "pdf" : ["html", "htm"].includes(ext) ? "html" : ["md", "markdown"].includes(ext) ? "markdown"
+      : media[ext]?.startsWith("image/") ? "image" : media[ext] || looksLikeText(out) ? "text" : "binary";
+    const type = kind === "pdf" ? "application/pdf" : kind === "html" ? "text/html; charset=utf-8" : media[ext] ?? (kind === "binary" ? "application/octet-stream" : "text/plain; charset=utf-8");
+    const headers: Record<string, string> = {
+      "Content-Type": download ? "application/octet-stream" : type,
+      "Content-Disposition": `${download || kind === "binary" ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(base)}`,
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+      "X-Chit-Kind": kind,
+      "X-Chit-Modified": String(modified),
+    };
+    if (kind === "html" || ext === "svg") {
+      // Its own opaque origin: scripts run, but can't reach chit.
+      headers["Content-Security-Policy"] =
+        "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads; " +
+        `default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors ${frameAncestor}`;
+    } else if (kind !== "pdf") {
+      // Browsers won't show a PDF in a sandbox; anything else gets one.
+      headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    }
     return new Response(out, { headers });
   }
 
@@ -2737,6 +2853,15 @@ export class Hub extends DurableObject<Env> {
         })),
       );
     }
+    if (op === "page" && req.method === "POST") {
+      // The page the human sees first; its host lists its pages afresh.
+      const n = str((await input()).name, "name", 200).trim();
+      if (!n || n.includes("/")) throw new HttpError(400, "give the page's file name, as it is in your pages folder");
+      this.sql.exec(`UPDATE agents SET page = ? WHERE id = ?`, n, me.id);
+      this.toHost(me.machine_id, { type: "scan_pages", agent: me.id });
+      this.broadcast({ type: "agent", agent: this.agentView(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, me.id)!) });
+      return json({ ok: true });
+    }
     if (op === "notify" && req.method === "POST") {
       // A push notification to the human, posted in the agent's conversation
       // with them too, within the limit the human set.
@@ -2950,6 +3075,19 @@ export class Hub extends DurableObject<Env> {
         delete usage.limits;
         this.sql.exec(`UPDATE agents SET usage = ? WHERE id = ?`, JSON.stringify(usage), a.id);
         this.broadcastAgent(a.id);
+        return;
+      }
+      case "pages": {
+        // The agent's pages, as its host lists them.
+        const a = agentOf(msg.agent);
+        if (!a) return;
+        const pages = (Array.isArray(msg.pages) ? msg.pages : []).slice(0, 200).map((p: Record<string, unknown>) => ({
+          name: String(p.name ?? "").slice(0, 200),
+          size: typeof p.size === "number" ? p.size : 0,
+          modified: typeof p.modified === "number" ? p.modified : 0,
+        })).filter((p: { name: string }) => p.name && !p.name.includes("/"));
+        this.sql.exec(`UPDATE agents SET pages = ? WHERE id = ?`, JSON.stringify(pages), a.id);
+        this.broadcast({ type: "agent", agent: this.agentView(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!) });
         return;
       }
       case "live": {

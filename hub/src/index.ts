@@ -37,11 +37,14 @@ export default {
     const url = new URL(req.url);
     const hub = () => env.HUB.get(env.HUB.idFromName("hub")).fetch(req);
     // The hostname for webhooks serves their URLs, and nothing else.
+    // It serves agents' pages by signed links too (another site than the web
+    // app's, for HTML pages to run sandboxed with what they load).
+    const own = (p: string) => p.startsWith("/hook/") || p.startsWith("/page/");
     if (env.HOOKS_HOST) {
-      if (url.hostname === env.HOOKS_HOST) return url.pathname.startsWith("/hook/") ? hub() : new Response("Not found", { status: 404 });
-      if (url.pathname.startsWith("/hook/")) return new Response("Not found", { status: 404 });
+      if (url.hostname === env.HOOKS_HOST) return own(url.pathname) ? hub() : new Response("Not found", { status: 404 });
+      if (own(url.pathname)) return new Response("Not found", { status: 404 });
     }
-    if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/hook/")) return hub();
+    if (url.pathname.startsWith("/api/") || own(url.pathname)) return hub();
     return env.ASSETS.fetch(req);
   },
 } satisfies ExportedHandler<Env>;
