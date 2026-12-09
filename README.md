@@ -130,6 +130,16 @@ its permission requests with a tap.
   webhooks hostname when the hub has one, another site from the web app's.
   chit doesn't make or remove the folder; agents that share a working
   directory share their pages.
+- **Interactive pages.** An HTML page can tell its agent what you do on it:
+  in the page, `chit.send(name, data)` records it, and the agent reads what
+  it hasn't with its `read_page_events` tool; `chit.send(name, data, {wake:
+  true})` also wakes the agent with it, shown in its conversation as a page
+  event. The agent's code decides which do which: a Submit button might wake
+  it, and slider moves just be recorded. Its pages may wake it at most 30
+  times an hour, by default (its settings, under Automations; 0 for never).
+  Interactions are kept for a month, and work in a page opened in a new tab
+  too. A page can also fetch files in the folder, such as data the agent
+  updates, to show news without reloading.
 - **Files agents name.** A file an agent names in a message, as a link
   (`[notes](docs/notes.md)`, `file:///…`) or in code (`hub/src/hub.ts:1471`),
   opens in a viewer beside the conversation (over it, on phones), read from

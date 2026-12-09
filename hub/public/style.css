@@ -701,3 +701,11 @@ a.button.primary { background: var(--accent); color: var(--accent-text); border-
 .viewer-body.page-html { padding: 0; overflow: hidden; position: relative; }
 .viewer-page { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
 .viewer-head .page-menu { max-width: 11em; }
+
+/* Something the human did on an agent's page, which woke it. */
+.page-event { align-self: flex-start; max-width: min(640px, 100%); border: 1px dashed var(--line); border-radius: var(--radius); padding: 6px 10px; font-size: 13px; color: var(--muted); }
+.page-event .pe-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.page-event .pe-head svg.i { width: 14px; height: 14px; }
+.page-event .pe-head b { color: var(--text); font-weight: 600; }
+.page-event .pe-head time { margin-left: auto; font-size: 11px; }
+.page-event .pe-data { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); background: var(--code-bg); border-radius: 6px; padding: 6px 8px; max-height: 12em; overflow: auto; }

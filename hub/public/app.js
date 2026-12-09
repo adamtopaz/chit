@@ -2699,6 +2699,26 @@ function queuedActions(agentId, m) {
     el("button", { type: "button", class: "link danger", title: "Take it back: the agent never sees it", onclick: () => queueAction(agentId, m, "remove") }, "Remove"));
 }
 
+// pageEventEl shows something the human did on an agent's page, which woke
+// the agent: the page, what it was, and what the page sent with it.
+function pageEventEl(m) {
+  const pe = m.meta.page_event;
+  const data = m.body.match(/```json\n([\s\S]*?)\n```/)?.[1];
+  let pretty = data;
+  try {
+    pretty = data ? JSON.stringify(JSON.parse(data.replace(/…$/, "")), null, 2) : "";
+  } catch {}
+  const agentId = S.view.type === "agent" ? S.view.id : null;
+  return el("div", { class: "page-event", "data-id": m.id },
+    el("div", { class: "pe-head" },
+      icon("pages"),
+      el("span", {}, "On ", agentId
+        ? el("a", { href: "#", onclick: (e) => { e.preventDefault(); openPages(agentId, pe.page); } }, pe.page)
+        : el("b", {}, pe.page), ": ", el("b", {}, pe.name)),
+      el("time", { title: clock(m.created_at) }, timeOf(m.created_at))),
+    pretty ? el("pre", { class: "pe-data" }, pretty) : null);
+}
+
 function messageEl(m, { cont, quoted, sending, queued }) {
   const mine = m.sender === "human";
   return el("div", { class: `msg ${mine ? "mine" : ""} ${cont ? "cont" : ""} ${sending ? "sending" : ""} ${queued ? "queued" : ""}`, "data-id": m.id },
@@ -2904,6 +2924,11 @@ function renderMessages(keepScroll) {
     run = null;
     if (m.kind === "event") {
       kids.push(eventEl(m, n === lastError));
+      prev = null;
+      return;
+    }
+    if (m.meta?.page_event) {
+      kids.push(pageEventEl(m));
       prev = null;
       return;
     }
@@ -3741,7 +3766,7 @@ async function agentDialog({ machine, agent }) {
     [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
   const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
   // What it may schedule (see Automations).
-  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6 };
+  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30 };
   const auMode = el("select", {}, [["none", "Nothing"], ["once", "One-off messages (reminders)"], ["recurring", "One-off and recurring messages"]].map(([v, l]) => el("option", { value: v, selected: v === au.mode }, l)));
   const auTargets = el("select", {}, [["self", "Only to itself"], ["any", "To itself, other agents and boards"]].map(([v, l]) => el("option", { value: v, selected: v === au.targets }, l)));
   const num = (v, min, max) => el("input", { type: "number", min, max, value: v, style: "width:7em" });
@@ -3749,6 +3774,7 @@ async function agentDialog({ machine, agent }) {
   const auInterval = num(au.min_interval, 5, 10080);
   const auExpire = num(au.expire_days, 0, 365);
   const auNotify = num(au.notify ?? 6, 0, 60);
+  const auPageWakes = num(au.page_wakes ?? 30, 0, 600);
   const recurringOnly = el("div", {},
     field("A recurring message runs at most every (minutes)", auInterval),
     field("Recurring messages stop after (days)", auExpire, "0: never. You can turn one back on under Automations; then it's yours to keep."));
@@ -3761,8 +3787,9 @@ async function agentDialog({ machine, agent }) {
     field("To", auTargets),
     field("At most this many at once", auMax),
     recurringOnly,
-    field("Push notifications it may send you, per hour", auNotify, "With the notify_human tool, for what you'd want to know now. 0: none. You get them on the devices you set up under Notifications."));
-  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value) });
+    field("Push notifications it may send you, per hour", auNotify, "With the notify_human tool, for what you'd want to know now. 0: none. You get them on the devices you set up under Notifications."),
+    field("Times its pages may wake it, per hour", auPageWakes, "When you act on one of its interactive pages, the page may wake it to respond. 0: never (what you do is still recorded for it to read)."));
+  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value), page_wakes: Number(auPageWakes.value) });
   const danger = editing
     ? el("div", { class: "danger-zone" },
         el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),

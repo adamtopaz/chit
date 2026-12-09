@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -116,6 +117,16 @@ var mcpTools = []map[string]any{
 		}},
 	},
 	{
+		"name": "read_page_events",
+		"description": "Read what the human did on your HTML pages, as the pages sent it with chit.send(name, data): by default, what you haven't read yet. " +
+			"(What a page sends with chit.send(name, data, {wake: true}) also wakes you with it, within a limit the human sets.)",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"page":  map[string]any{"type": "string", "description": "Only this page's, such as form.html"},
+			"since": map[string]any{"type": "integer", "description": "Those after this event number, read or not (0 for all that are kept)"},
+			"limit": map[string]any{"type": "integer", "description": "At most this many (default 50)"},
+		}},
+	},
+	{
 		"name": "notify_human",
 		"description": "Send the human a push notification, on their phone and computers, for something they'd want to know now: " +
 			"say, long work they're waiting on is done, or you're stuck until they act. It's also posted in your conversation with them. " +
@@ -193,6 +204,9 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		InMinutes                       *float64 `json:"in_minutes"`
 		// Notifications.
 		Urgent bool
+		// Pages.
+		Page  string
+		Since *int
 	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -355,6 +369,49 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			first = fmt.Sprintf(" The human sees %s first.", r.Page)
 		}
 		return fmt.Sprintf("Your pages folder is %s. Your pages: %s.%s", r.Dir, strings.Join(names, ", "), first), nil
+	case "read_page_events":
+		q := url.Values{}
+		if a.Page != "" {
+			q.Set("page", a.Page)
+		}
+		if a.Since != nil {
+			q.Set("since", strconv.Itoa(*a.Since))
+		}
+		if a.Limit > 0 {
+			q.Set("limit", strconv.Itoa(a.Limit))
+		}
+		var r struct {
+			Events []struct {
+				ID        int             `json:"id"`
+				Page      string          `json:"page"`
+				Name      string          `json:"name"`
+				Data      json.RawMessage `json:"data"`
+				Woke      bool            `json:"woke"`
+				CreatedAt int64           `json:"created_at"`
+			}
+			More int
+		}
+		if err := c.call("GET", "page-events?"+q.Encode(), nil, &r); err != nil {
+			return "", err
+		}
+		if len(r.Events) == 0 {
+			return "No new interactions on your pages.", nil
+		}
+		var b strings.Builder
+		for _, e := range r.Events {
+			fmt.Fprintf(&b, "#%d %s %s: %s", e.ID, time.UnixMilli(e.CreatedAt).Format("2006-01-02 15:04"), e.Page, e.Name)
+			if d := strings.TrimSpace(string(e.Data)); d != "" && d != "null" {
+				fmt.Fprintf(&b, " %s", d)
+			}
+			if e.Woke {
+				b.WriteString(" (woke you)")
+			}
+			b.WriteString("\n")
+		}
+		if r.More > 0 {
+			fmt.Fprintf(&b, "(%d more: call again)\n", r.More)
+		}
+		return strings.TrimSpace(b.String()), nil
 	case "notify_human":
 		var n struct{ Devices int }
 		if err := c.call("POST", "notify", map[string]any{"text": a.Text, "urgent": a.Urgent}, &n); err != nil {

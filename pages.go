@@ -125,5 +125,7 @@ func readPage(dir, name string, offset, length int64) (any, error) {
 func pagesNote(dir string) string {
 	return "You may keep pages for the human in " + dir + " (make it if it isn't there): the files at its top are your pages, which they see in chit under the Pages icon on your conversation. " +
 		"Keep there what's worth showing them as a page (Markdown, HTML, PDF, images or text), written with your usual tools; subfolders can hold what pages use, such as images, by relative path. " +
-		"HTML pages may use scripts and outside libraries; they run sandboxed. show_page chooses which page they see first. Agents working in the same folder share it."
+		"HTML pages may use scripts and outside libraries; they run sandboxed. show_page chooses which page they see first. Agents working in the same folder share it. " +
+		"HTML pages can be interactive: in them, chit.send(name, data) records something the human did, which you read with read_page_events, and chit.send(name, data, {wake: true}) also wakes you with it (within a limit the human sets); it returns a promise. " +
+		"A page can fetch files in the folder by relative path, such as data you update, to show news without reloading."
 }

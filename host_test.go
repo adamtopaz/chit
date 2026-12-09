@@ -599,3 +599,29 @@ func TestMCPShowPage(t *testing.T) {
 		t.Errorf("no name = %q, %v", s, err)
 	}
 }
+
+func TestMCPReadPageEvents(t *testing.T) {
+	var seen []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.RequestURI())
+		if r.URL.Query().Get("page") == "none.html" {
+			w.Write([]byte(`{"events":[],"more":0}`))
+			return
+		}
+		w.Write([]byte(`{"events":[{"id":7,"page":"form.html","name":"submit","data":{"choice":"B"},"woke":true,"created_at":1796800000000},` +
+			`{"id":8,"page":"form.html","name":"slider","data":null,"woke":false,"created_at":1796800060000}],"more":3}`))
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "t", http: hub.Client()}
+	s, err := c.tool("read_page_events", json.RawMessage(`{"page":"form.html","since":5,"limit":2}`))
+	if err != nil || !strings.Contains(s, `#7 `) || !strings.Contains(s, `form.html: submit {"choice":"B"} (woke you)`) ||
+		!strings.Contains(s, "form.html: slider\n") || !strings.HasSuffix(s, "(3 more: call again)") {
+		t.Errorf("events = %q, %v", s, err)
+	}
+	if want := "/api/agent/page-events?limit=2&page=form.html&since=5"; seen[0] != want {
+		t.Errorf("hub saw %q, want %q", seen[0], want)
+	}
+	if s, _ := c.tool("read_page_events", json.RawMessage(`{"page":"none.html"}`)); s != "No new interactions on your pages." {
+		t.Errorf("none = %q", s)
+	}
+}
