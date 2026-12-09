@@ -696,6 +696,8 @@ a.button.primary { background: var(--accent); color: var(--accent-text); border-
 }
 
 /* An agent's pages, in the viewer: HTML fills it, in its sandbox. */
-.viewer-body.page-html { padding: 0; display: flex; }
-.viewer-page { flex: 1; border: 0; width: 100%; height: 100%; background: #fff; }
+/* The frame fills the viewer by position, not inside a scrolling box: iOS
+   may not draw a frame in one. The page scrolls itself. */
+.viewer-body.page-html { padding: 0; overflow: hidden; position: relative; }
+.viewer-page { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
 .viewer-head .page-menu { max-width: 11em; }
