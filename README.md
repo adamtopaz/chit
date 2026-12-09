@@ -151,6 +151,9 @@ its permission requests with a tap.
   to the agent's folder. Only files inside the folders the machine allows
   are shown, up to 20 MB, and never ones that may hold credentials (`~/.ssh`,
   chit's own configuration, other tools' logins, `.env` files, private keys).
+  Beside the conversation, the viewer (pages too) is as wide as you make it:
+  drag its edge, or focus the edge and use the arrow keys; double-click it
+  for the default width. The browser remembers it.
 - **Search.** Ctrl+K (⌘K on a Mac), or the magnifier at the top of the
   sidebar, finds pages, agents, machines and boards as you type, and the
   messages and issues with your words; Enter or a tap opens one, and a

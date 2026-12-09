@@ -631,11 +631,23 @@ details.section .section-body { padding-top: 12px; }
   }
 }
 
-/* The viewer: a file an agent named, beside the conversation (over it, on
-   phones). */
-.viewer { flex: none; width: min(46vw, 820px); display: flex; flex-direction: column; min-width: 0; min-height: 0;
+/* The viewer: a file an agent named, or its pages, beside the conversation
+   (over it, on phones). Its width is yours to set (--viewer-w, by dragging
+   its edge); in a window too narrow for it, it gives way, down to its least
+   width, before the conversation does. */
+.viewer { flex: 0 1 var(--viewer-w, min(46vw, 820px)); display: flex; flex-direction: column; min-width: min(280px, 30vw); min-height: 0;
   background: var(--panel); border-left: 1px solid var(--line); }
 .viewer[hidden] { display: none; }
+.layout.viewing .main { min-width: min(360px, 30vw); }
+.viewer-resize { display: none; }
+.layout.viewing .viewer-resize { display: block; flex: none; width: 0; position: relative; z-index: 3; }
+.viewer-resize::before { content: ""; position: absolute; top: 0; bottom: 0; left: -5px; width: 10px; cursor: col-resize; }
+.viewer-resize::after { content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 3px; background: var(--accent);
+  opacity: 0; transition: opacity .12s; pointer-events: none; }
+.viewer-resize:hover::after, .viewer-resize:focus-visible::after, .layout.resizing .viewer-resize::after { opacity: 1; transition-delay: .1s; }
+.viewer-resize:focus-visible { outline: none; }
+.layout.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none; }
+.layout.resizing iframe { pointer-events: none; }
 .viewer-head { display: flex; align-items: center; gap: 10px; flex: none; border-bottom: 1px solid var(--line);
   padding: calc(9px + var(--safe-t)) calc(10px + var(--safe-r)) 9px 14px; min-height: 56px; }
 .viewer-head > svg.i { width: 18px; height: 18px; color: var(--muted); flex: none; }
@@ -664,7 +676,9 @@ a.button.primary { background: var(--accent); color: var(--accent-text); border-
 .md code.file-link { text-decoration: underline dotted; text-underline-offset: 3px; }
 .md code.file-link:hover, .md a.file-link:hover { color: var(--accent); }
 @media (max-width: 800px), (pointer: coarse) and (max-height: 520px) {
-  .viewer { position: fixed; inset: 0; z-index: 8; width: auto; border-left: 0; }
+  .viewer { position: fixed; inset: 0; z-index: 8; width: auto; min-width: 0; border-left: 0; }
+  .layout.viewing .main { min-width: 0; }
+  .layout.viewing .viewer-resize { display: none; }
   .viewer-head { padding-left: calc(14px + var(--safe-l)); }
 }
 

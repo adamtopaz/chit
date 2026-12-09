@@ -694,8 +694,11 @@ function render() {
         el("aside", { class: "sidebar", id: "sidebar" }),
         el("div", { class: "scrim", onclick: closeNav }),
         el("main", { class: "main", id: "main" }),
+        viewerResizer(),
         el("aside", { class: "viewer", id: "viewer", hidden: true })),
     );
+    const w = Number(localStorage.getItem("chit-viewer-width"));
+    if (w > 0) document.querySelector(".layout").style.setProperty("--viewer-w", w + "px");
   }
   renderSidebar();
   renderMain();
@@ -1052,6 +1055,57 @@ async function openFile(agentId, { path, line }) {
   }
   pane.replaceChildren(head(sub, save), el("div", { class: "viewer-body" },
     el("p", {}, "chit can't show this kind of file."), el("a", { class: "button", href: fileURL(agentId, real, true) }, icon("download"), "Download it")));
+}
+
+// The viewer's width, beside the conversation: drag the edge between them,
+// or use the arrow keys on it; a double-click goes back to the default. It's
+// kept in this browser.
+const VIEWER_MIN = 280; // px
+const MAIN_MIN = 360; // the conversation's least width beside it
+function setViewerWidth(w) {
+  const layout = document.querySelector(".layout");
+  if (!layout) return;
+  if (w == null) {
+    layout.style.removeProperty("--viewer-w");
+    localStorage.removeItem("chit-viewer-width");
+    return;
+  }
+  const max = layout.getBoundingClientRect().right - document.getElementById("main").getBoundingClientRect().left - MAIN_MIN;
+  w = Math.round(Math.max(VIEWER_MIN, Math.min(w, max)));
+  layout.style.setProperty("--viewer-w", w + "px");
+  localStorage.setItem("chit-viewer-width", String(w));
+}
+
+function viewerResizer() {
+  const h = el("div", { class: "viewer-resize", role: "separator", "aria-orientation": "vertical", "aria-label": "Viewer width", tabindex: "0",
+    title: "Drag to resize; double-click for the default width" });
+  h.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const layout = document.querySelector(".layout");
+    const right = layout.getBoundingClientRect().right;
+    h.setPointerCapture(e.pointerId);
+    // Pages' frames would take the pointer as it passes over them.
+    layout.classList.add("resizing");
+    const move = (ev) => setViewerWidth(right - ev.clientX);
+    const done = () => {
+      layout.classList.remove("resizing");
+      h.removeEventListener("pointermove", move);
+      h.removeEventListener("pointerup", done);
+      h.removeEventListener("pointercancel", done);
+    };
+    h.addEventListener("pointermove", move);
+    h.addEventListener("pointerup", done);
+    h.addEventListener("pointercancel", done);
+  });
+  h.addEventListener("dblclick", () => setViewerWidth(null));
+  h.addEventListener("keydown", (e) => {
+    const by = { ArrowLeft: 1, ArrowRight: -1 }[e.key];
+    if (!by) return;
+    e.preventDefault();
+    setViewerWidth(document.getElementById("viewer").getBoundingClientRect().width + by * (e.shiftKey ? 96 : 32));
+  });
+  return h;
 }
 
 function closeViewer() {
