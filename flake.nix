@@ -13,10 +13,11 @@
         chit = pkgs.buildGoModule {
           pname = "chit";
           version = (builtins.fromJSON (builtins.readFile ./version.json)).version;
-          # Only the Go program; the hub in hub/ deploys to Cloudflare separately.
+          # Only the Go program (and the README, which it gives agents to
+          # read); the hub in hub/ deploys to Cloudflare separately.
           src = nixpkgs.lib.fileset.toSource {
             root = ./.;
-            fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum" || f.name == "version.json") ./.;
+            fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum" || f.name == "version.json" || f.name == "README.md") ./.;
           };
           vendorHash = "sha256-CvPUeED7FVOwV1rUQHiVr1P4Z1eWC51CuQqLKG4Ise0=";
           # Static, so it can be copied into containers.

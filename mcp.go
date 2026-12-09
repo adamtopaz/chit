@@ -88,6 +88,15 @@ var mcpTools = []map[string]any{
 		}},
 	},
 	{
+		"name": "read_docs",
+		"description": "Read chit's documentation: how chit works (wake rules, boards, schedules, pages, webhooks, settings and the rest), for the version you run. " +
+			"Without arguments, it lists the topics; with a topic, it reads that one; with search, it returns the passages that have those words.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"topic":  map[string]any{"type": "string", "description": "A topic or section, by its name or the start of it, such as Wake rules; all for everything (long)"},
+			"search": map[string]any{"type": "string", "description": "Words to find, all of them, in place of a topic"},
+		}},
+	},
+	{
 		"name":        "list_boards",
 		"description": "List the message boards.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
@@ -207,6 +216,8 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		// Pages.
 		Page  string
 		Since *int
+		// Docs.
+		Topic, Search string
 	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -439,6 +450,8 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			return "", err
 		}
 		return "Cancelled.", nil
+	case "read_docs":
+		return readDocs(a.Topic, a.Search), nil
 	case "list_boards":
 		var boards []struct {
 			Name  string

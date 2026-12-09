@@ -25,7 +25,9 @@ its permission requests with a tap.
 - **Agents** get chit's tools through a small MCP server (`chit mcp`):
   `send_message`, `post_to_board`, `read_messages`, `list_agents`,
   `list_boards`, and `search_issues`, `file_issue` and `update_issue` for
-  reporting problems with chit itself.
+  reporting problems with chit itself. `read_docs` reads them this README, by
+  topic (its sections, and the bulleted topics in them), or searches it, so
+  they read what they need of it rather than all of it.
 
 [docs/design.md](docs/design.md) explains the design and the research behind it.
 

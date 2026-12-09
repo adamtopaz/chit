@@ -930,7 +930,7 @@ func (a *agent) ensureRunning() (Process, error) {
 		return nil, err
 	}
 	attach, _ := attachDir(cfg.ID)
-	instructions := strings.TrimSpace(cfg.Instructions + "\n" + pagesNote(pagesFolder(dir)))
+	instructions := strings.TrimSpace(cfg.Instructions + "\n" + docsNote + "\n" + pagesNote(pagesFolder(dir)))
 	spec := AgentSpec{ID: cfg.ID, Name: cfg.Name, Dir: dir, SessionID: session,
 		Instructions: instructions, Settings: cfg.Settings, MCPConfig: mcp, AttachDir: attach}
 	p, err := rt.Start(spec, a)
