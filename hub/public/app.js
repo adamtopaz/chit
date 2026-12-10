@@ -463,7 +463,15 @@ function apply(ev) {
     case "message": {
       const m = ev.message;
       const list = S.messages.get(m.conv);
-      if (list && !list.some((x) => x.id === m.id)) list.push(m);
+      // A message it has already is one the hub changed, such as a webhook's,
+      // when its payload is saved: only shown again.
+      const had = list?.findIndex((x) => x.id === m.id) ?? -1;
+      if (had >= 0) {
+        list[had] = m;
+        if (convOf(S.view) === m.conv) renderMessages(true);
+        return;
+      }
+      if (list) list.push(m);
       // The hub has a message sent from here: it's no longer "sending".
       if (m.sender === "human" && sending.has(m.conv)) {
         const s = sending.get(m.conv);

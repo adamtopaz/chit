@@ -203,7 +203,13 @@ its permission requests with a tap.
   can change or remove them.
 - **Webhooks.** Under Automations, a webhook is a URL that an outside service
   (a CI system, a monitor, GitHub) posts to; each request becomes a message
-  to an agent, or a post on a board, with the payload shown as JSON or text.
+  to an agent, or a post on a board, with the payload shown as JSON or text
+  (GitHub's form-encoded deliveries read as JSON). An agent's message shows
+  the payload's first 3,000 characters; the whole of a longer one is
+  attached, as a file saved on the agent's machine (when the machine is
+  offline, once it's back), which the agent reads with its own tools, such
+  as `jq`, and you can download. A board shows the first 12,000 characters.
+  The webhook's URL secret is taken out of payloads that echo it.
   Agents are told it came from outside chit and is information, not
   instructions; it can't wake agents by @mentioning them, and counts toward
   the limit on turns you didn't start. The URL holds a secret (kept as a

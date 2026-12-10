@@ -157,6 +157,16 @@ CREATE TABLE IF NOT EXISTS schedules (
 -- The human's devices that take push notifications, and which kinds.
 -- What the human did on an agent's HTML pages, as the pages sent it
 -- (chit.send): recorded, and with wake, delivered to the agent as an event.
+-- A webhook request's whole payload, for an agent, until it's saved on the
+-- agent's machine as an attachment of the message that tells it.
+CREATE TABLE IF NOT EXISTS webhook_payloads (
+  message_id INTEGER PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS page_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   agent_id TEXT NOT NULL,
@@ -433,6 +443,12 @@ const MAX_ATTACHMENTS = 10;
 const ATTACH_CHUNK = 384 << 10;
 const MAX_FILE = 20 << 20; // the largest file an agent names that the web app reads
 
+// How much of a webhook request's payload its message shows: to an agent,
+// which gets the whole of a longer one as a file; and on a board.
+const WEBHOOK_SHOWN = 3000;
+const WEBHOOK_SHOWN_BOARD = 12_000;
+const WEBHOOK_ATTACHED = "; the whole payload is attached, as a file.)";
+
 // PAGE_SDK is put into each HTML page: chit.send(name, data, {wake}) tells
 // the page's agent what the human did, through the page's signed link.
 const PAGE_SDK = `(function () {
@@ -549,6 +565,7 @@ export class Hub extends DurableObject<Env> {
   // Requests to hosts awaiting an answer. The object stays in memory while the
   // HTTP request that made one is open, so a plain map is enough.
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number }>();
+  private savingPayloads = new Set<string>(); // agents whose webhook payloads are being saved
   // Cloudflare Access's signing keys, by key ID, cached for an hour.
   private accessKeys: { keys: Map<string, CryptoKey>; fetched: number } | null = null;
 
@@ -1323,7 +1340,13 @@ export class Hub extends DurableObject<Env> {
   // and its machine is online. The turn gets every message waiting for it.
   private dispatch(agentId: string) {
     const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, agentId);
-    if (!a || a.paused || BUSY.has(a.status) || !this.machineOnline(a.machine_id)) return;
+    if (!a || !this.machineOnline(a.machine_id)) return;
+    // Webhook payloads go to its machine before the messages that name them.
+    if (this.row(`SELECT 1 FROM webhook_payloads WHERE agent_id = ? LIMIT 1`, agentId)) {
+      void this.savePayloads(a);
+      return;
+    }
+    if (a.paused || BUSY.has(a.status)) return;
     const pending = this.rows<MessageRow & { wake: number }>(
       `SELECT m.*, d.wake FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.agent_id = ? AND d.dispatched = 0 ORDER BY m.id`,
@@ -2148,20 +2171,7 @@ export class Hub extends DurableObject<Env> {
     const thumb = typeof thumbIn === "string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(thumbIn) && thumbIn.length < 200_000 ? thumbIn : null;
     const bytes = new Uint8Array(await file.arrayBuffer());
     const id = crypto.randomUUID();
-    let result: { path?: string; size?: number } = {};
-    for (let off = 0; off < bytes.length || off === 0; off += ATTACH_CHUNK) {
-      const chunk = bytes.subarray(off, off + ATTACH_CHUNK);
-      result = (await this.rpc(agent.machine_id, "put_file", {
-        agent: agent.id,
-        id,
-        name: nm,
-        data: b64(chunk),
-        first: off === 0,
-        last: off + ATTACH_CHUNK >= bytes.length,
-      }, 30000)) as typeof result;
-      if (bytes.length === 0) break;
-    }
-    if (!result.path) throw new HttpError(502, "the machine didn't save the file");
+    const path = await this.putFile(agent, id, nm, bytes);
     this.sql.exec(
       `INSERT INTO attachments (id, agent_id, name, mime, size, path, thumb, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
@@ -2169,11 +2179,68 @@ export class Hub extends DurableObject<Env> {
       nm,
       mime,
       bytes.length,
-      result.path,
+      path,
       thumb,
       Date.now(),
     );
     return this.attachmentView(this.row(`SELECT * FROM attachments WHERE id = ?`, id)!);
+  }
+
+  // putFile saves a file in an agent's attachments on its machine, in chunks,
+  // returning its path there.
+  private async putFile(agent: AgentRow, id: string, name: string, bytes: Uint8Array): Promise<string> {
+    let result: { path?: string } = {};
+    for (let off = 0; off < bytes.length || off === 0; off += ATTACH_CHUNK) {
+      result = (await this.rpc(agent.machine_id, "put_file", {
+        agent: agent.id,
+        id,
+        name,
+        data: b64(bytes.subarray(off, off + ATTACH_CHUNK)),
+        first: off === 0,
+        last: off + ATTACH_CHUNK >= bytes.length,
+      }, 30000)) as typeof result;
+      if (bytes.length === 0) break;
+    }
+    if (!result.path) throw new HttpError(502, "the machine didn't save the file");
+    return result.path;
+  }
+
+  // savePayloads saves an agent's webhook payloads on its machine, each as an
+  // attachment of the message that tells it, then delivers those messages.
+  // If the machine goes offline, they wait for it; if it can't save one, its
+  // message says so, and goes without it.
+  private async savePayloads(a: AgentRow) {
+    if (this.savingPayloads.has(a.id)) return;
+    this.savingPayloads.add(a.id);
+    try {
+      for (const p of this.rows(`SELECT * FROM webhook_payloads WHERE agent_id = ? ORDER BY message_id`, a.id)) {
+        const msg = this.row<MessageRow>(`SELECT * FROM messages WHERE id = ?`, p.message_id as number);
+        const meta = msg?.meta ? JSON.parse(msg.meta) : {};
+        let body = msg?.body ?? "";
+        try {
+          if (!msg) throw new Error("its message is gone");
+          const bytes = new Uint8Array(p.data as ArrayBuffer);
+          const id = crypto.randomUUID();
+          const path = await this.putFile(a, id, p.name as string, bytes);
+          this.sql.exec(
+            `INSERT INTO attachments (id, agent_id, message_id, name, mime, size, path, thumb, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+            id, a.id, msg.id, p.name, p.mime, bytes.length, path, Date.now(),
+          );
+          meta.attachments = [this.attachmentView(this.row(`SELECT * FROM attachments WHERE id = ?`, id)!)];
+        } catch (e) {
+          if (!this.machineOnline(a.machine_id)) return; // it waits for the machine
+          body = body.replace(WEBHOOK_ATTACHED, ".)") + `\n\n(The whole payload couldn't be saved on the agent's machine: ${e instanceof Error ? e.message : String(e)}.)`;
+        }
+        this.sql.exec(`DELETE FROM webhook_payloads WHERE message_id = ?`, p.message_id);
+        if (msg) {
+          this.sql.exec(`UPDATE messages SET body = ?, meta = ? WHERE id = ?`, body, JSON.stringify(meta), msg.id);
+          this.broadcast({ type: "message", message: this.messageView(this.row<MessageRow>(`SELECT * FROM messages WHERE id = ?`, msg.id)!) });
+        }
+      }
+    } finally {
+      this.savingPayloads.delete(a.id);
+    }
+    this.dispatch(a.id);
   }
 
   // agentFile reads a file an agent named from its machine, which checks it's
@@ -2445,6 +2512,13 @@ export class Hub extends DurableObject<Env> {
     // the signing secret, should a service echo that.
     let text = new TextDecoder().decode(raw).replaceAll(m[2], "[redacted]");
     if (w.signing_secret) text = text.replaceAll(w.signing_secret as string, "[redacted]");
+    // GitHub's form-encoded deliveries hold the JSON in a payload field.
+    const type = (req.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+    if (type === "application/x-www-form-urlencoded") {
+      const form = new URLSearchParams(text);
+      const p = form.get("payload");
+      if (p !== null && [...form.keys()].length === 1) text = p;
+    }
     let shown = text;
     let lang = "";
     try {
@@ -2453,25 +2527,39 @@ export class Hub extends DurableObject<Env> {
     } catch {
       /* not JSON: as it came */
     }
-    const limit = 12_000;
-    const full = shown.length;
-    const cut = full > limit;
+    const event = req.headers.get("X-GitHub-Event") ?? req.headers.get("X-Event-Type") ?? req.headers.get("X-Event") ?? "";
+    const info = [event && `event ${event.slice(0, 80)}`, type.slice(0, 80), sizeText(raw.length)].filter(Boolean).join(", ");
+    const sender = `webhook:${w.id}`;
+    const target = w.target as string;
+    const agentId = target.startsWith("agent:") ? target.slice(6) : null;
+    if (agentId && !this.row(`SELECT 1 FROM agents WHERE id = ?`, agentId)) return refuse(410, "its agent is gone");
+    // The message shows the payload, pretty if it's JSON, in a code block (so
+    // it reads as data), up to a length. An agent gets the whole of a longer
+    // one as a file on its machine, attached, to read with its own tools
+    // (such as jq); a board shows only its start.
+    const limit = agentId ? WEBHOOK_SHOWN : WEBHOOK_SHOWN_BOARD;
+    const full = shown;
+    const cut = full.length > limit;
     if (cut) shown = shown.slice(0, limit);
     const fence = "`".repeat(Math.max(3, ...[...shown.matchAll(/`+/g)].map((x) => x[0].length + 1)));
-    const event = req.headers.get("X-GitHub-Event") ?? req.headers.get("X-Event-Type") ?? req.headers.get("X-Event") ?? "";
-    const info = [event && `event ${event.slice(0, 80)}`, (req.headers.get("Content-Type") ?? "").split(";")[0].slice(0, 80), sizeText(raw.length)].filter(Boolean).join(", ");
-    const body = `Webhook **${w.name}** received a request (${info}):\n\n${fence}${lang}\n${shown}\n${fence}${cut ? `\n\n(Cut to its first ${limit.toLocaleString("en")} characters, of ${full.toLocaleString("en")}.)` : ""}`;
-    const sender = `webhook:${w.id}`;
+    const cutNote = !cut
+      ? ""
+      : `\n\n(Cut to its first ${limit.toLocaleString("en")} characters, of ${full.length.toLocaleString("en")}${agentId ? WEBHOOK_ATTACHED : ".)"}`;
+    const body = `Webhook **${w.name}** received a request (${info}):\n\n${fence}${lang}\n${shown}\n${fence}${cutNote}`;
     const meta = { webhook: { id: w.id, name: w.name, event: event || undefined } };
-    const target = w.target as string;
-    if (target.startsWith("board:")) {
+    if (!agentId) {
       this.ensureBoard(target.slice(6));
       this.post({ conv: target, sender, kind: "message", body, meta });
     } else {
-      const agentId = target.slice(6);
-      if (!this.row(`SELECT 1 FROM agents WHERE id = ?`, agentId)) return refuse(410, "its agent is gone");
       // In the agent's conversation with the human, where its answer goes.
       const v = this.post({ conv: dmConv(agentId, "human"), sender, kind: "message", body, meta }, false);
+      if (cut) {
+        const fname = `${(event || "webhook").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 40)}-${v.id}.${lang === "json" ? "json" : "txt"}`;
+        this.sql.exec(
+          `INSERT INTO webhook_payloads (message_id, agent_id, name, mime, data, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          v.id, agentId, fname, lang === "json" ? "application/json" : "text/plain", new TextEncoder().encode(full), Date.now(),
+        );
+      }
       this.sql.exec(`INSERT OR IGNORE INTO deliveries (agent_id, message_id, wake) VALUES (?, ?, 1)`, agentId, v.id);
       this.dispatch(agentId);
       this.broadcastAgent(agentId);
@@ -2778,6 +2866,7 @@ export class Hub extends DurableObject<Env> {
     }
     this.armAlarm();
     this.sql.exec(`DELETE FROM attachments WHERE agent_id = ?`, a.id);
+    this.sql.exec(`DELETE FROM webhook_payloads WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM page_events WHERE agent_id = ?`, a.id);
     for (const w of this.rows(`SELECT id FROM webhooks WHERE target = ?`, `agent:${a.id}`)) {
       this.sql.exec(`DELETE FROM webhooks WHERE id = ?`, w.id);
