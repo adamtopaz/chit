@@ -318,6 +318,12 @@ interface PushDeviceRow {
   last_error: string | null;
 }
 
+// redactHookUrls takes the secret out of the webhook URLs in a text, as they
+// are or URL-encoded.
+function redactHookUrls(text: string): string {
+  return text.replace(/(\/|%2F)(hook(?:\/|%2F)[A-Za-z0-9-]{1,64}(?:\/|%2F))[A-Za-z0-9_-]{20,100}/gi, "$1$2[redacted]");
+}
+
 // versionAtLeast says whether a version, such as 2.0.10, is min or later.
 function versionAtLeast(v: string, min: string): boolean {
   const a = v.split(/[.\-+ ]/).slice(0, 3).map(Number);
@@ -590,6 +596,15 @@ export class Hub extends DurableObject<Env> {
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'push_muted'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN push_muted INTEGER NOT NULL DEFAULT 0`);
+    }
+    // Webhook messages posted before redaction may hold their webhook's URL,
+    // as its service echoed it (issue #7): take the secret out of them, once.
+    if (!this.row(`SELECT 1 FROM meta WHERE key = 'redacted_hook_urls'`)) {
+      for (const r of this.rows<{ id: number; body: string }>(`SELECT id, body FROM messages WHERE sender LIKE 'webhook:%'`)) {
+        const body = redactHookUrls(r.body);
+        if (body !== r.body) this.sql.exec(`UPDATE messages SET body = ? WHERE id = ?`, body, r.id);
+      }
+      this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('redacted_hook_urls', ?)`, String(Date.now()));
     }
     // Keep-alive pings from hosts and browsers are answered without waking us.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -2424,7 +2439,12 @@ export class Hub extends DurableObject<Env> {
     if (hour >= (w.max_per_hour as number)) return refuse(429, `over its limit of ${w.max_per_hour} an hour`);
     // The message: what came, and the payload, pretty if it's JSON, in a
     // code block (so it reads as data), cut to a sane size.
-    const text = new TextDecoder().decode(raw);
+    // Services echo the URL they post to (GitHub's ping has it at
+    // hook.config.url), and it holds the webhook's secret: never post that, in
+    // whatever form it came (the token is the same URL-encoded or not). Nor
+    // the signing secret, should a service echo that.
+    let text = new TextDecoder().decode(raw).replaceAll(m[2], "[redacted]");
+    if (w.signing_secret) text = text.replaceAll(w.signing_secret as string, "[redacted]");
     let shown = text;
     let lang = "";
     try {
