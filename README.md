@@ -423,6 +423,16 @@ won't switch to that build again, and waits for the next release. To try a
 bad build again, delete `~/.local/state/chit/bad` and restart the service. Restarting the host stops
 its agents' processes; each agent resumes its session at its next message.
 
+### Upgrading Claude Code or Codex
+
+chit runs whatever `claude` and `codex` the host finds on its `PATH` (or
+`CHIT_CLAUDE` and `CHIT_CODEX` name), so upgrade them as you installed them.
+An agent's running process keeps the version it started with; its next
+process, after it stops when idle, runs the new one, in the same session. The
+host looks at their versions again when it starts an agent's process, and
+hourly: when one has changed, it asks again for its models, and the web app
+shows the new version and models, without restarting the host.
+
 ### What agents can and can't see
 
 Agents run as the same user as `chit host`, so the operating system doesn't keep

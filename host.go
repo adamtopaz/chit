@@ -164,6 +164,13 @@ type host struct {
 	agents       map[string]*agent
 	limitsProbed time.Time // when probeLimits last ran
 
+	// The runtimes as the hub last heard of them, and their versions: see
+	// checkRuntimes.
+	rtMu       sync.Mutex
+	rtVersions map[string]string
+	rtSent     string
+	checkingRT atomic.Bool
+
 	upd     *updater    // set with --auto-update, under systemd
 	closing atomic.Bool // it's about to run a new chit: start no agent processes
 	synced  chan struct{}
@@ -201,6 +208,18 @@ func (h *host) send(v any) {
 // run keeps the host connected to the hub until ctx ends.
 func (h *host) run(ctx context.Context) error {
 	go cleanAttachments()
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				h.checkRuntimes()
+			}
+		}
+	}()
 	backoff := time.Second
 	for {
 		start := time.Now()
@@ -332,20 +351,69 @@ func (h *host) connect(ctx context.Context) error {
 	}
 }
 
-func (h *host) hello() []byte {
-	type runtimeInfo struct {
-		Name     string    `json:"name"`
-		Title    string    `json:"title"`
-		Version  string    `json:"version"`
-		Settings []Setting `json:"settings"`
-	}
-	var rts []runtimeInfo
+type runtimeInfo struct {
+	Name     string    `json:"name"`
+	Title    string    `json:"title"`
+	Version  string    `json:"version"`
+	Settings []Setting `json:"settings"`
+}
+
+// runtimeInfos says which runtimes this machine has, their versions and
+// settings. A runtime whose version changed since it last looked, as when the
+// human upgrades Claude Code or Codex, asks again about its models.
+func (h *host) runtimeInfos() []runtimeInfo {
+	versions := map[string]string{}
 	for _, rt := range runtimes {
-		if v := rt.Version(); v != "" {
+		versions[rt.Name()] = rt.Version()
+	}
+	h.rtMu.Lock()
+	was := h.rtVersions
+	h.rtVersions = versions
+	h.rtMu.Unlock()
+	rts := []runtimeInfo{}
+	for _, rt := range runtimes {
+		v := versions[rt.Name()]
+		if old, ok := was[rt.Name()]; ok && old != v {
+			log.Printf("%s is now %s (it was %s)", rt.Title(), cmp.Or(v, "gone"), cmp.Or(old, "missing"))
+			if f, ok := rt.(ModelForgetter); ok {
+				f.ForgetModels()
+			}
+		}
+		if v != "" {
 			rts = append(rts, runtimeInfo{rt.Name(), rt.Title(), v, rt.Settings()})
 		}
 	}
 	sort.Slice(rts, func(i, j int) bool { return rts[i].Name < rts[j].Name })
+	return rts
+}
+
+// checkRuntimes looks at the runtimes again, and tells the hub if anything
+// changed: a new version, or new models in their settings. The host does so
+// when it starts an agent's process, and hourly, so an upgrade shows without
+// restarting the host.
+func (h *host) checkRuntimes() {
+	if !h.checkingRT.CompareAndSwap(false, true) {
+		return
+	}
+	defer h.checkingRT.Store(false)
+	rts := h.runtimeInfos()
+	b, _ := json.Marshal(rts)
+	h.rtMu.Lock()
+	changed := string(b) != h.rtSent
+	h.rtSent = string(b)
+	h.rtMu.Unlock()
+	if changed {
+		h.send(map[string]any{"type": "runtimes", "runtimes": rts})
+	}
+}
+
+func (h *host) hello() []byte {
+	rts := h.runtimeInfos()
+	if b, err := json.Marshal(rts); err == nil {
+		h.rtMu.Lock()
+		h.rtSent = string(b)
+		h.rtMu.Unlock()
+	}
 	hostname, _ := os.Hostname()
 	b, _ := json.Marshal(map[string]any{
 		"type": "hello", "hostname": hostname, "version": version, "protocol": protocol, "commit": buildCommit(),
@@ -921,6 +989,8 @@ func (a *agent) ensureRunning() (Process, error) {
 	if rt == nil {
 		return nil, fmt.Errorf("this machine can't run %s agents (it has %s)", cfg.Runtime, runtimeNames())
 	}
+	// A new process runs the runtime as installed now, perhaps upgraded.
+	go a.h.checkRuntimes()
 	dir, err := a.h.checkDir(cfg.Dir)
 	if err != nil {
 		return nil, err

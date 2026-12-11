@@ -3283,6 +3283,22 @@ export class Hub extends DurableObject<Env> {
       return a;
     };
     switch (msg.type) {
+      // The host looked at its runtimes again (when it starts an agent's
+      // process, and hourly) and something changed: an upgrade, new models.
+      case "runtimes": {
+        const m = this.row(`SELECT * FROM machines WHERE id = ?`, machine);
+        if (!m || !Array.isArray(msg.runtimes)) return;
+        let info: Record<string, unknown> = {};
+        try {
+          info = m.info ? JSON.parse(m.info as string) : {};
+        } catch {
+          /* none yet */
+        }
+        info.runtimes = msg.runtimes;
+        this.sql.exec(`UPDATE machines SET info = ? WHERE id = ?`, JSON.stringify(info), machine);
+        this.broadcast({ type: "machine", machine: this.machineView(this.row(`SELECT * FROM machines WHERE id = ?`, machine)!) });
+        return;
+      }
       case "hello": {
         const info = {
           hostname: String(msg.hostname ?? ""),

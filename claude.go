@@ -50,15 +50,28 @@ type claudeModelList struct {
 	def     string   // the model Claude Code uses when none is set
 }
 
-// claudeModels caches the list. Getting it starts claude, so it's done once.
+// claudeModels caches the list. Getting it starts claude, so it's done once,
+// and again only after Claude Code is upgraded (ForgetModels).
 var claudeModels struct {
-	once sync.Once
-	list claudeModelList
+	mu     sync.Mutex
+	loaded bool
+	list   claudeModelList
 }
 
 func loadClaudeModels() claudeModelList {
-	claudeModels.once.Do(func() { claudeModels.list = fetchClaudeModels() })
+	claudeModels.mu.Lock()
+	defer claudeModels.mu.Unlock()
+	if !claudeModels.loaded {
+		claudeModels.list, claudeModels.loaded = fetchClaudeModels(), true
+	}
 	return claudeModels.list
+}
+
+// ForgetModels drops the cached list, so it's asked for again.
+func (claudeRuntime) ForgetModels() {
+	claudeModels.mu.Lock()
+	claudeModels.loaded = false
+	claudeModels.mu.Unlock()
 }
 
 // fetchClaudeModels asks Claude Code for its models, as the Agent SDK does:

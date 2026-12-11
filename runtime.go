@@ -28,6 +28,12 @@ type Runtime interface {
 	Start(spec AgentSpec, ev Events) (Process, error)
 }
 
+// ModelForgetter is a runtime that caches what it says about its models, for
+// its settings; ForgetModels drops that, to ask again, as after an upgrade.
+type ModelForgetter interface {
+	ForgetModels()
+}
+
 var runtimes = map[string]Runtime{
 	"claude": claudeRuntime{},
 	"codex":  codexRuntime{},

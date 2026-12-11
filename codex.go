@@ -41,79 +41,100 @@ func (codexRuntime) Version() string {
 	return strings.TrimSpace(string(out))
 }
 
-// codexModels caches what Codex says about its models: their names and the
-// reasoning efforts they support. Asking takes a second, so it's done once.
-var codexModels struct {
-	once     sync.Once
+// codexModelList is what Codex says about its models: their names and the
+// reasoning efforts they support.
+type codexModelList struct {
 	names    []string
 	efforts  []string
 	def      string            // the model Codex marks as its default
 	defaults map[string]string // each model's own default effort
 }
 
-// codexDefaultEffort returns model's own default reasoning effort, if known.
-func codexDefaultEffort(model string) string {
-	loadCodexModels()
-	return codexModels.defaults[model]
+// codexModels caches the list. Asking takes a second, so it's done once, and
+// again only after Codex is upgraded (ForgetModels).
+var codexModels struct {
+	mu     sync.Mutex
+	loaded bool
+	list   codexModelList
 }
 
-func loadCodexModels() {
-	codexModels.once.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		c, err := startCodexClient(ctx, "")
-		if err != nil {
-			return
+// codexDefaultEffort returns model's own default reasoning effort, if known.
+func codexDefaultEffort(model string) string {
+	return loadCodexModels().defaults[model]
+}
+
+func loadCodexModels() codexModelList {
+	codexModels.mu.Lock()
+	defer codexModels.mu.Unlock()
+	if !codexModels.loaded {
+		codexModels.list, codexModels.loaded = fetchCodexModels(), true
+	}
+	return codexModels.list
+}
+
+// ForgetModels drops the cached list, so it's asked for again.
+func (codexRuntime) ForgetModels() {
+	codexModels.mu.Lock()
+	codexModels.loaded = false
+	codexModels.mu.Unlock()
+}
+
+func fetchCodexModels() codexModelList {
+	list := codexModelList{defaults: map[string]string{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := startCodexClient(ctx, "")
+	if err != nil {
+		return list
+	}
+	defer c.close()
+	var r struct {
+		Data []struct {
+			ID                        string
+			Hidden                    bool
+			IsDefault                 bool
+			DefaultReasoningEffort    string
+			SupportedReasoningEfforts []json.RawMessage
 		}
-		defer c.close()
-		var r struct {
-			Data []struct {
-				ID                        string
-				Hidden                    bool
-				IsDefault                 bool
-				DefaultReasoningEffort    string
-				SupportedReasoningEfforts []json.RawMessage
+	}
+	if c.call(ctx, "model/list", map[string]any{"limit": 100}, &r) != nil {
+		return list
+	}
+	seen := map[string]bool{}
+	for _, m := range r.Data {
+		list.defaults[m.ID] = m.DefaultReasoningEffort
+		if m.IsDefault {
+			list.def = m.ID
+		}
+		if m.Hidden {
+			continue
+		}
+		list.names = append(list.names, m.ID)
+		for _, e := range m.SupportedReasoningEfforts {
+			// An effort is a string, or an object with reasoningEffort.
+			var s string
+			if json.Unmarshal(e, &s) != nil {
+				var o struct{ ReasoningEffort string }
+				json.Unmarshal(e, &o)
+				s = o.ReasoningEffort
+			}
+			if s != "" && !seen[s] {
+				seen[s] = true
+				list.efforts = append(list.efforts, s)
 			}
 		}
-		if c.call(ctx, "model/list", map[string]any{"limit": 100}, &r) != nil {
-			return
-		}
-		seen := map[string]bool{}
-		codexModels.defaults = map[string]string{}
-		for _, m := range r.Data {
-			codexModels.defaults[m.ID] = m.DefaultReasoningEffort
-			if m.IsDefault {
-				codexModels.def = m.ID
-			}
-			if m.Hidden {
-				continue
-			}
-			codexModels.names = append(codexModels.names, m.ID)
-			for _, e := range m.SupportedReasoningEfforts {
-				// An effort is a string, or an object with reasoningEffort.
-				var s string
-				if json.Unmarshal(e, &s) != nil {
-					var o struct{ ReasoningEffort string }
-					json.Unmarshal(e, &o)
-					s = o.ReasoningEffort
-				}
-				if s != "" && !seen[s] {
-					seen[s] = true
-					codexModels.efforts = append(codexModels.efforts, s)
-				}
-			}
-		}
-	})
+	}
+	return list
 }
 
 func (codexRuntime) Settings() []Setting {
-	loadCodexModels()
-	efforts := codexModels.efforts
+	models := loadCodexModels()
+	efforts := models.efforts
 	if len(efforts) == 0 {
 		efforts = []string{"low", "medium", "high", "xhigh"}
 	}
 	return []Setting{
-		{Key: "model", Label: "Model", Type: "select", Options: append([]string{""}, codexModels.names...),
+		{Key: "model", Label: "Model", Type: "select", Options: append([]string{""}, models.names...),
 			Custom: true, Live: true, Help: "Empty uses Codex's default: the model in your ~/.codex/config.toml, if it sets one."},
 		{Key: "effort", Label: "Reasoning effort", Type: "select", Options: append([]string{""}, efforts...), Live: true,
 			Help: "Not every model supports every effort. Empty uses Codex's default: model_reasoning_effort in your ~/.codex/config.toml, or else the model's own."},
@@ -553,8 +574,7 @@ func (p *codexProcess) startTurn(in codexInput) error {
 	// default.
 	model := cmp.Or(strings.TrimSpace(p.settings["model"]), p.defModel)
 	if model == "" {
-		loadCodexModels()
-		model = codexModels.def
+		model = loadCodexModels().def
 	}
 	if model != "" {
 		params["model"] = model

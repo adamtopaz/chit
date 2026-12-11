@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -623,5 +626,93 @@ func TestMCPReadPageEvents(t *testing.T) {
 	}
 	if s, _ := c.tool("read_page_events", json.RawMessage(`{"page":"none.html"}`)); s != "No new interactions on your pages." {
 		t.Errorf("none = %q", s)
+	}
+}
+
+// upgradable is a runtime whose version and models change, as when the human
+// upgrades it.
+type upgradable struct {
+	mu        sync.Mutex
+	version   string
+	models    []string // what it would say now
+	cached    []string // what its settings say, until ForgetModels
+	loaded    bool
+	forgotten int
+}
+
+func (u *upgradable) Name() string  { return "fake" }
+func (u *upgradable) Title() string { return "Fake" }
+func (u *upgradable) Version() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.version
+}
+func (u *upgradable) Settings() []Setting {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.loaded {
+		u.cached, u.loaded = u.models, true
+	}
+	return []Setting{{Key: "model", Type: "select", Options: u.cached}}
+}
+func (u *upgradable) ForgetModels() {
+	u.mu.Lock()
+	u.loaded = false
+	u.forgotten++
+	u.mu.Unlock()
+}
+func (u *upgradable) Sessions(string, int) ([]SessionInfo, int) { return nil, 0 }
+func (u *upgradable) Start(AgentSpec, Events) (Process, error) {
+	return nil, errors.New("not here")
+}
+
+// An upgraded runtime shows without restarting the host: its new version, and
+// its new models.
+func TestCheckRuntimes(t *testing.T) {
+	u := &upgradable{version: "1.0", models: []string{"m1"}}
+	saved := runtimes
+	runtimes = map[string]Runtime{"fake": u}
+	defer func() { runtimes = saved }()
+	h := testHost(t)
+	var hello struct {
+		Runtimes []runtimeInfo
+	}
+	json.Unmarshal(h.hello(), &hello)
+	if len(hello.Runtimes) != 1 || hello.Runtimes[0].Version != "1.0" {
+		t.Fatalf("hello's runtimes: %+v", hello.Runtimes)
+	}
+
+	// Nothing changed: nothing to tell.
+	h.checkRuntimes()
+	select {
+	case b := <-h.out:
+		t.Fatalf("sent %s with nothing changed", b)
+	default:
+	}
+
+	// Upgraded, with a new model.
+	u.mu.Lock()
+	u.version, u.models = "1.1", []string{"m1", "m2"}
+	u.mu.Unlock()
+	h.checkRuntimes()
+	m := next(t, h, "runtimes")
+	b, _ := json.Marshal(m["runtimes"])
+	if !strings.Contains(string(b), `"version":"1.1"`) || !strings.Contains(string(b), `"m2"`) || u.forgotten != 1 {
+		t.Errorf("after an upgrade: %s (models forgotten %d times)", b, u.forgotten)
+	}
+	h.checkRuntimes()
+	select {
+	case b := <-h.out:
+		t.Fatalf("sent %s again", b)
+	default:
+	}
+
+	// Uninstalled: it's gone from the list.
+	u.mu.Lock()
+	u.version = ""
+	u.mu.Unlock()
+	h.checkRuntimes()
+	if m := next(t, h, "runtimes"); fmt.Sprint(m["runtimes"]) != "[]" {
+		t.Errorf("after removing it: %v", m["runtimes"])
 	}
 }
