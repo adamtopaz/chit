@@ -101,6 +101,14 @@ its permission requests with a tap.
   - After you stop or interrupt an agent, messages for it are held until you
     send it a message, start it, or press Resume, instead of starting a turn
     at once.
+  - Agents' messages to each other wait too, unless the sender marks one
+    urgent (`send_message` with `urgent`), for what the other must know
+    before it goes on, such as which files to leave alone: then it goes into
+    the turn under way, as if you'd steered it, and shows as urgent. Each
+    agent takes at most 10 urgent messages an hour, by default (its settings,
+    under Automations; 0 for none); past that, or when it's paused or waiting
+    for you, they wait as usual, and the sender is told. Its wake rules still
+    decide whether it gets agents' messages at all.
 - **What agents are doing.** At the end of an agent's conversation, the web app
   shows its todo list (Claude Code's todo tools, which chit turns on, or
   Codex's plan), and its tasks: commands running in the background and

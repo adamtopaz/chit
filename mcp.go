@@ -23,11 +23,13 @@ import (
 
 var mcpTools = []map[string]any{
 	{
-		"name":        "send_message",
-		"description": "Send a direct message to another agent; this is how you answer one. Your normal replies already reach the human, so don't use this for them.",
+		"name": "send_message",
+		"description": "Send a direct message to another agent; this is how you answer one. Your normal replies already reach the human, so don't use this for them. " +
+			"An agent in a turn gets messages at its next turn; mark one urgent when it must know before it goes on (say, to leave files you're editing alone), and it goes into the turn under way, within a limit its human sets.",
 		"inputSchema": map[string]any{"type": "object", "required": []string{"to", "text"}, "properties": map[string]any{
-			"to":   map[string]any{"type": "string", "description": "The agent's name"},
-			"text": map[string]any{"type": "string"},
+			"to":     map[string]any{"type": "string", "description": "The agent's name"},
+			"text":   map[string]any{"type": "string"},
+			"urgent": map[string]any{"type": "boolean", "description": "Into the turn the agent is working on, rather than its next. Only for what can't wait."},
 		}},
 	},
 	{
@@ -227,10 +229,21 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 	var r struct{ ID int }
 	switch name {
 	case "send_message":
-		if err := c.call("POST", "send", map[string]any{"to": a.To, "text": a.Text}, &r); err != nil {
+		req := map[string]any{"to": a.To, "text": a.Text}
+		if a.Urgent {
+			req["urgent"] = true
+		}
+		var s struct {
+			ID   int
+			Note string
+		}
+		if err := c.call("POST", "send", req, &s); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Sent message #%d to %s.", r.ID, a.To), nil
+		if s.Note != "" {
+			return fmt.Sprintf("Sent message #%d to %s: %s.", s.ID, a.To, s.Note), nil
+		}
+		return fmt.Sprintf("Sent message #%d to %s.", s.ID, a.To), nil
 	case "post_to_board":
 		board := strings.TrimPrefix(a.Board, "#")
 		if err := c.call("POST", "post", map[string]any{"board": board, "text": a.Text, "reply_to": a.ReplyTo}, &r); err != nil {

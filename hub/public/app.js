@@ -2788,6 +2788,7 @@ function messageEl(m, { cont, quoted, sending, queued }) {
       el("span", { class: "who" }, senderName(m)),
       el("time", { title: clock(m.created_at) }, sending ? "Sending…" : timeOf(m.created_at)),
       m.meta?.schedule ? el("span", { class: "sched", title: "Sent on a schedule" }, `scheduled · ${m.meta.schedule.name}`) : null,
+      m.meta?.urgent ? el("span", { class: "sched", title: m.meta.steered ? "Marked urgent, and taken into the turn the agent was working on" : "Marked urgent" }, m.meta.steered ? "urgent · into its turn" : "urgent") : null,
       sending ? null : el("span", { class: "id" }, `#${m.id}`)),
     m.reply_to
       ? el("button", { type: "button", class: "quote", title: "Show the message it replies to", onclick: () => scrollToMessage(m.reply_to) },
@@ -3828,7 +3829,7 @@ async function agentDialog({ machine, agent }) {
     [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
   const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
   // What it may schedule (see Automations).
-  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30 };
+  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10 };
   const auMode = el("select", {}, [["none", "Nothing"], ["once", "One-off messages (reminders)"], ["recurring", "One-off and recurring messages"]].map(([v, l]) => el("option", { value: v, selected: v === au.mode }, l)));
   const auTargets = el("select", {}, [["self", "Only to itself"], ["any", "To itself, other agents and boards"]].map(([v, l]) => el("option", { value: v, selected: v === au.targets }, l)));
   const num = (v, min, max) => el("input", { type: "number", min, max, value: v, style: "width:7em" });
@@ -3837,6 +3838,7 @@ async function agentDialog({ machine, agent }) {
   const auExpire = num(au.expire_days, 0, 365);
   const auNotify = num(au.notify ?? 6, 0, 60);
   const auPageWakes = num(au.page_wakes ?? 30, 0, 600);
+  const auUrgent = num(au.urgent ?? 10, 0, 120);
   const recurringOnly = el("div", {},
     field("A recurring message runs at most every (minutes)", auInterval),
     field("Recurring messages stop after (days)", auExpire, "0: never. You can turn one back on under Automations; then it's yours to keep."));
@@ -3850,8 +3852,9 @@ async function agentDialog({ machine, agent }) {
     field("At most this many at once", auMax),
     recurringOnly,
     field("Push notifications it may send you, per hour", auNotify, "With the notify_human tool, for what you'd want to know now. 0: none. You get them on the devices you set up under Notifications."),
-    field("Times its pages may wake it, per hour", auPageWakes, "When you act on one of its interactive pages, the page may wake it to respond. 0: never (what you do is still recorded for it to read)."));
-  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value), page_wakes: Number(auPageWakes.value) });
+    field("Times its pages may wake it, per hour", auPageWakes, "When you act on one of its interactive pages, the page may wake it to respond. 0: never (what you do is still recorded for it to read)."),
+    field("Urgent messages from other agents, per hour", auUrgent, "An agent may mark a message urgent, such as to say which files to leave alone, and it goes into the turn this one is working on instead of waiting for its next. 0: never (they wait)."));
+  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value), page_wakes: Number(auPageWakes.value), urgent: Number(auUrgent.value) });
   const danger = editing
     ? el("div", { class: "danger-zone" },
         el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),

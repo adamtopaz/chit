@@ -157,6 +157,9 @@ CREATE TABLE IF NOT EXISTS schedules (
 -- The human's devices that take push notifications, and which kinds.
 -- What the human did on an agent's HTML pages, as the pages sent it
 -- (chit.send): recorded, and with wake, delivered to the agent as an event.
+-- Urgent messages from other agents steered into an agent's turns, for its
+-- hourly limit.
+CREATE TABLE IF NOT EXISTS urgent_steers (agent_id TEXT NOT NULL, at INTEGER NOT NULL);
 -- A webhook request's whole payload, for an agent, until it's saved on the
 -- agent's machine as an attachment of the message that tells it.
 CREATE TABLE IF NOT EXISTS webhook_payloads (
@@ -218,9 +221,10 @@ interface Automation {
   expire_days: number;
   notify: number;
   page_wakes: number;
+  urgent: number; // urgent messages from other agents it takes into its turn, per hour
 }
 
-const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30 };
+const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10 };
 
 function parseAutomation(v: unknown): Automation {
   const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
@@ -235,6 +239,7 @@ function parseAutomation(v: unknown): Automation {
     expire_days: int(o.expire_days, 0, 365, d.expire_days),
     notify: int(o.notify, 0, 60, d.notify),
     page_wakes: int(o.page_wakes, 0, 600, d.page_wakes),
+    urgent: int(o.urgent, 0, 120, d.urgent),
   };
 }
 const MAX_BODY = 64 * 1024;
@@ -1274,20 +1279,46 @@ export class Hub extends DurableObject<Env> {
   // steer sends a message from the human into an agent's turn under way,
   // instead of holding it for the next turn. An agent between turns already
   // got it, as the start of one.
-  private steer(agentId: string, messageId: number) {
+  private steer(agentId: string, messageId: number): boolean {
     const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, agentId);
-    if (!a || !["starting", "working"].includes(a.status) || !this.machineOnline(a.machine_id)) return;
+    if (!a || !["starting", "working"].includes(a.status) || !this.machineOnline(a.machine_id)) return false;
     const m = this.row<MessageRow>(
       `SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.agent_id = ? AND d.message_id = ? AND d.dispatched = 0`,
       agentId,
       messageId,
     );
-    if (!m) return;
+    if (!m) return false;
     // The tag comes back if the agent doesn't take the message in after all
     // (its turn ended, or was interrupted, first), and it waits again.
-    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m]), steer: true, tag: String(messageId), images: this.imagesOf([m]) })) return;
+    if (!this.toHost(a.machine_id, { type: "deliver", agent: agentId, text: this.batchText([m], agentId), steer: true, tag: String(messageId), images: this.imagesOf([m]) })) return false;
     this.sql.exec(`UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id = ?`, agentId, messageId);
     this.broadcastAgent(agentId);
+    return true;
+  }
+
+  // urgent tries to steer an agent's urgent message to another into the
+  // turn it's working on, within the recipient's hourly limit, and says what
+  // became of it, for the sender.
+  private urgent(to: AgentRow, messageId: number): { steered: boolean; note: string } {
+    const later = `${to.name} gets it at its next turn`;
+    if (!this.row(`SELECT 1 FROM deliveries WHERE agent_id = ? AND message_id = ? AND dispatched = 0`, to.id, messageId)) {
+      return { steered: false, note: this.row(`SELECT 1 FROM deliveries WHERE agent_id = ? AND message_id = ?`, to.id, messageId) ? `${to.name} wasn't working, so it gets it now, as usual` : `${to.name} doesn't take messages from agents` };
+    }
+    if (to.paused) return { steered: false, note: `${to.name} is paused by ${this.humanName()}; it gets it at its next turn` };
+    if (!["starting", "working"].includes(to.status)) {
+      return { steered: false, note: to.status === "approval" ? `${to.name} is waiting for ${this.humanName()}; it gets it at its next turn` : later };
+    }
+    const limit = parseAutomation(to.automation ? JSON.parse(to.automation) : null).urgent;
+    const hour = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM urgent_steers WHERE agent_id = ? AND at > ?`, to.id, Date.now() - 3600_000)!.n;
+    if (hour >= limit) {
+      return { steered: false, note: `${to.name} has taken ${limit ? `its limit of ${limit} urgent messages in the last hour` : "no urgent messages: its human turned them off"}; it gets it at its next turn` };
+    }
+    if (!this.steer(to.id, messageId)) return { steered: false, note: later };
+    this.sql.exec(`INSERT INTO urgent_steers (agent_id, at) VALUES (?, ?)`, to.id, Date.now());
+    this.sql.exec(`DELETE FROM urgent_steers WHERE at < ?`, Date.now() - 86400_000);
+    this.sql.exec(`UPDATE messages SET meta = json_set(COALESCE(meta, '{}'), '$.steered', json('true')) WHERE id = ?`, messageId);
+    this.broadcast({ type: "message", message: this.messageView(this.row<MessageRow>(`SELECT * FROM messages WHERE id = ?`, messageId)!) });
+    return { steered: true, note: `it went into the turn ${to.name} is working on` };
   }
 
   // Decides which agents get a message, by their wake rules, and starts the
@@ -1408,7 +1439,7 @@ export class Hub extends DurableObject<Env> {
       } else if (m.conv.startsWith("board:")) {
         where = `#${m.conv.slice(6)}, posted by ${from}`;
       } else {
-        where = `direct message from ${from}`;
+        where = `direct message from ${from}${m.meta && JSON.parse(m.meta).urgent ? ", marked urgent" : ""}`;
       }
       const reply = m.reply_to ? `, replying to #${m.reply_to}` : "";
       const atts = this.attachmentsOf(m).map((a) => {
@@ -2867,6 +2898,7 @@ export class Hub extends DurableObject<Env> {
     this.armAlarm();
     this.sql.exec(`DELETE FROM attachments WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM webhook_payloads WHERE agent_id = ?`, a.id);
+    this.sql.exec(`DELETE FROM urgent_steers WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM page_events WHERE agent_id = ?`, a.id);
     for (const w of this.rows(`SELECT id FROM webhooks WHERE target = ?`, `agent:${a.id}`)) {
       this.sql.exec(`DELETE FROM webhooks WHERE id = ?`, w.id);
@@ -3189,8 +3221,13 @@ export class Hub extends DurableObject<Env> {
       const a = this.row<AgentRow>(`SELECT * FROM agents WHERE name = ?`, to);
       if (!a) throw new HttpError(404, `no agent named ${to}`);
       if (a.id === me.id) throw new HttpError(400, "you can't message yourself");
-      const v = this.post({ conv: dmConv(me.id, a.id), sender: me.id, kind: "message", body: body(i.text) });
-      return json({ id: v.id }, 201);
+      const urgent = i.urgent === true;
+      const v = this.post({ conv: dmConv(me.id, a.id), sender: me.id, kind: "message", body: body(i.text), meta: urgent ? { urgent: true } : undefined });
+      if (urgent) return json({ id: v.id, ...this.urgent(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!, v.id) }, 201);
+      // Tell the sender when its message waits, so it can mark one urgent.
+      const waits = ["starting", "working", "approval"].includes(a.status) &&
+        !!this.row(`SELECT 1 FROM deliveries WHERE agent_id = ? AND message_id = ? AND dispatched = 0`, a.id, v.id);
+      return json({ id: v.id, note: waits ? `${a.name} is in a turn, and gets it at its next` : undefined }, 201);
     }
     if (op === "post" && req.method === "POST") {
       const i = await input();
