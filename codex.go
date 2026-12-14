@@ -519,7 +519,10 @@ func codexMCPConfig(path string) (map[string]any, error) {
 	}
 	servers := map[string]any{}
 	for name, s := range f.MCPServers {
-		servers[name] = map[string]any{"command": s.Command, "args": s.Args, "env": s.Env}
+		// chit's own tools need no approval. Without saying so, Codex asks
+		// about each call to them: a review that takes seconds, and with
+		// the auto_review reviewer, a call to its reviewer model (issue #9).
+		servers[name] = map[string]any{"command": s.Command, "args": s.Args, "env": s.Env, "default_tools_approval_mode": "approve"}
 	}
 	return map[string]any{"mcp_servers": servers}, nil
 }

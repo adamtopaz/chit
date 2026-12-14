@@ -491,7 +491,9 @@ marks every machine running an older one.
   approval policy and sandbox. Codex asks for approvals as requests of its own,
   which chit relays to you; chit's MCP server reaches Codex through the
   thread's configuration, sent over stdin, so the agent's token never appears
-  in a command line.
+  in a command line. Its tools are marked approved there: otherwise Codex
+  reviews each call to them, which takes seconds (with the `auto_review`
+  reviewer, a call to its reviewer model).
 - **Adding a runtime** means implementing the `Runtime` interface in
   `runtime.go`: its settings, its saved sessions, and starting a process that
   takes messages and reports what happens.

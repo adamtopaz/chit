@@ -766,3 +766,18 @@ func TestCodexAsyncQuestions(t *testing.T) {
 	// The turn goes on to its end: nothing waits.
 	ev.waitFor(t, "status idle")
 }
+
+// chit's own MCP tools are approved in Codex's configuration, so Codex doesn't
+// review each call (issue #9).
+func TestCodexMCPConfigApproves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	os.WriteFile(path, []byte(`{"mcpServers":{"chit":{"type":"stdio","command":"/bin/chit","args":["mcp"],"env":{"CHIT_HUB":"h"}}}}`), 0o600)
+	cfg, err := codexMCPConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chit := cfg["mcp_servers"].(map[string]any)["chit"].(map[string]any)
+	if chit["default_tools_approval_mode"] != "approve" || chit["command"] != "/bin/chit" {
+		t.Errorf("chit's server: %v", chit)
+	}
+}
