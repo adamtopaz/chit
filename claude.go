@@ -223,6 +223,7 @@ func lines(s string) []string {
 
 func (claudeRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 	cmd := exec.Command(claudeCommand(), claudeArgs(spec)...)
+	inScope(cmd, spec.Name)
 	cmd.Dir = spec.Dir
 	// The agent gets none of chit's own settings, such as the machine's token.
 	// It gets Claude Code's todo tools (TaskCreate, TaskUpdate), whose lists

@@ -141,6 +141,7 @@ func cmdHost(args []string) error {
 		return err
 	}
 	h.upd = upd
+	setupScopes()
 	base, restart := context.WithCancel(context.Background())
 	defer restart()
 	ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)

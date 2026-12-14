@@ -223,11 +223,13 @@ type codexMessage struct {
 
 // startCodexClient starts `codex app-server` in dir and initializes it.
 func startCodexClient(ctx context.Context, dir string) (*codexClient, error) {
-	return startCodexClientWith(ctx, dir, nil)
+	return startCodexClientWith(ctx, dir, "", nil)
 }
 
-func startCodexClientWith(ctx context.Context, dir string, onMessage func(codexMessage)) (*codexClient, error) {
+// startCodexClientWith starts codex app-server; for an agent, in its scope.
+func startCodexClientWith(ctx context.Context, dir, agent string, onMessage func(codexMessage)) (*codexClient, error) {
 	cmd := exec.Command(codexCommand(), "app-server")
+	inScope(cmd, agent)
 	cmd.Dir = dir
 	// The agent gets none of chit's own settings.
 	cmd.Env = envWithout(os.Environ(), "CHIT_")
@@ -419,7 +421,7 @@ func (codexRuntime) Start(spec AgentSpec, ev Events) (Process, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	c, err := startCodexClientWith(ctx, spec.Dir, p.handle)
+	c, err := startCodexClientWith(ctx, spec.Dir, spec.Name, p.handle)
 	if err != nil {
 		return nil, err
 	}

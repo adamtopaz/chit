@@ -423,6 +423,16 @@ its place. The build is kept in `~/.local/state/chit`, so after a restart the
 host starts on it. A build that fails, or isn't newer, is tried again an hour
 later. A host started by hand never updates itself.
 
+Under systemd, each agent's process runs in a systemd scope of its own,
+`chit-<agent>-<random>.scope`, with the commands it starts, rather than in the
+host's service: `systemctl --user status 'chit-*.scope'` shows what each agent
+runs and how much memory it uses. When the machine runs out of memory and the
+kernel kills a process, such as one of an agent's builds, only that process
+ends: not the host, nor other agents' work, as systemd's default OOM policy
+for a service would have it. The scopes are bound to the host's service, so
+stopping or restarting the service stops them. (`CHIT_NO_SCOPES=1` keeps
+agents in the service.)
+
 Each switch to a new build is a trial: the build has to stay up, connected to
 the hub, for 5 minutes, or shut down cleanly after connecting. If it crashes
 before then, systemd starts the service's own chit again, which sees that the
