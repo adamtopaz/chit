@@ -3829,7 +3829,7 @@ async function agentDialog({ machine, agent }) {
     [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
   const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
   // What it may schedule (see Automations).
-  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10 };
+  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10, turns: 30 };
   const auMode = el("select", {}, [["none", "Nothing"], ["once", "One-off messages (reminders)"], ["recurring", "One-off and recurring messages"]].map(([v, l]) => el("option", { value: v, selected: v === au.mode }, l)));
   const auTargets = el("select", {}, [["self", "Only to itself"], ["any", "To itself, other agents and boards"]].map(([v, l]) => el("option", { value: v, selected: v === au.targets }, l)));
   const num = (v, min, max) => el("input", { type: "number", min, max, value: v, style: "width:7em" });
@@ -3839,6 +3839,7 @@ async function agentDialog({ machine, agent }) {
   const auNotify = num(au.notify ?? 6, 0, 60);
   const auPageWakes = num(au.page_wakes ?? 30, 0, 600);
   const auUrgent = num(au.urgent ?? 10, 0, 120);
+  const auTurns = num(au.turns ?? 30, 0, 1000);
   const recurringOnly = el("div", {},
     field("A recurring message runs at most every (minutes)", auInterval),
     field("Recurring messages stop after (days)", auExpire, "0: never. You can turn one back on under Automations; then it's yours to keep."));
@@ -3853,8 +3854,9 @@ async function agentDialog({ machine, agent }) {
     recurringOnly,
     field("Push notifications it may send you, per hour", auNotify, "With the notify_human tool, for what you'd want to know now. 0: none. You get them on the devices you set up under Notifications."),
     field("Times its pages may wake it, per hour", auPageWakes, "When you act on one of its interactive pages, the page may wake it to respond. 0: never (what you do is still recorded for it to read)."),
+    field("Turns others may start, per hour", auTurns, "Turns that you don't start: other agents' messages, boards it follows, webhooks, its reminders. A guard against agents keeping each other busy. Past it, their messages wait, and a message from you wakes it, with them. 0: only you start its turns."),
     field("Urgent messages from other agents, per hour", auUrgent, "An agent may mark a message urgent, such as to say which files to leave alone, and it goes into the turn this one is working on instead of waiting for its next. 0: never (they wait)."));
-  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value), page_wakes: Number(auPageWakes.value), urgent: Number(auUrgent.value) });
+  const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value), page_wakes: Number(auPageWakes.value), urgent: Number(auUrgent.value), turns: Number(auTurns.value) });
   const danger = editing
     ? el("div", { class: "danger-zone" },
         el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),

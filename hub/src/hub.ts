@@ -222,9 +222,10 @@ interface Automation {
   notify: number;
   page_wakes: number;
   urgent: number; // urgent messages from other agents it takes into its turn, per hour
+  turns: number; // turns not started by the human (other agents, boards, webhooks, its reminders), per hour
 }
 
-const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10 };
+const DEFAULT_AUTOMATION: Automation = { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10, turns: 30 };
 
 function parseAutomation(v: unknown): Automation {
   const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
@@ -240,6 +241,7 @@ function parseAutomation(v: unknown): Automation {
     notify: int(o.notify, 0, 60, d.notify),
     page_wakes: int(o.page_wakes, 0, 600, d.page_wakes),
     urgent: int(o.urgent, 0, 120, d.urgent),
+    turns: int(o.turns, 0, 1000, d.turns),
   };
 }
 const MAX_BODY = 64 * 1024;
@@ -616,6 +618,11 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN pages TEXT`);
       this.sql.exec(`ALTER TABLE agents ADD COLUMN page TEXT`);
     }
+    // Who started each turn (senders, comma-separated), to say who used up
+    // an agent's limit.
+    if (!this.row(`SELECT 1 FROM pragma_table_info('turns') WHERE name = 'starters'`)) {
+      this.sql.exec(`ALTER TABLE turns ADD COLUMN starters TEXT`);
+    }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'push_muted'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN push_muted INTEGER NOT NULL DEFAULT 0`);
     }
@@ -974,7 +981,7 @@ export class Hub extends DurableObject<Env> {
       session_id: a.session_id,
       model: a.model,
       maintainer: !!a.maintainer,
-      automation: parseAutomation(a.automation ? JSON.parse(a.automation) : null),
+      automation: { ...parseAutomation(a.automation ? JSON.parse(a.automation) : null), turns: this.turnLimit(a) },
       live: a.live ? JSON.parse(a.live) : { todos: [], tasks: [] },
       paused: !!a.paused,
       push_muted: !!a.push_muted,
@@ -996,6 +1003,30 @@ export class Hub extends DurableObject<Env> {
       created_at: a.created_at,
       last_active: a.last_active,
     };
+  }
+
+  // turnLimit is how many turns an hour others may start for an agent: its
+  // own setting, or the hub's default (MAX_AGENT_TURNS_PER_HOUR, else 30).
+  private turnLimit(a: AgentRow): number {
+    const o = a.automation ? JSON.parse(a.automation) : null;
+    if (o && typeof o.turns === "number") return parseAutomation(o).turns;
+    const d = Number(this.env.MAX_AGENT_TURNS_PER_HOUR);
+    return Number.isFinite(d) && d >= 0 ? Math.round(d) : DEFAULT_AUTOMATION.turns;
+  }
+
+  // heldNote says why an agent's messages wait, when it's at its limit of
+  // turns others start, and who started them, for the human.
+  private heldNote(a: AgentRow, recent: number, limit: number): string {
+    if (limit === 0) {
+      return `Held: ${a.name} takes no turns started by others (its setting, under Automations). Their messages wait for it; a message from you wakes it, with them.`;
+    }
+    const by = new Map<string, number>();
+    for (const t of this.rows<{ starters: string | null }>(`SELECT starters FROM turns WHERE agent_id = ? AND by_human = 0 AND at > ?`, a.id, Date.now() - 3600_000)) {
+      for (const s of new Set((t.starters ?? "").split(",").filter(Boolean))) by.set(s, (by.get(s) ?? 0) + 1);
+    }
+    const who = [...by].sort((x, y) => y[1] - x[1]).slice(0, 5).map(([s, n]) => `${this.partyName(s)} ${n}`).join(", ");
+    return `Held: ${a.name} has had ${recent} turns started by others in the last hour${who ? ` (${who})` : ""}, its limit of ${limit}. ` +
+      `Their messages wait for it: a message from you wakes it, with them, and so does the next one after its count for the last hour falls below the limit. You can change the limit in its settings, under Automations.`;
   }
 
   private partyName(p: string): string {
@@ -1305,6 +1336,7 @@ export class Hub extends DurableObject<Env> {
       return { steered: false, note: this.row(`SELECT 1 FROM deliveries WHERE agent_id = ? AND message_id = ?`, to.id, messageId) ? `${to.name} wasn't working, so it gets it now, as usual` : `${to.name} doesn't take messages from agents` };
     }
     if (to.paused) return { steered: false, note: `${to.name} is paused by ${this.humanName()}; it gets it at its next turn` };
+    if (to.status === "throttled") return { steered: false, note: `${to.name} is held, at its limit of turns others may start an hour; it gets it when it next runs` };
     if (!["starting", "working"].includes(to.status)) {
       return { steered: false, note: to.status === "approval" ? `${to.name} is waiting for ${this.humanName()}; it gets it at its next turn` : later };
     }
@@ -1387,7 +1419,7 @@ export class Hub extends DurableObject<Env> {
 
     const byHuman = pending.some((p) => p.sender === "human");
     if (!byHuman) {
-      const limit = Number(this.env.MAX_AGENT_TURNS_PER_HOUR || 30);
+      const limit = this.turnLimit(a);
       const recent = this.row<{ n: number }>(
         `SELECT COUNT(*) AS n FROM turns WHERE agent_id = ? AND by_human = 0 AND at > ?`,
         agentId,
@@ -1400,7 +1432,7 @@ export class Hub extends DurableObject<Env> {
             conv: dmConv(agentId, "human"),
             sender: agentId,
             kind: "event",
-            body: `Held: ${a.name} has had ${recent} turns started by other agents in the last hour. A message from you wakes it.`,
+            body: this.heldNote(a, recent, limit),
           });
         }
         return;
@@ -1415,7 +1447,13 @@ export class Hub extends DurableObject<Env> {
       agentId,
       ...pending.map((p) => p.id),
     );
-    this.sql.exec(`INSERT INTO turns (agent_id, at, by_human) VALUES (?, ?, ?)`, agentId, Date.now(), byHuman ? 1 : 0);
+    this.sql.exec(
+      `INSERT INTO turns (agent_id, at, by_human, starters) VALUES (?, ?, ?, ?)`,
+      agentId,
+      Date.now(),
+      byHuman ? 1 : 0,
+      [...new Set(pending.filter((p) => p.wake).map((p) => p.sender))].join(",").slice(0, 2000),
+    );
     this.sql.exec(`DELETE FROM turns WHERE at < ?`, Date.now() - 86400_000);
     this.setStatus(a, "working");
   }
@@ -3225,9 +3263,16 @@ export class Hub extends DurableObject<Env> {
       const v = this.post({ conv: dmConv(me.id, a.id), sender: me.id, kind: "message", body: body(i.text), meta: urgent ? { urgent: true } : undefined });
       if (urgent) return json({ id: v.id, ...this.urgent(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!, v.id) }, 201);
       // Tell the sender when its message waits, so it can mark one urgent.
-      const waits = ["starting", "working", "approval"].includes(a.status) &&
-        !!this.row(`SELECT 1 FROM deliveries WHERE agent_id = ? AND message_id = ? AND dispatched = 0`, a.id, v.id);
-      return json({ id: v.id, note: waits ? `${a.name} is in a turn, and gets it at its next` : undefined }, 201);
+      const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!;
+      const waits = !!this.row(`SELECT 1 FROM deliveries WHERE agent_id = ? AND message_id = ? AND dispatched = 0`, a.id, v.id);
+      const note = !waits
+        ? undefined
+        : fresh.status === "throttled"
+          ? `${a.name} is held, at its limit of turns others may start an hour, and gets it when it next runs`
+          : ["starting", "working", "approval"].includes(fresh.status)
+            ? `${a.name} is in a turn, and gets it at its next`
+            : undefined;
+      return json({ id: v.id, note }, 201);
     }
     if (op === "post" && req.method === "POST") {
       const i = await input();
