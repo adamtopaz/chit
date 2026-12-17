@@ -19,7 +19,7 @@
             root = ./.;
             fileset = nixpkgs.lib.fileset.fileFilter (f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum" || f.name == "version.json" || f.name == "README.md") ./.;
           };
-          vendorHash = "sha256-CvPUeED7FVOwV1rUQHiVr1P4Z1eWC51CuQqLKG4Ise0=";
+          vendorHash = "sha256-61CtKMjMyE3DeclrmoitnQPWUAWE7Ncx1USj6LPJf6A=";
           # Static, so it can be copied into containers.
           env.CGO_ENABLED = 0;
           ldflags = [ "-s" "-w" "-X main.commit=${self.shortRev or self.dirtyShortRev or ""}" ];

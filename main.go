@@ -142,6 +142,7 @@ func cmdHost(args []string) error {
 	}
 	h.upd = upd
 	setupScopes()
+	go cleanPacks()
 	base, restart := context.WithCancel(context.Background())
 	defer restart()
 	ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)

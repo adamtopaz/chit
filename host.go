@@ -649,6 +649,27 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 		}
 		json.Unmarshal(params, &f)
 		return h.readFile(f.Agent, f.Path, f.Offset, f.Length)
+	case "check_files", "pack_files", "read_pack", "drop_pack":
+		// Files for the human's terminal, end to end encrypted (pack.go).
+		var f struct {
+			Agent, ID, Folder, Recipient string
+			Paths                        []string
+			Offset, Length               int64
+		}
+		json.Unmarshal(params, &f)
+		switch method {
+		case "check_files":
+			files, total, err := h.checkFiles(f.Agent, f.Paths)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"files": files, "total": total}, nil
+		case "pack_files":
+			return h.makePack(f.Agent, f.ID, f.Folder, f.Recipient, f.Paths)
+		case "read_pack":
+			return readPack(f.ID, f.Offset, f.Length)
+		}
+		return dropPack(f.ID)
 	case "list_sessions":
 		rt, ok := runtimes[p.Runtime]
 		if !ok {

@@ -968,29 +968,81 @@ function fileLinks(box, agentId) {
   return box;
 }
 
-// terminalDialog makes a link that fetches files an agent named into a
-// terminal, as a tar, and shows the command: the link works once, within an
-// hour, and needs no login, so it's for you alone.
+// ageKey makes a one-time age key pair (X25519) in the browser: the
+// recipient (age1…) to encrypt to, and the identity (AGE-SECRET-KEY-1…) that
+// decrypts, which never leaves this page except in the command the human
+// copies.
+async function ageKey() {
+  const k = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const pub = new Uint8Array(await crypto.subtle.exportKey("raw", k.publicKey));
+  const d = (await crypto.subtle.exportKey("jwk", k.privateKey)).d;
+  const priv = Uint8Array.from(atob(d.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  return { recipient: bech32("age", pub), identity: bech32("age-secret-key-", priv).toUpperCase() };
+}
+
+// bech32 encodes bytes with a human-readable prefix (BIP 173), as age does.
+function bech32(hrp, bytes) {
+  const CHARS = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const words = [];
+  let acc = 0;
+  let bits = 0;
+  for (const b of bytes) {
+    acc = ((acc << 8) | b) & 0xfff;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      words.push((acc >> bits) & 31);
+    }
+  }
+  if (bits) words.push((acc << (5 - bits)) & 31);
+  const polymod = (values) => {
+    let c = 1;
+    for (const v of values) {
+      const top = c >>> 25;
+      c = ((c & 0x1ffffff) << 5) ^ v;
+      for (let i = 0; i < 5; i++) if ((top >>> i) & 1) c ^= GEN[i];
+    }
+    return c >>> 0;
+  };
+  const codes = [...hrp].map((ch) => ch.charCodeAt(0));
+  const mod = polymod([...codes.map((x) => x >> 5), 0, ...codes.map((x) => x & 31), ...words, 0, 0, 0, 0, 0, 0]) ^ 1;
+  const check = [0, 1, 2, 3, 4, 5].map((i) => (mod >>> (5 * (5 - i))) & 31);
+  return hrp + "1" + [...words, ...check].map((w) => CHARS[w]).join("");
+}
+
+// terminalDialog gets files an agent named into a terminal, end to end
+// encrypted: this page makes a one-time age key, the agent's machine packs
+// the files (with their SHA-256 sums) and encrypts them to it, and the hub
+// only passes them on. The command it shows holds the link, which works
+// once within an hour, and the key's secret half.
 async function terminalDialog(agentId, paths) {
   const title = paths.length === 1 ? "Get the file in a terminal" : "Get files in a terminal";
   const status = el("p", { class: "sub" }, `Checking ${paths.length === 1 ? "the file" : `the ${paths.length} files`} on the agent's machine…`);
   dialog(el("h2", {}, title), status, el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close")));
+  let key;
   let r;
   try {
-    r = await api("POST", `/api/agents/${agentId}/file-link`, { paths });
+    key = await ageKey().catch(() => {
+      throw new Error("This browser can't make the key that encrypts the files (X25519). A recent Chrome, Firefox or Safari can.");
+    });
+    r = await api("POST", `/api/agents/${agentId}/file-link`, { paths, recipient: key.recipient });
   } catch (e) {
     status.className = "error-text";
     status.textContent = e.message;
     return;
   }
   const one = r.files.length === 1;
+  const machine = S.machines.get(S.agents.get(agentId)?.machine_id)?.name ?? "The agent's machine";
+  const command = `curl -fL '${r.url}' | age -d -i <(echo ${key.identity}) | tar xv`;
   dialog(
     el("h2", {}, title),
-    el("p", {}, `Run this in a terminal, on any machine: it saves ${one ? "the file" : `the ${r.files.length} files`} (${sizeText(r.total)}) in a folder, ${r.folder}, with ${one ? "its SHA-256 sum" : "their SHA-256 sums"} in SHA256SUMS.`),
-    el("pre", { class: "terminal-cmd" }, r.command),
+    el("p", {}, `Run this in a terminal (bash or zsh, with age): it saves ${one ? "the file" : `the ${r.files.length} files`} (${sizeText(r.total)}) in a folder, ${r.folder}, with ${one ? "its SHA-256 sum" : "their SHA-256 sums"} in SHA256SUMS.`),
+    el("pre", { class: "terminal-cmd" }, command),
     el("ul", { class: "terminal-files" }, r.files.map((f) => el("li", {}, el("code", {}, f.name), ` · ${sizeText(f.size)}`))),
-    el("p", { class: "help" }, `The link works once, until ${clock(r.expires_at)}, and needs no login: anyone who has it can fetch ${one ? "this file" : "these files"}, so keep it to yourself. ${one ? "It's" : "They're"} read when the link is used, not now. To check ${one ? "it" : "them"}: `, el("code", {}, `cd ${r.folder} && sha256sum -c SHA256SUMS`)),
-    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close"), copyButton("Copy the command", r.command)));
+    el("p", { class: "help" }, `End to end encrypted: ${machine} encrypts ${one ? "it" : "them"} to a key this page made, and the hub only passes on what it can't read. The key's secret half is only in this command, and goes when you close this. The link works once, until ${clock(r.expires_at)}. To check ${one ? "it" : "them"}: `, el("code", {}, `cd ${r.folder} && sha256sum -c SHA256SUMS`)),
+    el("p", { class: "help" }, "No age? It's in most package managers: apt install age, brew install age, nix shell nixpkgs#age."),
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close"), copyButton("Copy the command", command)));
 }
 
 const fileURL = (agentId, path, download) =>

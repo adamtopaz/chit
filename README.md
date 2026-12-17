@@ -172,13 +172,22 @@ its permission requests with a tap.
   with their names, such as a tool and the parts of an archive, use "Get
   these files in a terminal" under a message that names several, or the
   terminal button in the viewer for one. chit checks them and shows a
-  command, `curl -fL '<link>' | tar xv`, that saves them in a new folder with
-  their SHA-256 sums in `SHA256SUMS` (check them with `sha256sum -c
-  SHA256SUMS` in that folder). The link works once, within an hour, and needs
-  no login, so keep it to yourself; the files are read when it's used, under
-  the viewer's rules, at most 50 of them and 200 MB in all. If the machine is
-  offline then, the link stays unused for later; if a file can't be read
-  partway, the folder gets a `FAILED.txt` saying which, and tar fails.
+  command for bash or zsh, `curl -fL '<link>' | age -d -i <(echo
+  AGE-SECRET-KEY-1…) | tar xv`, that saves them in a new folder with their
+  SHA-256 sums in `SHA256SUMS` (check them with `sha256sum -c SHA256SUMS` in
+  that folder). It needs [age](https://age-encryption.org) (`apt install
+  age`, `brew install age`, `nix shell nixpkgs#age`). They come end to end
+  encrypted: the web app makes a one-time age key and sends the hub only its
+  public half; when the link is used, the agent's machine packs the files and
+  encrypts them to it, and the hub only passes on what it can't read. The
+  secret half is only in the command, and is gone when you close the dialog.
+  This keeps the files from the hub, Cloudflare and their logs, not from a
+  hub someone has changed: the hub serves the web app, and can ask a machine
+  for any file the viewer can show. The link works once, within an hour;
+  the files are read under the viewer's rules, at most 50 of them and 200 MB
+  in all, and the machine must run chit 2.0.27 or later. If it's offline
+  when the link is used, the link stays unused for later; if it goes away
+  partway, the download stops short and tar says so.
 - **Search.** Ctrl+K (⌘K on a Mac), or the magnifier at the top of the
   sidebar, finds pages, agents, machines and boards as you type, and the
   messages and issues with your words; Enter or a tap opens one, and a
