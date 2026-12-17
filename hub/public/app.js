@@ -908,9 +908,10 @@ document.addEventListener("keydown", (e) => {
 // viewer, read from the agent's machine: Markdown rendered, text with line
 // numbers (at the line, if one is given), PDFs and images as themselves.
 
-const FILE_EXTS = "md|markdown|txt|text|log|pdf|png|jpe?g|gif|webp|svg|csv|tsv|json|jsonc|ya?ml|toml|ini|cfg|conf|xml|html?|css|m?[jt]sx?|cjs|go|mod|sum|nix|py|rs|c|h|cc|cpp|hpp|java|kt|rb|sh|bash|zsh|fish|sql|lean|tex|bib|el|lua|hs|ml|r|jl|swift|scala|php|pl|diff|patch|lock|rst|org|adoc";
-// A path with a known extension, optionally :line or :line:column.
-const FILE_RE = new RegExp(`^(?:file://)?(?:~|\\.{1,2})?/?(?:[\\w@.+\\-]+/)*[\\w@+\\-][\\w@.+\\-]*\\.(?:${FILE_EXTS})(?::\\d+(?::\\d+)?)?$`, "i");
+const FILE_EXTS = "md|markdown|txt|text|log|pdf|png|jpe?g|gif|webp|svg|csv|tsv|json|jsonc|ya?ml|toml|ini|cfg|conf|xml|html?|css|m?[jt]sx?|cjs|go|mod|sum|nix|py|rs|c|h|cc|cpp|hpp|java|kt|rb|sh|bash|zsh|fish|sql|lean|tex|bib|el|lua|hs|ml|r|jl|swift|scala|php|pl|diff|patch|lock|rst|org|adoc|zip|tar|gz|tgz|bz2|xz|zst|7z|whl|pyz|jar|bin|exe|dll|so|dylib|deb|rpm|apk|dmg|iso|img|wasm";
+// A path with a known extension, perhaps numbered as one part of several
+// (archive.zip.001), optionally :line or :line:column.
+const FILE_RE = new RegExp(`^(?:file://)?(?:~|\\.{1,2})?/?(?:[\\w@.+\\-]+/)*[\\w@+\\-][\\w@.+\\-]*\\.(?:${FILE_EXTS})(?:\\.\\d{1,4})?(?::\\d+(?::\\d+)?)?$`, "i");
 
 // fileAgent is the agent whose machine a message's files are on: the agent
 // of the conversation, or the agent that wrote it.
@@ -928,6 +929,7 @@ function splitLine(ref) {
 // fileLinks makes the files a rendered message names open in the viewer.
 function fileLinks(box, agentId) {
   if (!agentId) return box;
+  const named = []; // [element, path], to put in the message's order
   for (const a of box.querySelectorAll("a[href]")) {
     const href = a.getAttribute("href");
     if (/^(https?|mailto|tel|sms|xmpp|matrix|callto|cid|ftp):/i.test(href) || href.startsWith("#")) continue;
@@ -937,6 +939,7 @@ function fileLinks(box, agentId) {
     } catch {}
     a.classList.add("file-link");
     a.removeAttribute("target");
+    named.push([a, splitLine(ref.replace(/^file:\/\//, "")).path]);
     a.addEventListener("click", (e) => {
       e.preventDefault();
       openFile(agentId, splitLine(ref.replace(/^file:\/\//, "")));
@@ -950,11 +953,44 @@ function fileLinks(box, agentId) {
     c.setAttribute("role", "link");
     c.setAttribute("tabindex", "0");
     c.title = "Open this file";
+    named.push([c, splitLine(text.replace(/^file:\/\//, "")).path]);
     const open = () => openFile(agentId, splitLine(text.replace(/^file:\/\//, "")));
     c.addEventListener("click", open);
     c.addEventListener("keydown", (e) => e.key === "Enter" && open());
   }
+  // Several files: they can go to a terminal together.
+  named.sort(([x], [y]) => (x.compareDocumentPosition(y) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+  const paths = new Set(named.map(([, p]) => p));
+  if (paths.size >= 2) {
+    box.append(el("div", { class: "files-to-terminal" },
+      el("button", { type: "button", class: "link", onclick: () => terminalDialog(agentId, [...paths]) }, icon("terminal"), `Get these ${paths.size} files in a terminal`)));
+  }
   return box;
+}
+
+// terminalDialog makes a link that fetches files an agent named into a
+// terminal, as a tar, and shows the command: the link works once, within an
+// hour, and needs no login, so it's for you alone.
+async function terminalDialog(agentId, paths) {
+  const title = paths.length === 1 ? "Get the file in a terminal" : "Get files in a terminal";
+  const status = el("p", { class: "sub" }, `Checking ${paths.length === 1 ? "the file" : `the ${paths.length} files`} on the agent's machine…`);
+  dialog(el("h2", {}, title), status, el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close")));
+  let r;
+  try {
+    r = await api("POST", `/api/agents/${agentId}/file-link`, { paths });
+  } catch (e) {
+    status.className = "error-text";
+    status.textContent = e.message;
+    return;
+  }
+  const one = r.files.length === 1;
+  dialog(
+    el("h2", {}, title),
+    el("p", {}, `Run this in a terminal, on any machine: it saves ${one ? "the file" : `the ${r.files.length} files`} (${sizeText(r.total)}) in a folder, ${r.folder}, with ${one ? "its SHA-256 sum" : "their SHA-256 sums"} in SHA256SUMS.`),
+    el("pre", { class: "terminal-cmd" }, r.command),
+    el("ul", { class: "terminal-files" }, r.files.map((f) => el("li", {}, el("code", {}, f.name), ` · ${sizeText(f.size)}`))),
+    el("p", { class: "help" }, `The link works once, until ${clock(r.expires_at)}, and needs no login: anyone who has it can fetch ${one ? "this file" : "these files"}, so keep it to yourself. ${one ? "It's" : "They're"} read when the link is used, not now. To check ${one ? "it" : "them"}: `, el("code", {}, `cd ${r.folder} && sha256sum -c SHA256SUMS`)),
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close"), copyButton("Copy the command", r.command)));
 }
 
 const fileURL = (agentId, path, download) =>
@@ -1002,7 +1038,9 @@ async function openFile(agentId, { path, line }) {
   viewerBlob = null;
   const sub = `${real} · ${sizeText(blob.size)}`;
   const openTab = el("a", { class: "button icon", href: fileURL(agentId, real), target: "_blank", rel: "noopener", title: "Open in a new tab", "aria-label": "Open in a new tab" }, icon("external"));
-  const save = el("a", { class: "button icon", href: fileURL(agentId, real, true), title: "Download", "aria-label": "Download" }, icon("download"));
+  const save = el("span", { class: "actions-group" },
+    el("button", { type: "button", class: "icon", title: "Get it in a terminal", "aria-label": "Get it in a terminal", onclick: () => terminalDialog(agentId, [real]) }, icon("terminal")),
+    el("a", { class: "button icon", href: fileURL(agentId, real, true), title: "Download", "aria-label": "Download" }, icon("download")));
   const dir = real.slice(0, real.lastIndexOf("/") + 1);
   // A link or image in a Markdown file, relative to it.
   const near = (href) => {

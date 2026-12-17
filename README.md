@@ -168,6 +168,17 @@ its permission requests with a tap.
   Beside the conversation, the viewer (pages too) is as wide as you make it:
   drag its edge, or focus the edge and use the arrow keys; double-click it
   for the default width. The browser remembers it.
+- **Files in a terminal.** To get files an agent names onto another machine
+  with their names, such as a tool and the parts of an archive, use "Get
+  these files in a terminal" under a message that names several, or the
+  terminal button in the viewer for one. chit checks them and shows a
+  command, `curl -fL '<link>' | tar xv`, that saves them in a new folder with
+  their SHA-256 sums in `SHA256SUMS` (check them with `sha256sum -c
+  SHA256SUMS` in that folder). The link works once, within an hour, and needs
+  no login, so keep it to yourself; the files are read when it's used, under
+  the viewer's rules, at most 50 of them and 200 MB in all. If the machine is
+  offline then, the link stays unused for later; if a file can't be read
+  partway, the folder gets a `FAILED.txt` saying which, and tar fails.
 - **Search.** Ctrl+K (⌘K on a Mac), or the magnifier at the top of the
   sidebar, finds pages, agents, machines and boards as you type, and the
   messages and issues with your words; Enter or a tap opens one, and a

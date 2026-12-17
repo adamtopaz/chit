@@ -157,6 +157,17 @@ CREATE TABLE IF NOT EXISTS schedules (
 -- The human's devices that take push notifications, and which kinds.
 -- What the human did on an agent's HTML pages, as the pages sent it
 -- (chit.send): recorded, and with wake, delivered to the agent as an event.
+-- Links for the human to fetch files agents named into a terminal, as one
+-- tar: single-use, and short-lived. files is JSON: [{path, name, size}].
+CREATE TABLE IF NOT EXISTS file_links (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  files TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
 -- Urgent messages from other agents steered into an agent's turns, for its
 -- hourly limit.
 CREATE TABLE IF NOT EXISTS urgent_steers (agent_id TEXT NOT NULL, at INTEGER NOT NULL);
@@ -449,6 +460,64 @@ const MAX_ATTACHMENT = 25 << 20;
 const MAX_ATTACHMENTS = 10;
 const ATTACH_CHUNK = 384 << 10;
 const MAX_FILE = 20 << 20; // the largest file an agent names that the web app reads
+
+// File links: at most this many files, this much in all, used within this.
+const FILE_LINK_FILES = 50;
+const FILE_LINK_TOTAL = 200 << 20;
+const FILE_LINK_TTL = 3600_000;
+
+// tarName makes a file's name safe in a tar, and unique among taken: no
+// slashes or control characters, at most 100 bytes, keeping its extension.
+function tarName(name: string, taken: Set<string>): string {
+  let n = name.replace(/[\x00-\x1f\x7f/\\]/g, "_").replace(/^\.+/, "_") || "file";
+  const fit = (s: string) => {
+    const enc = new TextEncoder();
+    while (enc.encode(s).length > 100) {
+      const dot = s.lastIndexOf(".");
+      s = dot > 0 && s.length - dot <= 12 ? s.slice(0, dot - 1) + s.slice(dot) : s.slice(0, -1);
+    }
+    return s;
+  };
+  n = fit(n);
+  let out = n;
+  for (let k = 2; taken.has(out); k++) {
+    const dot = n.lastIndexOf(".");
+    out = fit(dot > 0 ? `${n.slice(0, dot)}-${k}${n.slice(dot)}` : `${n}-${k}`);
+  }
+  taken.add(out);
+  return out;
+}
+
+// tarFolder is the folder a file link's tar puts its files in.
+function tarFolder(agent: string, id: string): string {
+  return `chit-${agent.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 40)}-${id.slice(0, 8)}`;
+}
+
+// tarHeader is a ustar header for a regular file (0644): the folder goes in
+// its prefix, the name in its name.
+function tarHeader(path: string, size: number, mtime: number): Uint8Array {
+  const h = new Uint8Array(512);
+  const enc = new TextEncoder();
+  const put = (s: string, at: number, len: number) => h.set(enc.encode(s).subarray(0, len), at);
+  const oct = (n: number, len: number) => n.toString(8).padStart(len - 1, "0") + "\0";
+  const slash = path.indexOf("/");
+  put(path.slice(slash + 1), 0, 100);
+  put(oct(0o644, 8), 100, 8);
+  put(oct(0, 8), 108, 8);
+  put(oct(0, 8), 116, 8);
+  put(oct(size, 12), 124, 12);
+  put(oct(mtime, 12), 136, 12);
+  put("        ", 148, 8);
+  put("0", 156, 1);
+  put("ustar\0", 257, 6);
+  put("00", 263, 2);
+  put("chit", 265, 32);
+  put("chit", 297, 32);
+  put(path.slice(0, slash), 345, 155);
+  const sum = h.reduce((s, b) => s + b, 0);
+  put(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8);
+  return h;
+}
 
 // How much of a webhook request's payload its message shows: to an agent,
 // which gets the whole of a longer one as a file; and on a board.
@@ -1538,6 +1607,7 @@ export class Hub extends DurableObject<Env> {
     if (url.pathname.startsWith("/hook/")) return this.hook(req, url);
     // A page link's signature is its authority.
     if (url.pathname.startsWith("/page/") && ["GET", "POST", "OPTIONS"].includes(req.method)) return this.pageByLink(url, req);
+    if (url.pathname.startsWith("/get/") && req.method === "GET") return this.filesByLink(url);
     const path = url.pathname;
     const method = req.method;
 
@@ -2151,6 +2221,13 @@ export class Hub extends DurableObject<Env> {
       } catch {}
       return this.pageFile(a, name, url.searchParams.get("download") === "1");
     }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/file-link$/)) && method === "POST") {
+      // A single-use link that fetches files the agent named, as one tar, for
+      // the human's terminal.
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      return json(await this.newFileLink(a, (await input()).paths, url));
+    }
     if ((m = path.match(/^\/api\/agents\/([^/]+)\/file$/)) && method === "GET") {
       // A file the agent's message names, read from its machine.
       const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
@@ -2316,6 +2393,129 @@ export class Hub extends DurableObject<Env> {
   // inside the folders it allows and holds no credentials. Text comes as
   // text/plain whatever it is, so nothing in it runs; PDFs and images as
   // themselves; anything else downloads.
+  // newFileLink makes a link that fetches files an agent named into the
+  // human's terminal: checked on its machine now (inside the folders it
+  // allows, no credentials, 20 MB each), read again when the link is used,
+  // once, within an hour.
+  private async newFileLink(a: AgentRow, pathsIn: unknown, url: URL) {
+    if (!Array.isArray(pathsIn) || !pathsIn.length) throw new HttpError(400, "name the files");
+    const paths = [...new Set(pathsIn.map((p) => str(p, "path", 4096)))];
+    if (paths.length > FILE_LINK_FILES) throw new HttpError(400, `at most ${FILE_LINK_FILES} files to a link`);
+    if (!this.machineOnline(a.machine_id)) throw new HttpError(409, "the agent's machine is offline");
+    const files: { path: string; name: string; size: number }[] = [];
+    const taken = new Set<string>(["SHA256SUMS", "FAILED.txt"]); // chit's own
+    for (const p of paths) {
+      let r: { size: number; path: string };
+      try {
+        r = (await this.rpc(a.machine_id, "read_file", { agent: a.id, path: p, offset: 0, length: 1 }, 30000)) as typeof r;
+      } catch (e) {
+        throw new HttpError(400, `${p}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (files.some((f) => f.path === r.path)) continue;
+      files.push({ path: r.path, name: tarName(r.path.split("/").pop() || "file", taken), size: r.size });
+    }
+    const total = files.reduce((s, f) => s + f.size, 0);
+    if (total > FILE_LINK_TOTAL) throw new HttpError(400, `the files come to ${sizeText(total)}, more than the ${sizeText(FILE_LINK_TOTAL)} a link takes`);
+    const id = crypto.randomUUID().slice(0, 8) + crypto.randomUUID().slice(0, 4);
+    const token = randomToken("");
+    const now = Date.now();
+    this.sql.exec(`DELETE FROM file_links WHERE expires_at < ?`, now - 86400_000);
+    this.sql.exec(
+      `INSERT INTO file_links (id, token_hash, agent_id, files, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      id, await sha256(token), a.id, JSON.stringify(files), now, now + FILE_LINK_TTL,
+    );
+    const base = this.env.HOOKS_HOST ? `https://${this.env.HOOKS_HOST}` : url.origin;
+    const folder = tarFolder(a.name, id);
+    const link = `${base}/get/${id}/${token}`;
+    return { url: link, folder, files, total, expires_at: now + FILE_LINK_TTL, command: `curl -fL '${link}' | tar xv` };
+  }
+
+  // filesByLink answers a file link: once, within its hour, with a tar of
+  // its files, read from the agent's machine one at a time, in a folder,
+  // with their SHA-256 sums in SHA256SUMS.
+  private async filesByLink(url: URL): Promise<Response> {
+    const m = url.pathname.match(/^\/get\/([A-Za-z0-9-]{1,40})\/([A-Za-z0-9_-]{20,100})$/);
+    const gone = (why: string, status = 410) => new Response(`chit: ${why}\n`, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+    if (!m) return gone("no such link", 404);
+    const l = this.row(`SELECT * FROM file_links WHERE id = ?`, m[1]);
+    if (!l || !timingSafeEqual(await sha256(m[2]), l.token_hash as string)) return gone("no such link", 404);
+    if (l.used_at) return gone("this link was used already; make another in chit");
+    if ((l.expires_at as number) < Date.now()) return gone("this link has expired; make another in chit");
+    const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, l.agent_id as string);
+    if (!a) return gone("its agent is gone");
+    if (!this.machineOnline(a.machine_id)) return gone("the agent's machine is offline; try again when it's back (the link still works)", 503);
+    // Used, from now: whatever becomes of this download. (Only one request
+    // gets to mark it.)
+    if (!this.sql.exec(`UPDATE file_links SET used_at = ? WHERE id = ? AND used_at IS NULL`, Date.now(), l.id).rowsWritten) {
+      return gone("this link was used already; make another in chit");
+    }
+    const files = JSON.parse(l.files as string) as { path: string; name: string; size: number }[];
+    const folder = tarFolder(a.name, l.id as string);
+    const mtime = Math.floor(Date.now() / 1000);
+    const sums: string[] = [];
+    let i = 0;
+    const pad = (n: number) => new Uint8Array((512 - (n % 512)) % 512);
+    const entry = (c: ReadableStreamDefaultController<Uint8Array>, name: string, data: Uint8Array) => {
+      c.enqueue(tarHeader(`${folder}/${name}`, data.length, mtime));
+      c.enqueue(data);
+      c.enqueue(pad(data.length));
+    };
+    const body = new ReadableStream<Uint8Array>({
+      pull: async (c) => {
+        if (i < files.length) {
+          const f = files[i++];
+          let data: Uint8Array;
+          try {
+            data = await this.readWhole(a, f.path);
+          } catch (e) {
+            // Say why in the folder, then cut the archive off inside this
+            // file: tar fails ("Unexpected EOF"), so the terminal shows it.
+            const why = e instanceof Error ? e.message : String(e);
+            entry(c, "FAILED.txt", new TextEncoder().encode(`chit couldn't read ${f.name} (${why}), so the download stopped there: the files before it are whole. Make another link in chit to try again.\n`));
+            c.enqueue(tarHeader(`${folder}/${f.name}`, Math.max(f.size, 1), mtime));
+            c.close();
+            return;
+          }
+          const sum = [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map((b) => b.toString(16).padStart(2, "0")).join("");
+          sums.push(`${sum}  ${f.name}\n`);
+          entry(c, f.name, data);
+          return;
+        }
+        entry(c, "SHA256SUMS", new TextEncoder().encode(sums.join("")));
+        c.enqueue(new Uint8Array(1024));
+        c.close();
+      },
+    });
+    return new Response(body, {
+      headers: {
+        "Content-Type": "application/x-tar",
+        "Content-Disposition": `attachment; filename="${folder}.tar"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  // readWhole reads a file an agent named from its machine, whole.
+  private async readWhole(a: AgentRow, path: string): Promise<Uint8Array> {
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    for (;;) {
+      const r = (await this.rpc(a.machine_id, "read_file", { agent: a.id, path, offset: got, length: ATTACH_CHUNK }, 30000)) as { data: string; size: number };
+      const b = b64Bytes(r.data);
+      parts.push(b);
+      got += b.length;
+      if (!b.length || got >= r.size || got > MAX_FILE) break;
+    }
+    const out = new Uint8Array(got);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+
   private async agentFile(a: AgentRow, path: string, download: boolean): Promise<Response> {
     const parts: Uint8Array[] = [];
     let got = 0;
@@ -2937,6 +3137,7 @@ export class Hub extends DurableObject<Env> {
     this.sql.exec(`DELETE FROM attachments WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM webhook_payloads WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM urgent_steers WHERE agent_id = ?`, a.id);
+    this.sql.exec(`DELETE FROM file_links WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM page_events WHERE agent_id = ?`, a.id);
     for (const w of this.rows(`SELECT id FROM webhooks WHERE target = ?`, `agent:${a.id}`)) {
       this.sql.exec(`DELETE FROM webhooks WHERE id = ?`, w.id);
