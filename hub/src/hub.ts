@@ -2367,11 +2367,25 @@ export class Hub extends DurableObject<Env> {
       const m = this.row<{ name: string }>(`SELECT name FROM machines WHERE id = ?`, a.machine_id);
       throw new HttpError(409, `${m?.name ?? "The agent's machine"} runs chit ${v || "of an older version"}; getting files in a terminal needs ${FILE_LINK_HOST} or later there`);
     }
+    // Each on its own first: what can't be sent (a word in code that isn't
+    // a file, say) is left out, saying why, and the rest still go.
+    const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    const checked = await Promise.all(
+      paths.map((p) =>
+        this.rpc(a.machine_id, "check_files", { agent: a.id, paths: [p] }, 30000).then(
+          () => ({ path: p, error: "" }),
+          (e) => ({ path: p, error: why(e) }),
+        ),
+      ),
+    );
+    const skipped = checked.filter((c) => c.error);
+    const ok = checked.filter((c) => !c.error).map((c) => c.path);
+    if (!ok.length) throw new HttpError(400, skipped.map((c) => c.error).join("; "));
     let r: { files: { path: string; name: string; size: number }[]; total: number };
     try {
-      r = (await this.rpc(a.machine_id, "check_files", { agent: a.id, paths }, 30000)) as typeof r;
+      r = (await this.rpc(a.machine_id, "check_files", { agent: a.id, paths: ok }, 30000)) as typeof r;
     } catch (e) {
-      throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      throw new HttpError(400, why(e));
     }
     const id = crypto.randomUUID().slice(0, 8) + crypto.randomUUID().slice(0, 4);
     const token = randomToken("");
@@ -2386,6 +2400,7 @@ export class Hub extends DurableObject<Env> {
       url: `${base}/get/${id}/${token}`,
       folder: tarFolder(a.name, id),
       files: r.files.map((f) => ({ name: f.name, size: f.size })),
+      skipped,
       total: r.total,
       expires_at: now + FILE_LINK_TTL,
     };

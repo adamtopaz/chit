@@ -908,7 +908,8 @@ document.addEventListener("keydown", (e) => {
 // viewer, read from the agent's machine: Markdown rendered, text with line
 // numbers (at the line, if one is given), PDFs and images as themselves.
 
-const FILE_EXTS = "md|markdown|txt|text|log|pdf|png|jpe?g|gif|webp|svg|csv|tsv|json|jsonc|ya?ml|toml|ini|cfg|conf|xml|html?|css|m?[jt]sx?|cjs|go|mod|sum|nix|py|rs|c|h|cc|cpp|hpp|java|kt|rb|sh|bash|zsh|fish|sql|lean|tex|bib|el|lua|hs|ml|r|jl|swift|scala|php|pl|diff|patch|lock|rst|org|adoc|zip|tar|gz|tgz|bz2|xz|zst|7z|whl|pyz|jar|bin|exe|dll|so|dylib|deb|rpm|apk|dmg|iso|img|wasm";
+// (Not .org: in code, example.org is a hostname far more often than a file.)
+const FILE_EXTS = "md|markdown|txt|text|log|pdf|png|jpe?g|gif|webp|svg|csv|tsv|json|jsonc|ya?ml|toml|ini|cfg|conf|xml|html?|css|m?[jt]sx?|cjs|go|mod|sum|nix|py|rs|c|h|cc|cpp|hpp|java|kt|rb|sh|bash|zsh|fish|sql|lean|tex|bib|el|lua|hs|ml|r|jl|swift|scala|php|pl|diff|patch|lock|rst|adoc|zip|tar|gz|tgz|bz2|xz|zst|7z|whl|pyz|jar|bin|exe|dll|so|dylib|deb|rpm|apk|dmg|iso|img|wasm";
 // A path with a known extension, perhaps numbered as one part of several
 // (archive.zip.001), optionally :line or :line:column.
 const FILE_RE = new RegExp(`^(?:file://)?(?:~|\\.{1,2})?/?(?:[\\w@.+\\-]+/)*[\\w@+\\-][\\w@.+\\-]*\\.(?:${FILE_EXTS})(?:\\.\\d{1,4})?(?::\\d+(?::\\d+)?)?$`, "i");
@@ -1040,6 +1041,11 @@ async function terminalDialog(agentId, paths) {
     el("p", {}, `Run this in a terminal (bash or zsh, with age): it saves ${one ? "the file" : `the ${r.files.length} files`} (${sizeText(r.total)}) in a folder, ${r.folder}, with ${one ? "its SHA-256 sum" : "their SHA-256 sums"} in SHA256SUMS.`),
     el("pre", { class: "terminal-cmd" }, command),
     el("ul", { class: "terminal-files" }, r.files.map((f) => el("li", {}, el("code", {}, f.name), ` · ${sizeText(f.size)}`))),
+    r.skipped?.length
+      ? el("div", { class: "terminal-skipped" },
+          el("p", { class: "help" }, `Left out, as chit can't send ${r.skipped.length === 1 ? "it" : "them"}:`),
+          el("ul", { class: "terminal-files" }, r.skipped.map((x) => el("li", {}, el("code", {}, x.path), ` · ${x.error}`))))
+      : null,
     el("p", { class: "help" }, `End to end encrypted: ${machine} encrypts ${one ? "it" : "them"} to a key this page made, and the hub only passes on what it can't read. The key's secret half is only in this command, and goes when you close this. The link works once, until ${clock(r.expires_at)}. To check ${one ? "it" : "them"}: `, el("code", {}, `cd ${r.folder} && sha256sum -c SHA256SUMS`)),
     el("p", { class: "help" }, "No age? It's in most package managers: apt install age, brew install age, nix shell nixpkgs#age."),
     el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close"), copyButton("Copy the command", command)));
