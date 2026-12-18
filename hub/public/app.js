@@ -12,6 +12,7 @@ const S = {
   boards: [],
   agentDms: [],
   earlier: new Map(), // conv -> whether it has messages before those loaded
+  stale: new Set(), // convs loaded before a reconnection: they catch up when shown
   approvals: new Map(),
   openIssues: 0,
   hub: { version: "", protocol: 1 }, // the hub's release, which machines are compared with
@@ -426,11 +427,11 @@ async function load() {
     history.replaceState(null, "", "/");
   }
   // After a reconnection, conversations loaded before it may lack what came
-  // meanwhile: forget them, so each loads afresh when it's next opened. The
-  // one on screen reloads now.
-  for (const conv of [...S.messages.keys()]) if (conv !== convOf(S.view)) S.messages.delete(conv);
+  // meanwhile: each catches up when it's next shown, keeping the history
+  // already loaded. The one on screen catches up now.
+  for (const conv of S.messages.keys()) S.stale.add(conv);
   render();
-  if (convOf(S.view)) loadMessages(convOf(S.view));
+  if (convOf(S.view)) catchUp(convOf(S.view));
 }
 
 function connect() {
@@ -471,7 +472,7 @@ function apply(ev) {
         if (convOf(S.view) === m.conv) renderMessages(true);
         return;
       }
-      if (list) list.push(m);
+      if (list) mergeMessages(m.conv, [m]);
       // The hub has a message sent from here: it's no longer "sending".
       if (m.sender === "human" && sending.has(m.conv)) {
         const s = sending.get(m.conv);
@@ -564,16 +565,61 @@ function notify(text) {
   }
 }
 
+// A page of history is this many messages, with the tool activity between
+// them.
+const PAGE = 50;
+
+// mergeMessages puts messages into a conversation's list: in order, each
+// once, the latest copy of each. The list is replaced, not changed.
+function mergeMessages(conv, more) {
+  const list = S.messages.get(conv) ?? [];
+  if (more.length === 1 && (!list.length || list[list.length - 1].id < more[0].id)) {
+    S.messages.set(conv, [...list, more[0]]);
+    return;
+  }
+  const byId = new Map(list.map((m) => [m.id, m]));
+  for (const m of more) byId.set(m.id, m);
+  S.messages.set(conv, [...byId.values()].sort((a, b) => a.id - b.id));
+}
+
+// loadMessages loads a conversation's latest page, keeping what came while
+// it loaded.
 async function loadMessages(conv) {
+  S.stale.delete(conv);
   try {
-    const list = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}`);
-    S.messages.set(conv, list);
-    S.earlier.set(conv, list.length >= 100);
+    const r = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&paged=1&n=${PAGE}`);
+    const last = r.messages.length ? r.messages[r.messages.length - 1].id : 0;
+    const meanwhile = (S.messages.get(conv) ?? []).filter((m) => m.id > last);
+    S.messages.set(conv, r.messages);
+    mergeMessages(conv, meanwhile);
+    S.earlier.set(conv, r.earlier);
   } catch (err) {
-    S.messages.set(conv, []);
+    if (!S.messages.has(conv)) S.messages.set(conv, []);
     console.error(err);
   }
   if (convOf(S.view) === conv) renderMessages(false);
+}
+
+// catchUp adds to a conversation loaded before a reconnection what came
+// since; after a long time away (too much to add), it loads afresh.
+async function catchUp(conv) {
+  const list = S.messages.get(conv);
+  if (!list) return loadMessages(conv);
+  S.stale.delete(conv);
+  const last = list.length ? list[list.length - 1].id : 0;
+  try {
+    const newer = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&after=${last}&limit=1000`);
+    if (newer.length >= 1000) {
+      S.messages.delete(conv);
+      return loadMessages(conv);
+    }
+    if (newer.length) mergeMessages(conv, newer);
+  } catch (err) {
+    S.stale.add(conv);
+    console.error(err);
+    return;
+  }
+  if (convOf(S.view) === conv) renderMessages(true);
 }
 
 function go(view) {
@@ -586,6 +632,7 @@ function go(view) {
   if (conv) {
     S.unread.delete(conv);
     if (!S.messages.has(conv)) loadMessages(conv);
+    else if (S.stale.has(conv)) catchUp(conv);
   }
   document.querySelector(".layout")?.classList.remove("nav-open");
   render();
@@ -882,7 +929,7 @@ async function openMessage(conv, id) {
   if (list.length && list[0].id > id) {
     try {
       const older = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&after=${id - 1}&before=${list[0].id}`);
-      S.messages.set(conv, [...older, ...list]);
+      mergeMessages(conv, older);
       S.earlier.set(conv, true);
     } catch (err) {
       console.error(err);
@@ -1793,7 +1840,7 @@ function renderConversation(main) {
   const composer = v.type === "dm" ? null : composerFor(conv);
   // The agent-to-agent view has no composer; replaceChildren would show a
   // null as the text "null", so leave it out.
-  main.replaceChildren(...[header, el("section", { class: "messages", id: "messages" }), composer].filter(Boolean));
+  main.replaceChildren(...[header, el("section", { class: "messages", id: "messages", onscroll: (e) => e.currentTarget.scrollTop < 600 && S.earlier.get(conv) && loadEarlier(conv) }), composer].filter(Boolean));
   renderMessages(false);
 }
 
@@ -2127,8 +2174,7 @@ function composerFor(conv) {
         try {
           const m = await api("POST", "/api/messages", { conv, body, reply_to: replying, steer, attachments: atts.map((d) => d.id) });
           done();
-          const list = S.messages.get(conv);
-          if (list && !list.some((x) => x.id === m.id)) list.push(m);
+          if (S.messages.has(conv)) mergeMessages(conv, [m]);
           if (replying) {
             S.replyTo = null;
             rebuildComposer();
@@ -3107,26 +3153,40 @@ function renderMessages(keepScroll) {
   }
   if (working) kids.push(working);
   if (!kids.length && !aps.length) kids.push(el("div", { class: "empty" }, emptyConversation()));
-  if (S.earlier.get(conv) && list.length) kids.unshift(el("button", { type: "button", class: "earlier", onclick: (e) => loadEarlier(conv, e.currentTarget) }, "Show earlier messages"));
+  if (S.earlier.get(conv) && list.length) {
+    const busy = loadingEarlier.has(conv);
+    kids.unshift(el("button", { type: "button", class: "earlier", disabled: busy, onclick: () => loadEarlier(conv) }, busy ? "Loading earlier messages…" : "Show earlier messages"));
+  }
   thread.replaceChildren(...kids);
   scroll();
+  // Near the top (or too little to scroll), with more before: load it.
+  if (S.earlier.get(conv) && list.length && box.scrollTop < 600 && !loadingEarlier.has(conv)) loadEarlier(conv);
 }
 
-// loadEarlier loads the 100 messages before those shown, keeping what's on
-// screen where it is.
-async function loadEarlier(conv, button) {
+// loadEarlier loads the page before those shown (as you scroll up to them,
+// or press the button), keeping what's on screen where it is.
+const loadingEarlier = new Set();
+async function loadEarlier(conv) {
   const list = S.messages.get(conv);
-  if (!list?.length) return;
-  button.disabled = true;
-  button.textContent = "Loading…";
+  if (!list?.length || loadingEarlier.has(conv)) return;
+  loadingEarlier.add(conv);
+  const button = document.querySelector("#messages .earlier");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Loading earlier messages…";
+  }
   try {
-    const older = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&before=${list[0].id}&limit=100`);
-    S.messages.set(conv, [...older, ...S.messages.get(conv)]);
-    S.earlier.set(conv, older.length >= 100);
+    const r = await api("GET", `/api/messages?conv=${encodeURIComponent(conv)}&paged=1&n=${PAGE}&before=${list[0].id}`);
+    mergeMessages(conv, r.messages);
+    S.earlier.set(conv, r.earlier);
   } catch (err) {
-    button.disabled = false;
-    button.textContent = "Couldn't load them: try again";
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Couldn't load them: try again";
+    }
     return;
+  } finally {
+    loadingEarlier.delete(conv);
   }
   if (convOf(S.view) !== conv) return;
   const box = document.getElementById("messages");

@@ -192,7 +192,10 @@ its permission requests with a tap.
   sidebar, finds pages, agents, machines and boards as you type, and the
   messages and issues with your words; Enter or a tap opens one, and a
   message opens in its conversation, scrolled to it. A conversation shows its
-  latest 100 messages, and "Show earlier messages" loads more.
+  latest 50 messages, with the tool activity between them, and loads 50
+  more each time you scroll up near the top (or press "Show earlier
+  messages"). After the web app loses its connection, it adds what came
+  meanwhile and keeps the history it had loaded.
 - **Push notifications.** On the Notifications page, turn notifications on
   for each device you use: your computer's browser, or your phone (on an
   iPhone or iPad, from chit added to the Home Screen: in Safari, Share, then

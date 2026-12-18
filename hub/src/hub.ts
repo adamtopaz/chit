@@ -1723,8 +1723,30 @@ export class Hub extends DurableObject<Env> {
       const conv = this.convFromUi(url.searchParams.get("conv") ?? "");
       const before = Number(url.searchParams.get("before") || Number.MAX_SAFE_INTEGER);
       const after = url.searchParams.get("after");
+      if (!after && url.searchParams.get("paged")) {
+        // A page of history: the latest n messages before `before`, with the
+        // tool activity between them (at most 2000 rows), so a long run of
+        // activity can't crowd out what was said. earlier: whether there's
+        // more before it.
+        const n = Math.min(Math.max(Number(url.searchParams.get("n") || 50), 1), 200);
+        const from = this.row<{ id: number }>(
+          `SELECT id FROM messages WHERE conv = ? AND id < ? AND kind != 'activity' ORDER BY id DESC LIMIT 1 OFFSET ?`,
+          conv,
+          before,
+          n - 1,
+        )?.id ?? 0;
+        const rows = this.rows<MessageRow>(
+          `SELECT * FROM (SELECT * FROM messages WHERE conv = ? AND id >= ? AND id < ? ORDER BY id DESC LIMIT 2000) ORDER BY id`,
+          conv,
+          from,
+          before,
+        );
+        const earlier = !!this.row(`SELECT 1 FROM messages WHERE conv = ? AND id < ? LIMIT 1`, conv, rows[0]?.id ?? before);
+        return json({ messages: rows.map((r) => this.messageView(r)), earlier });
+      }
       // With after: the messages from there on, oldest first, such as those
-      // between a search's result and what's loaded. Otherwise the latest.
+      // between a search's result and what's loaded, or those that came while
+      // the web app was away. Otherwise the latest.
       const rows = after
         ? this.rows<MessageRow>(
             `SELECT * FROM messages WHERE conv = ? AND id > ? AND id < ? ORDER BY id LIMIT ?`,
