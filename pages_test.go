@@ -2,17 +2,19 @@ package main
 
 import (
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPages(t *testing.T) {
 	work := t.TempDir()
 	outside := t.TempDir()
 	dir := pagesFolder(work)
-	if p, _ := listPages(dir); len(p) != 0 {
+	if p, _, _ := listPages(dir); len(p) != 0 {
 		t.Errorf("pages of an agent with no folder = %v", p)
 	}
 	os.MkdirAll(filepath.Join(dir, "img"), 0o700)
@@ -23,7 +25,7 @@ func TestPages(t *testing.T) {
 	os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("no"), 0o600)
 	os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(dir, "escape.txt"))
 
-	pages, err := listPages(dir)
+	pages, _, err := listPages(dir)
 	var names []string
 	for _, p := range pages {
 		names = append(names, p.Name)
@@ -59,5 +61,35 @@ func TestPages(t *testing.T) {
 	}
 	if dir != filepath.Join(work, ".chit") {
 		t.Errorf("pages folder = %s", dir)
+	}
+}
+
+func TestManyPages(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	for i := 1; i <= 236; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("%03d.md", i))
+		os.WriteFile(p, []byte("x"), 0o600)
+		os.Chtimes(p, old, old)
+	}
+	os.WriteFile(filepath.Join(dir, "201.md"), []byte("new"), 0o600) // just written
+	pages, more, err := listPages(dir)
+	if err != nil || len(pages) != maxPages || more != 36 {
+		t.Fatalf("%d pages, %d more, %v", len(pages), more, err)
+	}
+	has := false
+	for i, p := range pages {
+		if p.Name == "201.md" {
+			has = true
+		}
+		if i > 0 && pages[i-1].Name >= p.Name {
+			t.Errorf("not by name: %s before %s", pages[i-1].Name, p.Name)
+		}
+	}
+	if !has {
+		t.Error("the page just written isn't listed")
+	}
+	if _, err := readPage(dir, "236.md", 0, 0); err != nil {
+		t.Errorf("a page beyond the list can't be read: %v", err)
 	}
 }

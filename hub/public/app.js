@@ -1285,7 +1285,9 @@ const pageURL = (agentId, name, download) =>
 
 function pageToShow(a, name) {
   const names = (a.pages ?? []).map((p) => p.name);
-  return names.includes(name) ? name : names.includes(a.page) ? a.page : names[0];
+  // The list has at most 200 (the newest): the page chosen may be beyond it.
+  const full = names.length >= 200;
+  return names.includes(name) || (full && name) ? name : names.includes(a.page) || (full && a.page) ? a.page : names[0];
 }
 
 // pagesChanged follows an agent's pages while they're open: the list, and
@@ -1294,6 +1296,7 @@ function pagesChanged(a) {
   if (!viewing || viewing.agentId !== a.id) return;
   if (!a.pages?.length) return closeViewer();
   const p = a.pages.find((x) => x.name === viewing.name);
+  if (!p && a.pages.length >= 200) return; // beyond the list: still there, as far as it knows
   if (!p || p.modified !== viewing.modified) openPages(a.id, p ? viewing.name : undefined);
   else document.querySelector("#viewer .page-menu")?.replaceWith(pageMenu(a, viewing.name));
 }
@@ -1305,9 +1308,13 @@ function pageMenu(a, current) {
       openPages(a.id, e.target.value);
       api("PATCH", `/api/agents/${a.id}`, { page: e.target.value }).catch(() => {});
     },
-  }, (a.pages ?? []).map((p) => el("option", { value: p.name, selected: p.name === current }, p.name)));
+  },
+    // One beyond the list (which has the newest 200) shows too, at the top.
+    current && !(a.pages ?? []).some((p) => p.name === current) ? el("option", { value: current, selected: true }, current) : null,
+    (a.pages ?? []).map((p) => el("option", { value: p.name, selected: p.name === current }, p.name)));
+  const n = (a.pages ?? []).length;
   return el("label", { class: "chip page-menu", title: "Show another page (it becomes the one shown first)" },
-    el("span", { class: "t" }, `${(a.pages ?? []).length} pages`), icon("down"), sel);
+    el("span", { class: "t" }, `${n}${n >= 200 ? "+" : ""} pages`), icon("down"), sel);
 }
 
 async function openPages(agentId, want) {

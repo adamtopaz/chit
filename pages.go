@@ -32,15 +32,20 @@ type Page struct {
 	Modified int64  `json:"modified"` // Unix ms
 }
 
-// listPages lists the pages in a pages folder: the files at its top, but for
-// hidden ones.
-func listPages(dir string) ([]Page, error) {
+// maxPages is how many pages the list has: the hub keeps it, and sends it
+// to the web app with the agent's other details.
+const maxPages = 200
+
+// listPages lists the pages in a folder (files at its top, not hidden ones),
+// by name: with more than maxPages, the newest of them, and how many more
+// there are, so a page just written is always among them.
+func listPages(dir string) ([]Page, int, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return []Page{}, nil
+		return []Page{}, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	pages := []Page{}
 	for _, e := range entries {
@@ -52,12 +57,15 @@ func listPages(dir string) ([]Page, error) {
 			continue
 		}
 		pages = append(pages, Page{Name: e.Name(), Size: info.Size(), Modified: info.ModTime().UnixMilli()})
-		if len(pages) == 200 {
-			break
-		}
+	}
+	more := 0
+	if len(pages) > maxPages {
+		sort.SliceStable(pages, func(i, j int) bool { return pages[i].Modified > pages[j].Modified })
+		more = len(pages) - maxPages
+		pages = pages[:maxPages]
 	}
 	sort.Slice(pages, func(i, j int) bool { return pages[i].Name < pages[j].Name })
-	return pages, nil
+	return pages, more, nil
 }
 
 // pageFile resolves a path within a pages folder (a page, or a file a page

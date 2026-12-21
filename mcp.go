@@ -374,6 +374,7 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			Dir   string
 			Page  string
 			Pages []struct{ Name string }
+			More  int
 		}
 		if err := c.call("POST", "page", map[string]any{"name": strings.TrimSpace(a.Name)}, &r); err != nil {
 			return "", err
@@ -391,6 +392,9 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		first := ""
 		if r.Page != "" {
 			first = fmt.Sprintf(" The human sees %s first.", r.Page)
+		}
+		if r.More > 0 {
+			first += fmt.Sprintf(" These are your newest %d pages; %d older ones aren't listed, but show_page takes any of them by name.", len(names), r.More)
 		}
 		return fmt.Sprintf("Your pages folder is %s. Your pages: %s.%s", r.Dir, strings.Join(names, ", "), first), nil
 	case "read_page_events":

@@ -586,6 +586,8 @@ func TestMCPShowPage(t *testing.T) {
 			w.Write([]byte(`{"error":"missing.md isn't in your pages folder, /w/.chit: write it there first (pages are the files at the folder's top)"}`))
 		case strings.Contains(string(b), `"report.md"`):
 			w.Write([]byte(`{"dir":"/w/.chit","pages":[{"name":"report.md"}],"page":"report.md"}`))
+		case len(seen) == 4:
+			w.Write([]byte(`{"dir":"/w/.chit","pages":[{"name":"a.md"},{"name":"b.md"}],"page":null,"more":34}`))
 		default:
 			w.Write([]byte(`{"dir":"/w/.chit","pages":[{"name":"chart.html"},{"name":"report.md"}],"page":"report.md"}`))
 		}
@@ -600,6 +602,10 @@ func TestMCPShowPage(t *testing.T) {
 	}
 	if s, err := c.tool("show_page", nil); err != nil || s != "Your pages folder is /w/.chit. Your pages: chart.html, report.md. The human sees report.md first." {
 		t.Errorf("no name = %q, %v", s, err)
+	}
+	// More than the list holds: it says so.
+	if s, err := c.tool("show_page", nil); err != nil || s != "Your pages folder is /w/.chit. Your pages: a.md, b.md. These are your newest 2 pages; 34 older ones aren't listed, but show_page takes any of them by name." {
+		t.Errorf("more = %q, %v", s, err)
 	}
 }
 

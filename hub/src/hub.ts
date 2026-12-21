@@ -3358,13 +3358,19 @@ export class Hub extends DurableObject<Env> {
       // the human sees first, which must be one of them.
       const n = String((await input()).name ?? "").trim();
       if (n.includes("/")) throw new HttpError(400, "give the page's file name, as it is at the top of your pages folder");
-      const r = (await this.rpc(me.machine_id, "list_pages", { agent: me.id }, 15000)) as { dir?: string; pages?: { name: string }[] } | { name: string }[];
-      // Hosts before 2.0.20 answer with the list alone.
+      const r = (await this.rpc(me.machine_id, "list_pages", { agent: me.id }, 15000)) as { dir?: string; pages?: { name: string }[]; more?: number } | { name: string }[];
+      // Hosts before 2.0.20 answer with the list alone. The list has at most
+      // 200 pages (from 2.0.28 the newest, and how many more there are;
+      // before, the first by name).
       const pages = Array.isArray(r) ? r : r.pages ?? [];
       const dir = (!Array.isArray(r) && r.dir) || `${me.dir.replace(/\/+$/, "")}/.chit`;
-      if (!n) return json({ dir, pages, page: pages.some((p) => p.name === me.page) ? me.page : null });
+      const full = pages.length >= 200;
+      const more = Array.isArray(r) ? 0 : r.more ?? 0;
+      if (!n) return json({ dir, pages, more, page: pages.some((p) => p.name === me.page) || (full && me.page) ? me.page : null });
       if (!pages.some((p) => p.name === n)) {
-        throw new HttpError(404, `${n} isn't in your pages folder, ${dir}: write it there first (pages are the files at the folder's top)`);
+        // Not listed: it may be beyond the list. Its machine says if it's there.
+        const there = await this.rpc(me.machine_id, "read_page", { agent: me.id, name: n, offset: 0, length: 1 }, 15000).then(() => true, () => false);
+        if (!there) throw new HttpError(404, `${n} isn't in your pages folder, ${dir}: write it there first (pages are the files at the folder's top)`);
       }
       this.sql.exec(`UPDATE agents SET page = ? WHERE id = ?`, n, me.id);
       this.broadcast({ type: "agent", agent: this.agentView(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, me.id)!) });

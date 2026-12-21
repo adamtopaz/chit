@@ -140,7 +140,8 @@ its permission requests with a tap.
   you see first (it must exist), or, without a name, tells the agent its
   pages folder's path and pages. The Pages button on an agent's conversation opens them in the
   viewer, with a menu of the others (picking one there makes it the one shown
-  first). They follow changes as the agent works. HTML pages may run scripts
+  first; with more than 200 pages, it lists the newest 200, and `show_page`
+  takes any of them by name). They follow changes as the agent works. HTML pages may run scripts
   and load outside libraries, in a sandbox that can't reach chit, your login
   or its API: they're served by a signed link (valid for six hours) on the
   webhooks hostname when the hub has one, another site from the web app's.

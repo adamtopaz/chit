@@ -633,12 +633,12 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 			return nil, err
 		}
 		if method == "list_pages" {
-			pages, err := listPages(dir)
+			pages, more, err := listPages(dir)
 			if err != nil {
 				return nil, err
 			}
 			go a.reportPages(false) // the hub keeps the list too
-			return map[string]any{"dir": dir, "pages": pages}, nil
+			return map[string]any{"dir": dir, "pages": pages, "more": more}, nil
 		}
 		return readPage(dir, f.Name, f.Offset, f.Length)
 	case "read_file":
@@ -1257,7 +1257,7 @@ func (a *agent) reportPages(force bool) {
 	if err != nil {
 		return
 	}
-	pages, err := listPages(dir)
+	pages, _, err := listPages(dir)
 	if err != nil {
 		return
 	}
