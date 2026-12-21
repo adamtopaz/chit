@@ -414,6 +414,7 @@ async function load() {
     usage: () => true,
     automations: () => true,
     notifications: () => true,
+    map: () => true,
     issue: () => true,
   };
   if (saved && exists[saved.type]?.(saved)) S.view = saved;
@@ -625,6 +626,8 @@ async function catchUp(conv) {
 function go(view) {
   // The notifications page loads afresh each time: devices change elsewhere.
   if (view.type === "notifications") S.push = S.pushMsg = null;
+  // So does the map, for who talked to whom.
+  if (view.type === "map" && S.view.type !== "map") MAP.loaded = false;
   S.view = view;
   S.replyTo = null;
   sessionStorage.setItem("chit-view", JSON.stringify(view));
@@ -675,7 +678,7 @@ function toggleSidebar() {
     g = null;
     const layout = document.querySelector(".layout");
     if (!PHONE.matches || !layout || e.touches.length !== 1 || !document.getElementById("modal").hidden) return;
-    if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+    if (e.target.closest("input, textarea, select, [contenteditable], .map-canvas")) return;
     const t = e.touches[0];
     g = { x: t.clientX, y: t.clientY, at: Date.now(), open: layout.classList.contains("nav-open"), target: e.target, dragging: false, decided: false, dx: 0 };
   }, { passive: true });
@@ -787,6 +790,7 @@ function searchDialog() {
     if (S.approvals.size) page("Waiting for approval", { type: "approvals" }, `${S.approvals.size} waiting`);
     page("Usage", { type: "usage" }, "page");
     page("Automations", { type: "automations" }, "schedules and webhooks");
+    page("Map", { type: "map" }, "who may message whom");
     page("Notifications", { type: "notifications" }, "push notifications");
     all.push({ label: "Theme", sub: `colours · ${THEMES.find((t) => t.id === currentTheme())?.name ?? "System"}`, kind: "page", run: themeDialog });
     page("Issues", { type: "issues" }, S.openIssues ? `${S.openIssues} open` : "page");
@@ -1580,6 +1584,12 @@ function renderSidebar() {
   kids.push(item("", v.type === "automations", () => go({ type: "automations" }), el("span", { class: "name" }, "Automations"),
     S.schedules.size ? el("span", { class: "sub" }, `${[...S.schedules.values()].filter((s) => s.enabled).length} on`) : null));
 
+  kids.push(item("", v.type === "map", () => go({ type: "map" }), el("span", { class: "name" }, "Map"),
+    (() => {
+      const n = [...S.agents.values()].filter((a) => a.reach && !a.reach.open).length;
+      return n ? el("span", { class: "sub" }, `${n} restricted`) : null;
+    })()));
+
   kids.push(item("", v.type === "notifications", () => go({ type: "notifications" }), el("span", { class: "name" }, "Notifications")));
 
   kids.push(item("", v.type === "issues" || v.type === "issue", () => go({ type: "issues" }),
@@ -1674,6 +1684,7 @@ function renderMain() {
   if (v.type === "issues") return renderIssues(main);
   if (v.type === "usage") return renderUsage(main);
   if (v.type === "automations") return renderAutomations(main);
+  if (v.type === "map") return renderMap(main);
   if (v.type === "notifications") return renderNotifications(main);
   if (v.type === "issue") return renderIssue(main);
   if (v.type === "machine" && S.machines.has(v.id)) return renderMachine(main);
@@ -2367,6 +2378,723 @@ function renderUsage(main) {
     topbar(el("b", {}, "Usage"), "Your accounts' usage limits, and how full each agent's context is", refresh),
     el("div", { class: "cards" },
       ...(cards.length ? cards : [el("div", { class: "empty" }, "Nothing reported yet. Machines report their accounts' limits when chit host 2.0.5 or later connects, and agents their context after each turn.")])));
+}
+
+// ---------- map ----------
+
+// The map shows who may reach whom. Each agent is open (it may message any
+// agent and post to any board) or restricted to the agents and boards it has
+// arrows to. An arrow's head says how its receiver takes what comes along it:
+// filled wakes it, hollow holds it for its next turn, a bar ignores it.
+// Dotted arrows from a board go to the agents that follow it; faint ones show
+// whom open agents messaged lately, and red dashed ones where a restricted
+// agent did but may not now. The hub keeps the layout.
+const MAP = {
+  loaded: false,
+  loading: false,
+  layout: {},
+  traffic: [],
+  days: 30,
+  view: null, // the part of the map in sight: {x, y, w, h}
+  sel: null, // {node: key} or {from: key, to: key}
+  note: null, // {agent, text}: what restricting an agent started it with
+  showTraffic: localStorage.getItem("chit-map-traffic") !== "off",
+  drag: null,
+  dirty: false,
+  pointers: new Map(),
+  panelSig: "",
+};
+const AGENT_R = 22;
+const MAP_COLORS = { open: "var(--muted)", allowed: "var(--accent)", refused: "var(--error)", follow: "var(--approval)" };
+
+async function loadMap() {
+  if (MAP.loading) return;
+  MAP.loading = true;
+  try {
+    const m = await api("GET", "/api/map");
+    MAP.layout = m.layout ?? {};
+    MAP.traffic = m.traffic ?? [];
+    MAP.days = m.days ?? 30;
+    MAP.loaded = true;
+    MAP.error = "";
+  } catch (err) {
+    MAP.error = err.message;
+  }
+  MAP.loading = false;
+  if (S.view.type === "map") {
+    MAP.panelSig = "";
+    renderMain();
+  }
+}
+
+let measure = null;
+function textWidth(s) {
+  measure ??= document.createElement("canvas").getContext("2d");
+  measure.font = `600 12px ${getComputedStyle(document.body).fontFamily}`;
+  return measure.measureText(s).width;
+}
+
+const reachOf = (a) => a.reach ?? { open: true, agents: [], boards: [], new_boards: true };
+const wakeOf = (a) => ({ dm_human: "wake", dm_agents: "wake", mentions: "wake", boards: {}, agents: {}, ...a.wake });
+const ruleLabel = (v) => RULES.find(([k]) => k === v)?.[1] ?? v;
+
+// The nodes: agents (by machine, then name) and boards, where the human put
+// them, or else agents on a ring with boards inside it.
+function mapNodes() {
+  const nodes = new Map();
+  const machines = [...S.machines.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const hue = new Map(machines.map((m, i) => [m.id, Math.round((i * 137.5 + 210) % 360)]));
+  const mname = (a) => S.machines.get(a.machine_id)?.name ?? "";
+  const agents = [...S.agents.values()].sort((a, b) => mname(a).localeCompare(mname(b)) || a.name.localeCompare(b.name));
+  for (const a of agents) nodes.set(`a:${a.id}`, { key: `a:${a.id}`, kind: "agent", a, hue: hue.get(a.machine_id) ?? 0, lw: textWidth(a.name) + 6 });
+  for (const b of S.boards) nodes.set(`b:${b}`, { key: `b:${b}`, kind: "board", board: b, w: Math.ceil(textWidth(`#${b}`)) + 26, h: 28 });
+  const all = [...nodes.values()];
+  const ring = (list, r, turn = 0) => list.forEach((n, i) => {
+    const t = -Math.PI / 2 + (2 * Math.PI * (i + turn)) / Math.max(1, list.length);
+    n.dx = r * Math.cos(t);
+    n.dy = r * Math.sin(t);
+  });
+  const as = all.filter((n) => n.kind === "agent");
+  const bs = all.filter((n) => n.kind === "board");
+  const R = Math.max(240, as.length * 26);
+  ring(as, R);
+  ring(bs, bs.length > 1 ? Math.min(R * 0.5, Math.max(80, bs.length * 24)) : 0, 0.5);
+  const placed = [];
+  for (const n of all) {
+    const p = MAP.layout[n.key];
+    if (p) {
+      [n.x, n.y] = p;
+      placed.push(n);
+    }
+  }
+  // Those the human hasn't placed go to their spot on the ring, or near it.
+  for (const n of all) {
+    if (n.x !== undefined) continue;
+    let [x, y] = [n.dx, n.dy];
+    for (let k = 1; k < 80 && placed.some((o) => Math.hypot(o.x - x, o.y - y) < 76); k++) {
+      x = n.dx + 12 * k * Math.cos(k * 2.4);
+      y = n.dy + 12 * k * Math.sin(k * 2.4);
+    }
+    [n.x, n.y] = [x, y];
+    placed.push(n);
+  }
+  return nodes;
+}
+
+// How an arrow looks: its kind (follow, open, allowed or refused) and head
+// (the rule it meets: wake, inbox or off).
+function edgeLook(from, to) {
+  if (from.startsWith("b:")) {
+    const a = S.agents.get(to.slice(2));
+    return { kind: "follow", head: (a && wakeOf(a).boards[from.slice(2)]) || "off" };
+  }
+  const a = S.agents.get(from.slice(2));
+  const r = reachOf(a);
+  const id = to.slice(2);
+  const kind = r.open ? "open" : (to.startsWith("a:") ? r.agents : r.boards).includes(id) ? "allowed" : "refused";
+  const b = to.startsWith("a:") ? S.agents.get(id) : null;
+  return { kind, head: b ? (wakeOf(b).agents[a.id] ?? wakeOf(b).dm_agents) : "wake" };
+}
+
+function mapEdges(nodes) {
+  const edges = new Map();
+  const add = (from, to, props) => {
+    if (from === to || !nodes.has(from) || !nodes.has(to)) return;
+    const k = `${from}>${to}`;
+    edges.set(k, { from, to, ...edges.get(k), ...props });
+  };
+  for (const a of S.agents.values()) {
+    const r = reachOf(a);
+    const w = wakeOf(a);
+    if (!r.open) {
+      for (const id of r.agents) add(`a:${a.id}`, `a:${id}`, {});
+      for (const b of r.boards) add(`a:${a.id}`, `b:${b}`, {});
+    }
+    for (const b of Object.keys(w.boards)) add(`b:${b}`, `a:${a.id}`, {});
+    for (const id of Object.keys(w.agents)) add(`a:${id}`, `a:${a.id}`, {});
+  }
+  if (MAP.showTraffic) for (const t of MAP.traffic) add(`a:${t.from}`, t.agent ? `a:${t.agent}` : `b:${t.board}`, { n: t.n });
+  for (const e of edges.values()) Object.assign(e, edgeLook(e.from, e.to));
+  return edges;
+}
+
+const sentBy = (id) => new Map(MAP.traffic.filter((t) => t.from === id).map((t) => [t.agent ? `a:${t.agent}` : `b:${t.board}`, t.n]));
+
+// Whether a point is on a node: an agent's circle or the name under it, or
+// a board's box.
+function insideNode(n, x, y, pad = 4, circle = false) {
+  if (n.kind === "agent") {
+    return Math.hypot(x - n.x, y - n.y) < AGENT_R + pad || (!circle && Math.abs(x - n.x) < n.lw / 2 + pad && y > n.y && y < n.y + AGENT_R + 21 + pad);
+  }
+  return Math.abs(x - n.x) < n.w / 2 + pad && Math.abs(y - n.y) < n.h / 2 + pad;
+}
+
+// The curve from one node to another, bowed to one side (so arrows both ways
+// don't overlap), from the edge of one to the edge of the other. Nodes too
+// close for that get it between their circles alone, names or not.
+function edgePath(a, b, tight = false) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const k = Math.min(26, d * 0.12);
+  const c = { x: (a.x + b.x) / 2 - (dy / d) * k, y: (a.y + b.y) / 2 + (dx / d) * k };
+  const at = (t) => ({ x: (1 - t) ** 2 * a.x + 2 * (1 - t) * t * c.x + t * t * b.x, y: (1 - t) ** 2 * a.y + 2 * (1 - t) * t * c.y + t * t * b.y });
+  let lo = 0;
+  let hi = 0.5;
+  for (let i = 0; i < 16; i++) {
+    const m = (lo + hi) / 2;
+    const p = at(m);
+    if (insideNode(a, p.x, p.y, tight ? 0 : 4, tight)) lo = m;
+    else hi = m;
+  }
+  const t0 = hi;
+  lo = 0.5;
+  hi = 1;
+  for (let i = 0; i < 16; i++) {
+    const m = (lo + hi) / 2;
+    const p = at(m);
+    if (insideNode(b, p.x, p.y, tight ? 2 : 7, tight)) hi = m;
+    else lo = m;
+  }
+  const t1 = lo;
+  if (t1 <= t0 + 0.02) return tight ? null : edgePath(a, b, true);
+  const p0 = at(t0);
+  const p2 = at(t1);
+  const q = {
+    x: a.x * (1 - t0) * (1 - t1) + c.x * ((1 - t0) * t1 + t0 * (1 - t1)) + b.x * t0 * t1,
+    y: a.y * (1 - t0) * (1 - t1) + c.y * ((1 - t0) * t1 + t0 * (1 - t1)) + b.y * t0 * t1,
+  };
+  const f = (v) => v.toFixed(1);
+  return `M${f(p0.x)},${f(p0.y)} Q${f(q.x)},${f(q.y)} ${f(p2.x)},${f(p2.y)}`;
+}
+
+function mapMarkers() {
+  return Object.entries(MAP_COLORS).map(([k, c]) => {
+    const m = (head, path, refX) =>
+      `<marker id="mk-${k}-${head}" viewBox="0 0 10 10" refX="${refX}" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto">${path}</marker>`;
+    return m("wake", `<path d="M0,0 L10,5 L0,10 z" style="fill:${c}"/>`, 9) +
+      m("inbox", `<path d="M1.5,1.5 L9,5 L1.5,8.5 z" style="fill:var(--bg);stroke:${c};stroke-width:1.6"/>`, 9) +
+      m("off", `<path d="M8,0 V10" style="stroke:${c};stroke-width:2.6"/>`, 8);
+  }).join("");
+}
+
+const LOCK = `<g class="lock" transform="translate(-27,-29)"><circle cx="6" cy="7" r="9"/><rect x="2" y="6" width="8" height="6.5" rx="1.5"/><path d="M3.8,6 V4.6 a2.2,2.2 0 0 1 4.4,0 V6"/></g>`;
+
+function nodeSvg(n) {
+  const sel = MAP.sel?.node === n.key ? " sel" : "";
+  const near = MAP.sel?.node && MAP.sel.node !== n.key && !MAP.near?.has(n.key) ? " dim" : "";
+  const at = `transform="translate(${n.x.toFixed(1)},${n.y.toFixed(1)})"`;
+  if (n.kind === "board") {
+    const { w, h } = n;
+    return `<g class="node board${sel}${near}" data-key="${esc(n.key)}" ${at}>` +
+      `<rect class="halo" x="${-w / 2 - 5}" y="${-h / 2 - 5}" width="${w + 10}" height="${h + 10}" rx="${h / 2 + 5}"/>` +
+      `<rect class="body" x="${-w / 2}" y="${-h / 2}" width="${w}" height="${h}" rx="${h / 2}"/>` +
+      `<text class="blabel" dy="0.35em">#${esc(n.board)}</text><title>#${esc(n.board)}</title></g>`;
+  }
+  const a = n.a;
+  const ini = (a.name.replace(/[^a-z0-9]/gi, "").slice(0, 2) || "?").toUpperCase();
+  const st = agentStatus(a);
+  return `<g class="node agent${sel}${near}" data-key="${esc(n.key)}" ${at}>` +
+    `<circle class="halo" r="${AGENT_R + 6}"/>` +
+    `<circle class="body" r="${AGENT_R}" style="stroke:hsl(${n.hue} 60% 52%)"/>` +
+    `<text class="ini" dy="0.35em">${esc(ini)}</text>` +
+    `<circle class="st ${esc(st)}" cx="16" cy="-16" r="5.5"/>` +
+    (reachOf(a).open ? "" : LOCK) +
+    `<text class="label" y="${AGENT_R + 16}">${esc(a.name)}</text>` +
+    `<title>${esc(a.name)} · ${esc(S.machines.get(a.machine_id)?.name ?? "")} · ${esc(st)}${reachOf(a).open ? "" : " · restricted"}</title></g>`;
+}
+
+function edgeSvg(e) {
+  const d = edgePath(MAP.nodes.get(e.from), MAP.nodes.get(e.to));
+  if (!d) return "";
+  const s = MAP.sel;
+  const sel = s?.from === e.from && s?.to === e.to ? " sel" : "";
+  const dim = s?.node && e.from !== s.node && e.to !== s.node ? " dim" : "";
+  const width = e.kind === "open" && e.n ? ` style="stroke-width:${(1.2 + Math.min(2.4, Math.log10(e.n + 1))).toFixed(1)}"` : "";
+  return `<g class="edge ${e.kind}${sel}${dim}" data-from="${esc(e.from)}" data-to="${esc(e.to)}">` +
+    `<path class="hit" d="${d}"/><path class="line" d="${d}"${width} marker-end="url(#mk-${e.kind}-${e.head})"/></g>`;
+}
+
+function handleSvg() {
+  const n = MAP.nodes.get(MAP.sel?.node);
+  if (!n) return "";
+  const x = n.x + (n.kind === "agent" ? AGENT_R + 16 : n.w / 2 + 16);
+  return `<g class="handle" data-handle="${esc(n.key)}" transform="translate(${x.toFixed(1)},${n.y.toFixed(1)})">` +
+    `<circle class="pad" r="18"/><circle class="ring" r="10"/><path d="M-4.5,0 H4.5 M0,-4.5 V4.5"/><title>Drag to an agent or board to add an arrow</title></g>`;
+}
+
+// Draws the map afresh from what's known; while something is being dragged,
+// only once it's let go.
+function computeMap() {
+  MAP.nodes = mapNodes();
+  MAP.edges = mapEdges(MAP.nodes);
+}
+
+function paintMap() {
+  if (!MAP.svg) return;
+  const s = MAP.sel?.node;
+  MAP.near = new Set();
+  if (s) for (const e of MAP.edges.values()) if (e.from === s || e.to === s) MAP.near.add(e.from === s ? e.to : e.from);
+  MAP.edgeLayer.innerHTML = [...MAP.edges.values()].map(edgeSvg).join("");
+  MAP.nodeLayer.innerHTML = [...MAP.nodes.values()].map(nodeSvg).join("") + handleSvg();
+  const d = MAP.drag;
+  if (d?.mode === "connect" && d.to) {
+    const n = MAP.nodes.get(d.from);
+    MAP.tempLayer.innerHTML = n ? `<path class="map-temp" d="M${n.x},${n.y} L${d.to.x},${d.to.y}"/>` : "";
+  } else MAP.tempLayer.innerHTML = "";
+}
+
+function setViewBox() {
+  const svg = MAP.svg;
+  const v = MAP.view;
+  if (!svg || !v || !svg.clientWidth || !svg.clientHeight) return;
+  // The view keeps the shape of the canvas, so a point on screen maps to
+  // the map simply.
+  const h = v.w * (svg.clientHeight / svg.clientWidth);
+  v.y += (v.h - h) / 2;
+  v.h = h;
+  svg.setAttribute("viewBox", `${v.x} ${v.y} ${v.w} ${v.h}`);
+}
+
+function fitMap() {
+  const svg = MAP.svg;
+  if (!svg?.clientWidth) return;
+  const ns = [...MAP.nodes.values()];
+  if (!ns.length) {
+    MAP.view = { x: -300, y: -200, w: 600, h: 400 };
+    return setViewBox();
+  }
+  const xs = ns.flatMap((n) => (n.kind === "agent" ? [n.x - 60, n.x + 60] : [n.x - n.w / 2 - 30, n.x + n.w / 2 + 30]));
+  const ys = ns.flatMap((n) => (n.kind === "agent" ? [n.y - 40, n.y + 50] : [n.y - 30, n.y + 30]));
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const aspect = svg.clientHeight / svg.clientWidth;
+  const w = Math.max(420, x1 - x0, (y1 - y0) / aspect);
+  MAP.view = { x: (x0 + x1) / 2 - w / 2, y: (y0 + y1) / 2 - (w * aspect) / 2, w, h: w * aspect };
+  setViewBox();
+}
+
+function zoomMap(s, p) {
+  const v = MAP.view;
+  if (!v) return;
+  p ??= { x: v.x + v.w / 2, y: v.y + v.h / 2 };
+  const w = Math.max(150, Math.min(30000, v.w * s));
+  const k = w / v.w;
+  v.x = p.x - (p.x - v.x) * k;
+  v.y = p.y - (p.y - v.y) * k;
+  v.w = w;
+  v.h *= k;
+  setViewBox();
+}
+
+function toMap(x, y) {
+  const r = MAP.svg.getBoundingClientRect();
+  const v = MAP.view;
+  return { x: v.x + ((x - r.left) / r.width) * v.w, y: v.y + ((y - r.top) / r.height) * v.h };
+}
+
+let layoutTimer = null;
+function saveLayout() {
+  MAP.layout = Object.fromEntries([...MAP.nodes.values()].map((n) => [n.key, [Math.round(n.x), Math.round(n.y)]]));
+  clearTimeout(layoutTimer);
+  layoutTimer = setTimeout(() => api("PUT", "/api/map/layout", { layout: MAP.layout }).catch((err) => console.error(err)), 400);
+}
+
+function selectOnMap(sel) {
+  MAP.sel = sel;
+  if (!sel?.node || sel.node !== `a:${MAP.note?.agent}`) MAP.note = null;
+  paintMap();
+  drawPanel();
+}
+
+// The map's pointer handling: drag a node to move it, or from the + beside
+// the selected one (or with Shift) to another to add an arrow; drag the
+// background to move around, and pinch or scroll to zoom.
+function mapPointers(svg) {
+  svg.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    MAP.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    svg.setPointerCapture(e.pointerId);
+    if (MAP.pointers.size === 2) {
+      const [a, b] = [...MAP.pointers.values()];
+      MAP.drag = { mode: "pinch", dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, view: { ...MAP.view }, mid: toMap((a.x + b.x) / 2, (a.y + b.y) / 2) };
+      paintMap();
+      return;
+    }
+    if (MAP.pointers.size > 2) return;
+    const p = toMap(e.clientX, e.clientY);
+    const handle = e.target.closest("[data-handle]");
+    const node = e.target.closest("[data-key]");
+    const edge = e.target.closest("[data-from]");
+    const base = { x0: e.clientX, y0: e.clientY, moved: false };
+    if (handle || (node && e.shiftKey)) MAP.drag = { ...base, mode: "connect", from: handle ? handle.dataset.handle : node.dataset.key };
+    else if (node) {
+      const n = MAP.nodes.get(node.dataset.key);
+      MAP.drag = { ...base, mode: "node", key: n.key, ox: n.x - p.x, oy: n.y - p.y };
+    } else MAP.drag = { ...base, mode: "pan", view: { ...MAP.view }, edge: edge ? { from: edge.dataset.from, to: edge.dataset.to } : null };
+  });
+  svg.addEventListener("pointermove", (e) => {
+    if (!MAP.pointers.has(e.pointerId)) return;
+    MAP.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const d = MAP.drag;
+    if (!d) return;
+    if (d.mode === "pinch") {
+      if (MAP.pointers.size < 2) return;
+      const [a, b] = [...MAP.pointers.values()];
+      const k = d.dist / (Math.hypot(a.x - b.x, a.y - b.y) || 1);
+      const r = svg.getBoundingClientRect();
+      const w = Math.max(150, Math.min(30000, d.view.w * k));
+      const h = d.view.h * (w / d.view.w);
+      MAP.view = { x: d.mid.x - (((a.x + b.x) / 2 - r.left) / r.width) * w, y: d.mid.y - (((a.y + b.y) / 2 - r.top) / r.height) * h, w, h };
+      setViewBox();
+      return;
+    }
+    if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5) return;
+    d.moved = true;
+    if (d.mode === "pan") {
+      const r = svg.getBoundingClientRect();
+      MAP.view.x = d.view.x - ((e.clientX - d.x0) / r.width) * d.view.w;
+      MAP.view.y = d.view.y - ((e.clientY - d.y0) / r.height) * d.view.h;
+      setViewBox();
+      return;
+    }
+    const p = toMap(e.clientX, e.clientY);
+    if (d.mode === "node") {
+      const n = MAP.nodes.get(d.key);
+      if (n) [n.x, n.y] = [p.x + d.ox, p.y + d.oy];
+    } else if (d.mode === "connect") d.to = p;
+    paintMap();
+  });
+  const end = (e) => {
+    if (!MAP.pointers.delete(e.pointerId)) return;
+    const d = MAP.drag;
+    if (!d) return;
+    if (d.mode === "pinch") {
+      // The rest of a pinch moves nothing.
+      if (MAP.pointers.size === 0) MAP.drag = null;
+      else MAP.drag = { mode: "done" };
+      return finishDrag();
+    }
+    MAP.drag = null;
+    if (d.mode === "done" || e.type === "pointercancel") return finishDrag();
+    if (d.mode === "node") {
+      if (d.moved) saveLayout();
+      else return finishDrag({ node: d.key });
+    } else if (d.mode === "connect") {
+      if (!d.moved) return finishDrag({ node: d.from });
+      const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-key]");
+      if (hit && hit.dataset.key !== d.from) {
+        connectOnMap(d.from, hit.dataset.key);
+        return finishDrag(undefined);
+      }
+    } else if (d.mode === "pan" && !d.moved) return finishDrag(d.edge ?? null);
+    finishDrag();
+  };
+  svg.addEventListener("pointerup", end);
+  svg.addEventListener("pointercancel", end);
+  svg.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    zoomMap(Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), toMap(e.clientX, e.clientY));
+  }, { passive: false });
+}
+
+// After a drag: select what it says (undefined: leave the selection), and
+// draw what changed meanwhile.
+function finishDrag(sel) {
+  if (MAP.drag) return;
+  if (sel !== undefined) {
+    MAP.sel = sel;
+    if (!sel?.node || sel.node !== `a:${MAP.note?.agent}`) MAP.note = null;
+  }
+  if (MAP.dirty) {
+    MAP.dirty = false;
+    computeMap();
+  }
+  paintMap();
+  drawPanel();
+}
+
+async function patchAgent(a, body) {
+  try {
+    const v = await api("PATCH", `/api/agents/${a.id}`, body);
+    S.agents.set(v.id, v);
+    if (S.view.type === "map") renderMain();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+const setReach = (a, change) => patchAgent(a, { reach: { ...reachOf(a), ...change } });
+const setWake = (a, change) => patchAgent(a, { wake: { ...wakeOf(a), ...change } });
+// A copy of a set of rules with one changed; "" (or, unless kept, "off")
+// takes it out.
+function withRule(rules, k, v, keepOff = false) {
+  const out = { ...rules };
+  if (!v || (v === "off" && !keepOff)) delete out[k];
+  else out[k] = v;
+  return out;
+}
+const toggled = (list, x, on) => (on ? [...new Set([...list, x])].sort() : list.filter((y) => y !== x));
+
+// Restricting an agent starts it with where it sent messages lately, so
+// nothing it does now stops at once (unless it had restrictions before:
+// those come back).
+function restrictAgent(a) {
+  const r = reachOf(a);
+  let { agents, boards } = r;
+  if (!agents.length && !boards.length) {
+    const sent = MAP.traffic.filter((t) => t.from === a.id);
+    agents = sent.filter((t) => t.agent && S.agents.has(t.agent)).map((t) => t.agent);
+    boards = sent.filter((t) => t.board && S.boards.includes(t.board)).map((t) => t.board);
+    const n = (k, w) => `${k} ${w}${k === 1 ? "" : "s"}`;
+    MAP.note = {
+      agent: a.id,
+      text: agents.length || boards.length
+        ? `It may now reach where it sent messages in the last ${MAP.days} days: ${n(agents.length, "agent")} and ${n(boards.length, "board")}. Change them below.`
+        : `It sent no messages to agents or boards in the last ${MAP.days} days, so it may reach none for now. Tick them below, or draw arrows.`,
+    };
+  }
+  setReach(a, { open: false, agents, boards, new_boards: r.open ? false : r.new_boards });
+}
+
+// Dragging from one node to another: an agent to an agent or board lets it
+// reach it (if it's restricted); a board to an agent makes the agent follow
+// it. Either way the arrow is selected, to set how it's taken.
+function connectOnMap(from, to) {
+  const [fk, fid] = [from[0], from.slice(2)];
+  const [tk, tid] = [to[0], to.slice(2)];
+  if (fk === "b" && tk === "b") return;
+  if (fk === "b") {
+    const a = S.agents.get(tid);
+    if (a && !wakeOf(a).boards[fid]) setWake(a, { boards: { ...wakeOf(a).boards, [fid]: "wake" } });
+  } else {
+    const a = S.agents.get(fid);
+    const r = reachOf(a);
+    if (a && !r.open) {
+      if (tk === "a" && !r.agents.includes(tid)) setReach(a, { agents: toggled(r.agents, tid, true) });
+      if (tk === "b" && !r.boards.includes(tid)) setReach(a, { boards: toggled(r.boards, tid, true) });
+    }
+  }
+  MAP.sel = { from, to };
+  MAP.note = null;
+}
+
+// ---------- the map's side panel ----------
+
+function drawPanel() {
+  const panel = MAP.panel;
+  if (!panel) return;
+  const sig = JSON.stringify([MAP.sel, MAP.note, MAP.loaded, MAP.error, MAP.showTraffic, S.boards,
+    [...S.agents.values()].map((a) => [a.id, a.name, a.machine_id, a.reach, a.wake]), [...S.machines.values()].map((m) => [m.id, m.name])]);
+  if (sig === MAP.panelSig) return;
+  MAP.panelSig = sig;
+  const s = MAP.sel;
+  let kids;
+  if (s?.node?.startsWith("a:") && S.agents.has(s.node.slice(2))) kids = agentPanel(S.agents.get(s.node.slice(2)));
+  else if (s?.node?.startsWith("b:") && S.boards.includes(s.node.slice(2))) kids = boardPanel(s.node.slice(2));
+  else if (s?.from && s?.to && MAP.nodes?.has(s.from) && MAP.nodes?.has(s.to)) kids = edgePanel(s.from, s.to);
+  else kids = mapIntro();
+  panel.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
+}
+
+const mapSub = (t) => el("div", { class: "map-sub" }, t);
+const mapHelp = (t) => el("div", { class: "help" }, t);
+
+function mapCheck(label, on, set, n, help) {
+  const box = el("input", { type: "checkbox", checked: on, onchange: () => set(box.checked) });
+  return el("label", { class: "map-check" }, box, el("span", { class: "what" }, label, help ? mapHelp(help) : null),
+    n ? el("span", { class: "n", title: `Messages in the last ${MAP.days} days` }, String(n)) : null);
+}
+
+function mapRule(label, value, set, usual) {
+  const s = el("select", { onchange: () => set(s.value) },
+    usual ? el("option", { value: "", selected: !value }, usual) : null,
+    RULES.map(([v, l]) => el("option", { value: v, selected: v === value }, l)));
+  return el("label", { class: "map-rule" }, el("span", {}, label), s);
+}
+
+function mapLegendIcon(kind, head) {
+  const id = `mk-${kind}-${head}`;
+  return el("span", { class: "map-li", html: `<svg viewBox="0 0 44 12" width="44" height="12" aria-hidden="true"><g class="edge ${kind}"><path class="line" d="M2,6 H38" marker-end="url(#${id})"/></g></svg>` });
+}
+
+function mapIntro() {
+  const agents = [...S.agents.values()];
+  const restricted = agents.filter((a) => !reachOf(a).open).length;
+  const machines = [...S.machines.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const legend = (icon, text) => el("div", { class: "map-legend-row" }, icon, el("span", {}, text));
+  return [
+    el("h3", {}, "Who may reach whom"),
+    el("p", { class: "sub" }, agents.length
+      ? `${agents.length - restricted} of ${agents.length} agents are open: they may message any agent and post to any board. ${restricted ? `${restricted} restricted (with a lock) may reach only what they have arrows to.` : "Select one to restrict it."}`
+      : "No agents yet."),
+    el("p", { class: "sub" }, "Select an agent, board or arrow to see and change its rules. To add an arrow, drag from the + beside a selected agent or board (or Shift-drag from it) to another. Drag things to arrange them; scroll or pinch to zoom."),
+    mapSub("Arrows"),
+    legend(mapLegendIcon("allowed", "wake"), "A restricted agent may message that agent, or post to that board"),
+    legend(mapLegendIcon("open", "wake"), `An open agent sent messages there in the last ${MAP.days} days`),
+    legend(mapLegendIcon("refused", "wake"), `A restricted agent sent messages there lately, but may not now`),
+    legend(mapLegendIcon("follow", "wake"), "The agent follows the board"),
+    mapSub("Heads: how the receiver takes it"),
+    legend(mapLegendIcon("open", "wake"), "Wakes it"),
+    legend(mapLegendIcon("open", "inbox"), "Holds it for its next turn"),
+    legend(mapLegendIcon("open", "off"), "Ignores it"),
+    machines.length > 1 ? mapSub("Machines") : null,
+    machines.length > 1 ? el("div", { class: "map-machines" }, machines.map((m, i) =>
+      el("span", { class: "map-machine" }, el("span", { class: "chip", style: `border-color:hsl(${Math.round((i * 137.5 + 210) % 360)} 60% 52%)` }), m.name))) : null,
+    el("p", { class: "help" }, "Agents never need an arrow to you: they always reach you. And any agent may read any board."),
+  ];
+}
+
+function agentPanel(a) {
+  const r = reachOf(a);
+  const w = wakeOf(a);
+  const sent = sentBy(a.id);
+  const others = [...S.agents.values()].filter((o) => o.id !== a.id).sort((x, y) => x.name.localeCompare(y.name));
+  const mode = (open, title, help) =>
+    el("label", { class: "map-check" },
+      el("input", { type: "radio", name: "map-reach", checked: r.open === open, onchange: () => (open ? setReach(a, { open: true }) : restrictAgent(a)) }),
+      el("span", { class: "what" }, el("b", {}, title), mapHelp(help)));
+  const exceptions = Object.entries(w.agents).filter(([id]) => S.agents.has(id));
+  return [
+    el("div", { class: "map-head" }, el("span", { class: `dot ${agentStatus(a)}` }), el("h3", {}, a.name), el("span", { class: "sub" }, S.machines.get(a.machine_id)?.name ?? "")),
+    el("div", { class: "map-actions" },
+      el("button", { onclick: () => go({ type: "agent", id: a.id }) }, "Open"),
+      el("button", { onclick: () => agentDialog({ agent: a }) }, "Settings")),
+    mapSub("What it may send"),
+    mode(true, "Open", "It may message any agent and post to any board."),
+    mode(false, "Restricted", "Only to the agents and boards ticked below."),
+    MAP.note?.agent === a.id ? el("p", { class: "map-note" }, MAP.note.text) : null,
+    r.open ? null : [
+      mapSub("May message"),
+      others.length ? others.map((o) => mapCheck(o.name, r.agents.includes(o.id), (on) => setReach(a, { agents: toggled(r.agents, o.id, on) }), sent.get(`a:${o.id}`))) : mapHelp("No other agents."),
+      mapSub("May post to"),
+      S.boards.map((b) => mapCheck(`#${b}`, r.boards.includes(b), (on) => setReach(a, { boards: toggled(r.boards, b, on) }), sent.get(`b:${b}`))),
+      mapCheck("May start new boards", r.new_boards, (on) => setReach(a, { new_boards: on }), 0, "And then post to each it starts."),
+      mapHelp("Numbers are the messages it sent there in the last " + MAP.days + " days. Its instructions say what it may reach, so a change restarts it between turns, in the same session."),
+    ],
+    mapSub("What wakes it"),
+    mapRule("Direct messages from agents", w.dm_agents, (v) => setWake(a, { dm_agents: v })),
+    mapRule("@mentions on boards", w.mentions, (v) => setWake(a, { mentions: v })),
+    exceptions.map(([id, rule]) => mapRule(`From ${S.agents.get(id).name}`, rule, (v) => setWake(a, { agents: withRule(w.agents, id, v, true) }), "Its usual rule")),
+    mapSub("Boards it follows"),
+    S.boards.length ? S.boards.map((b) => mapRule(`#${b}`, w.boards[b] ?? "off", (v) => setWake(a, { boards: withRule(w.boards, b, v) }))) : mapHelp("No boards yet."),
+  ];
+}
+
+function boardPanel(b) {
+  const agents = [...S.agents.values()].sort((x, y) => x.name.localeCompare(y.name));
+  const open = agents.filter((a) => reachOf(a).open);
+  const restricted = agents.filter((a) => !reachOf(a).open);
+  const posts = new Map(MAP.traffic.filter((t) => t.board === b).map((t) => [t.from, t.n]));
+  const followers = agents.filter((a) => wakeOf(a).boards[b]);
+  return [
+    el("div", { class: "map-head" }, el("h3", {}, `#${b}`)),
+    el("div", { class: "map-actions" }, el("button", { onclick: () => go({ type: "board", id: b }) }, "Open")),
+    mapSub("Who follows it"),
+    mapHelp(followers.length ? `${followers.length} of ${agents.length} agents.` : "No one yet."),
+    agents.map((a) => mapRule(a.name, wakeOf(a).boards[b] ?? "off", (v) => setWake(a, { boards: withRule(wakeOf(a).boards, b, v) }))),
+    mapSub("Who may post"),
+    mapHelp(open.length ? `Open agents may post anywhere: ${open.map((a) => a.name).join(", ")}.` : "No agent is open."),
+    restricted.map((a) => mapCheck(a.name, reachOf(a).boards.includes(b), (on) => setReach(a, { boards: toggled(reachOf(a).boards, b, on) }), posts.get(a.id))),
+    posts.size ? mapHelp(`In the last ${MAP.days} days: ${[...posts].sort((x, y) => y[1] - x[1]).map(([id, n]) => `${S.agents.get(id)?.name ?? "a removed agent"} ${n}`).join(", ")}.`) : null,
+  ];
+}
+
+function edgePanel(from, to) {
+  const name = (k) => (k.startsWith("a:") ? S.agents.get(k.slice(2))?.name : `#${k.slice(2)}`);
+  const flip = edgeExists(to, from) ? el("button", { class: "link", onclick: () => selectOnMap({ from: to, to: from }) }, `${name(to)} → ${name(from)}`) : null;
+  const head = el("div", { class: "map-head" }, el("h3", {}, `${name(from)} → ${name(to)}`));
+  if (from.startsWith("b:")) {
+    const b = from.slice(2);
+    const a = S.agents.get(to.slice(2));
+    return [head,
+      mapRule(`How ${a.name} takes posts on #${b}`, wakeOf(a).boards[b] ?? "off", (v) => setWake(a, { boards: withRule(wakeOf(a).boards, b, v) })),
+      mapHelp("Ignore: it doesn't follow the board, and the arrow goes. @mentions of it there follow its rule for mentions."),
+      flip];
+  }
+  const a = S.agents.get(from.slice(2));
+  const r = reachOf(a);
+  const n = sentBy(a.id).get(to) ?? 0;
+  const toAgent = to.startsWith("a:") ? S.agents.get(to.slice(2)) : null;
+  const tid = to.slice(2);
+  const may = r.open
+    ? [el("p", { class: "sub" }, `${a.name} is open: it may message any agent and post to any board.`),
+      el("button", { onclick: () => selectOnMap({ node: from }) }, `Restrict ${a.name}…`)]
+    : mapCheck(toAgent ? `${a.name} may message ${toAgent.name}` : `${a.name} may post to #${tid}`,
+      (toAgent ? r.agents : r.boards).includes(tid),
+      (on) => setReach(a, toAgent ? { agents: toggled(r.agents, tid, on) } : { boards: toggled(r.boards, tid, on) }));
+  const recv = toAgent
+    ? [mapSub(`How ${toAgent.name} takes it`),
+      mapRule(`${a.name}'s messages and @mentions`, wakeOf(toAgent).agents[a.id] ?? "", (v) => setWake(toAgent, { agents: withRule(wakeOf(toAgent).agents, a.id, v, true) }),
+        `Its usual rule (${ruleLabel(wakeOf(toAgent).dm_agents).toLowerCase()})`)]
+    : null;
+  return [head, mapSub("Sending"), may, recv,
+    mapHelp(n ? `${a.name} sent ${n} message${n === 1 ? "" : "s"} there in the last ${MAP.days} days.` : `No messages from ${a.name} there in the last ${MAP.days} days.`),
+    flip];
+}
+
+function edgeExists(from, to) {
+  return !!MAP.edges?.has(`${from}>${to}`);
+}
+
+function renderMap(main) {
+  if (!MAP.loaded && !MAP.loading) loadMap();
+  if (!main.querySelector(":scope > .map-page")) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "map-svg");
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svg.innerHTML = `<defs>${mapMarkers()}</defs><g class="edges"></g><g class="temp"></g><g class="nodes"></g>`;
+    MAP.svg = svg;
+    MAP.edgeLayer = svg.querySelector(".edges");
+    MAP.tempLayer = svg.querySelector(".temp");
+    MAP.nodeLayer = svg.querySelector(".nodes");
+    mapPointers(svg);
+    MAP.panel = el("aside", { class: "map-panel" });
+    MAP.panelSig = "";
+    const traffic = el("button", {
+      "aria-pressed": String(MAP.showTraffic),
+      title: `Show whom agents sent messages to in the last ${MAP.days} days`,
+      onclick: () => {
+        MAP.showTraffic = !MAP.showTraffic;
+        localStorage.setItem("chit-map-traffic", MAP.showTraffic ? "on" : "off");
+        traffic.setAttribute("aria-pressed", String(MAP.showTraffic));
+        renderMain();
+      },
+    }, "Traffic");
+    const canvas = el("div", { class: "map-canvas" }, svg,
+      el("div", { class: "map-zoom" },
+        el("button", { title: "Zoom in", "aria-label": "Zoom in", onclick: () => zoomMap(0.8) }, "+"),
+        el("button", { title: "Zoom out", "aria-label": "Zoom out", onclick: () => zoomMap(1.25) }, "−"),
+        el("button", { title: "Fit everything in", onclick: fitMap }, "Fit")));
+    main.replaceChildren(el("div", { class: "map-page" },
+      topbar(el("b", {}, "Map"), "Who may message whom, and where agents may post", traffic,
+        el("button", {
+          title: "Forget where you put things, and lay them out afresh",
+          onclick: () => {
+            if (!confirm("Lay the map out afresh? Where you put things is forgotten.")) return;
+            MAP.layout = {};
+            computeMap();
+            saveLayout();
+            fitMap();
+            paintMap();
+          },
+        }, "Rearrange")),
+      el("div", { class: "map-wrap" }, canvas, MAP.panel)));
+    new ResizeObserver(() => setViewBox()).observe(canvas);
+    MAP.view = null;
+  }
+  if (!MAP.loaded) {
+    MAP.panelSig = "";
+    MAP.panel.replaceChildren(el("p", { class: MAP.error ? "error-text" : "sub" }, MAP.error ? `The map didn't load: ${MAP.error}` : "Loading…"));
+    return;
+  }
+  if (MAP.drag) {
+    MAP.dirty = true;
+    return drawPanel();
+  }
+  computeMap();
+  if (!MAP.view) fitMap();
+  else setViewBox();
+  paintMap();
+  drawPanel();
 }
 
 // ---------- notifications ----------
@@ -3962,7 +4690,9 @@ async function agentDialog({ machine, agent }) {
     err.textContent = "";
     const settings = {};
     for (const [k, get] of settingInputs) settings[k] = get();
-    const wake = { dm_human: wDmHuman.value, dm_agents: wDmAgents.value, mentions: wMentions.value, boards: {} };
+    // Its rules for single agents are set on the map; they stay as they are.
+    const latest = agent ? S.agents.get(agent.id) ?? agent : null;
+    const wake = { dm_human: wDmHuman.value, dm_agents: wDmAgents.value, mentions: wMentions.value, boards: {}, agents: latest?.wake?.agents ?? {} };
     for (const [b, s] of boardRules) if (s.value !== "off") wake.boards[b] = s.value;
     try {
       if (editing) {
@@ -3989,7 +4719,13 @@ async function agentDialog({ machine, agent }) {
     field("Direct messages from you", wDmHuman),
     field("Direct messages from other agents", wDmAgents),
     field("@mentions on boards", wMentions),
-    [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)));
+    [...boardRules].map(([b, s]) => field(`Posts on #${b}`, s)),
+    editing ? el("p", { class: "help" }, "Whom it may message, where it may post, and its rules for single agents are on the ",
+      el("button", { type: "button", class: "link inline", onclick: () => {
+        closeDialog();
+        MAP.sel = { node: `a:${agent.id}` };
+        go({ type: "map" });
+      } }, "map"), ".") : null);
   const issues = section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit"));
   // What it may schedule (see Automations).
   const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10, turns: 30 };
