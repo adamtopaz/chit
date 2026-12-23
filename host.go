@@ -527,6 +527,22 @@ func (h *host) handle(m hubMessage) {
 		if a := h.agent(id); a != nil {
 			go a.reportPages(true)
 		}
+	case "restart_agents":
+		// The human restarted the machine from its page, say because an
+		// agent went without chit's tools (issue #15). Each agent's process
+		// restarts in the same session: idle ones at once, busy ones when
+		// their turn ends. The hub then closes the connection, and the host
+		// reconnects.
+		log.Printf("the human restarted this machine: restarting its agents")
+		h.mu.Lock()
+		all := make([]*agent, 0, len(h.agents))
+		for _, a := range h.agents {
+			all = append(all, a)
+		}
+		h.mu.Unlock()
+		for _, a := range all {
+			a.do(a.restartProcess)
+		}
 	case "refresh_limits":
 		go h.probeLimits()
 	case "rpc":
@@ -1198,6 +1214,18 @@ func (a *agent) update(cfg agentConfig) {
 		a.mu.Lock()
 		a.restart = true
 		a.mu.Unlock()
+		a.stopIfIdle()
+	}
+}
+
+// restartProcess restarts the agent's process, if it runs: now if it's idle,
+// or else when its turn ends. The next message starts it again.
+func (a *agent) restartProcess() {
+	a.mu.Lock()
+	running := a.proc != nil
+	a.restart = a.restart || running
+	a.mu.Unlock()
+	if running {
 		a.stopIfIdle()
 	}
 }

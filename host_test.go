@@ -491,6 +491,74 @@ func TestApprovalIDsAreUnique(t *testing.T) {
 }
 
 // A steer for an agent with no turn under way goes back to the hub.
+// Restarting the machine from its page restarts each agent's process: idle
+// ones at once, busy ones when their turn ends (issue #15).
+func TestRestartAgents(t *testing.T) {
+	useFakeClaude(t)
+	root := t.TempDir()
+	h := testHost(t, root)
+	h.handle(hubMessage{Type: "sync", Agents: []agentConfig{
+		{ID: "idle", Name: "idle", Runtime: "claude", Dir: root, Token: "tok"},
+		{ID: "busy", Name: "busy", Runtime: "claude", Dir: root, Token: "tok"},
+		{ID: "off", Name: "off", Runtime: "claude", Dir: root, Token: "tok"},
+	}})
+	defer h.stopAll()
+	// waitStatus waits for an agent to report a status.
+	waitStatus := func(id, status string) {
+		t.Helper()
+		for {
+			if m := next(t, h, "status"); m["agent"] == id && m["status"] == status {
+				return
+			}
+		}
+	}
+	idle, _ := json.Marshal("idle")
+	busy, _ := json.Marshal("busy")
+	h.handle(hubMessage{Type: "deliver", Agent: idle, Text: "hi"})
+	waitStatus("idle", "idle")
+	h.handle(hubMessage{Type: "deliver", Agent: busy, Text: "HOLD"})
+	// The turn is under way once it uses its first tool (the host reports
+	// working as soon as it hands over the message).
+	for {
+		if m := next(t, h, "output"); m["agent"] == "busy" {
+			break
+		}
+	}
+
+	h.handle(hubMessage{Type: "restart_agents"})
+	waitStatus("idle", "stopped")
+	h.agent("busy").mu.Lock()
+	running := h.agent("busy").proc != nil
+	h.agent("busy").mu.Unlock()
+	if !running {
+		t.Fatal("the busy agent was stopped mid-turn")
+	}
+	h.handle(hubMessage{Type: "deliver", Agent: busy, Text: "FINISH", Steer: true, Tag: "1"})
+	waitStatus("busy", "idle")
+	waitStatus("busy", "stopped")
+	off := h.agent("off")
+	off.mu.Lock()
+	if off.proc != nil || off.restart {
+		t.Error("an agent that wasn't running was started or marked")
+	}
+	off.mu.Unlock()
+
+	// The next message starts it again, in the same session.
+	h.handle(hubMessage{Type: "deliver", Agent: busy, Text: "again"})
+	for {
+		if m := next(t, h, "output"); m["text"] == "echo: again" {
+			break
+		}
+	}
+	waitStatus("busy", "idle")
+	h.agent("busy").mu.Lock()
+	restart := h.agent("busy").restart
+	h.agent("busy").mu.Unlock()
+	if restart {
+		t.Error("the agent is still marked for a restart")
+	}
+}
+
 func TestSteerWithoutTurn(t *testing.T) {
 	useFakeClaude(t)
 	root := t.TempDir()

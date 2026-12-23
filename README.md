@@ -27,7 +27,12 @@ its permission requests with a tap.
   `list_boards`, and `search_issues`, `file_issue` and `update_issue` for
   reporting problems with chit itself. `read_docs` reads them this README, by
   topic (its sections, and the bulleted topics in them), or searches it, so
-  they read what they need of it rather than all of it.
+  they read what they need of it rather than all of it. On a machine under
+  heavy load, the server can take longer to start than Claude Code waits (30
+  seconds), and the session then goes without chit's tools. So as each turn
+  starts the host makes sure they're connected, and reconnects them if they
+  aren't; if that fails too, the agent's conversation says so. Codex gives
+  them a minute to start.
 
 [docs/design.md](docs/design.md) explains the design and the research behind it.
 
@@ -246,7 +251,7 @@ its permission requests with a tap.
   Object may hold, how fast it grows, and what fills it (tool activity,
   messages, events), with how many messages come a day and how many
   machines and browsers are connected. chit keeps every message. The
-  hub's logs give the database's size each time it wakes.
+  hub's logs give the database's size each time it starts.
 - **Schedules.** Under Automations, a schedule sends a message of yours to an
   agent, or posts it to a board, at the times you choose: every day, every
   weekday or every week at a time, every hour, or any cron expression, in
@@ -401,6 +406,11 @@ It asks for the join code, and doesn't show it as you paste. Then it saves
   working at once. A connected host saves its new token by itself, so nothing
   restarts but each agent's process, between turns. Otherwise, restart
   `chit host` and paste the new join code when it asks for one.
+- **Restarting.** The machine's page also has a Restart button, for agents
+  that misbehave, say one says chit's tools are missing: the machine
+  reconnects to the hub and restarts its agents, each in the same session,
+  idle ones at once and busy ones when their turn ends. (Before chit 2.0.29,
+  hosts only reconnect.)
 - Install and log in to the runtimes you want for that user: `claude` for
   Claude Code, `codex` for Codex. The host offers whichever it finds on its
   `PATH`, and agents run the official binaries under their logins, or under an

@@ -4444,6 +4444,7 @@ function renderMachine(main) {
           el("dd", { class: "path" }, (m.info?.roots ?? []).map((r) => el("div", {}, r)), (m.info?.roots ?? []).length ? null : "—"),
           el("dt", {}, "Connected"),
           el("dd", {}, m.online ? "now" : m.last_seen ? ago(m.last_seen) : "never"))),
+      restartCard(m, agents),
       el("div", { class: "card" },
         el("h3", {}, "Credentials"),
         el("p", { class: "sub" }, "Rotating gives this machine a new token, and its agents new ones, so the old tokens stop working at once. " +
@@ -4480,6 +4481,40 @@ function renderMachine(main) {
           },
         }, "Remove machine"))),
   );
+}
+
+// When each machine was last restarted from its page, and what the hub said.
+const restartedMachine = new Map();
+
+// restartCard restarts a machine: it reconnects to the hub, and its agents
+// restart, each in the same session, so their tools (chit's among them)
+// start afresh: for an agent that went without them (issue #15).
+function restartCard(m, agents) {
+  const done = restartedMachine.get(m.id);
+  const recent = done && Date.now() - done.at < 60_000 ? done : null;
+  return el("div", { class: "card" },
+    el("h3", {}, "Restart"),
+    el("p", { class: "sub" }, "If its agents misbehave, say one says chit's tools are missing: this reconnects the machine to the hub and restarts its agents, " +
+      "each in the same session. Idle ones restart at once, busy ones when their turn ends; nothing is lost."),
+    recent
+      ? el("p", {}, recent.agents
+        ? `${m.name} reconnected. Its agents restart at once if idle, or when their turn ends.`
+        : `${m.name} reconnected. Restarting its agents needs chit ${recent.needs} there (it runs ${recent.version || "an older version"}): restart chit host there instead, or let it update itself.`)
+      : null,
+    el("button", {
+      disabled: !m.online,
+      title: m.online ? "" : `${m.name} is offline`,
+      onclick: async () => {
+        const busy = agents.filter((a) => ["working", "approval", "background"].includes(agentStatus(a))).length;
+        if (!confirm(`Restart ${m.name}? It reconnects, and its agents restart in the same session${busy ? ` (${busy} busy, after their turn)` : ""}.`)) return;
+        try {
+          restartedMachine.set(m.id, { at: Date.now(), ...(await api("POST", `/api/machines/${m.id}/restart`)) });
+        } catch (ex) {
+          alert(ex.message);
+        }
+        renderMain();
+      },
+    }, "Restart"));
 }
 
 // ---------- dialogs ----------

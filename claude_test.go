@@ -45,9 +45,13 @@ func fakeClaude() {
 	out := json.NewEncoder(os.Stdout)
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 1<<20)
-	// usageRequest answers the control requests that ask about usage, as
-	// Claude Code does at any point, even mid-turn. It reports whether line
-	// was one.
+	// chit's tools, as Claude Code reports them: connected, unless a message
+	// says TOOLSDOWN (they failed, and a reconnect fixes them), TOOLSDEAD
+	// (they failed for good) or TOOLSSLOW (they start for a while).
+	tools, fixable, starting, reconnects := "connected", true, 0, 0
+	// usageRequest answers the control requests that ask about usage or
+	// chit's tools, as Claude Code does at any point, even mid-turn. It
+	// reports whether line was one.
 	usageRequest := func(line []byte) bool {
 		var m struct {
 			Type      string
@@ -66,6 +70,22 @@ func fakeClaude() {
 				"seven_day_opus": nil}}
 		case m.Request.Subtype == "get_context_usage":
 			resp = map[string]any{"totalTokens": 28821, "maxTokens": 1000000, "percentage": 3}
+		case m.Request.Subtype == "mcp_status":
+			chit := map[string]any{"name": "chit", "status": tools}
+			if starting > 0 {
+				starting--
+				chit["status"] = "pending"
+			} else if tools == "failed" {
+				chit["error"], chit["error_code"] = "MCP server connection timed out after 30000ms", "CONNECT_TIMEOUT"
+			}
+			resp = map[string]any{"mcpServers": []any{map[string]any{"name": "other", "status": "failed"}, chit}}
+		case m.Request.Subtype == "mcp_reconnect":
+			reconnects++
+			if !fixable {
+				out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": m.RequestID, "error": "Failed to reconnect to chit"}})
+				return true
+			}
+			tools, resp = "connected", map[string]any{}
 		default:
 			return false
 		}
@@ -121,6 +141,14 @@ func fakeClaude() {
 		case "user":
 			if images > 0 {
 				text += fmt.Sprintf(" [images=%d]", images)
+			}
+			switch {
+			case strings.Contains(text, "TOOLSDOWN"):
+				tools = "failed"
+			case strings.Contains(text, "TOOLSDEAD"):
+				tools, fixable = "failed", false
+			case strings.Contains(text, "TOOLSSLOW"):
+				starting = 3
 			}
 			if strings.Contains(text, "HOLD") {
 				// A turn that stays open, running a foreground subagent, until a
@@ -278,7 +306,12 @@ func fakeClaude() {
 				return reply
 			}
 			switch {
-			case strings.Contains(text, "TOOL"):
+			case strings.Contains(text, "TOOLS?"):
+				reply = fmt.Sprintf("tools %s, reconnects %d", tools, reconnects)
+				if starting > 0 {
+					reply += " (starting)"
+				}
+			case strings.Contains(text, "TOOL") && !strings.Contains(text, "TOOLS"):
 				reply = request("Bash", map[string]any{"command": "echo hi"})
 			case strings.Contains(text, "ASK"):
 				reply = request("AskUserQuestion", map[string]any{"questions": []any{
@@ -417,6 +450,61 @@ func TestClaudeTurns(t *testing.T) {
 	}
 	if p.Err() != "" {
 		t.Errorf("process error = %q", p.Err())
+	}
+}
+
+// chit's tools reconnect when they failed to start, as on a machine under
+// heavy load (issue #15), and the agent's conversation hears if they still
+// don't.
+func TestClaudeReconnectsTools(t *testing.T) {
+	useFakeClaude(t)
+	defer func(d time.Duration) { toolsPoll = d }(toolsPoll)
+	toolsPoll = 50 * time.Millisecond
+	ask := func(p Process, ev *events, text string) string {
+		t.Helper()
+		p.Send(text, nil)
+		got := ev.waitFor(t, "output text")
+		ev.waitFor(t, "status idle")
+		return got
+	}
+	settle := func(p Process, ev *events, want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			got := ask(p, ev, "TOOLS?")
+			if got == "output text "+want || time.Now().After(deadline) {
+				if got != "output text "+want {
+					t.Errorf("got %q, want %q", got, want)
+				}
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	ev := newEvents()
+	p, err := claudeRuntime{}.Start(AgentSpec{Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	ask(p, ev, "hello")
+	settle(p, ev, "tools connected, reconnects 0") // nothing to do
+	ask(p, ev, "TOOLSDOWN")
+	settle(p, ev, "tools connected, reconnects 1")
+	ask(p, ev, "TOOLSSLOW") // starting, then connected: no reconnect
+	settle(p, ev, "tools connected, reconnects 1")
+
+	ev = newEvents()
+	p2, err := claudeRuntime{}.Start(AgentSpec{Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Stop()
+	p2.Send("TOOLSDEAD", nil)
+	got := ev.waitFor(t, "output error")
+	if !strings.Contains(got, "chit's tools didn't connect (MCP server connection timed out after 30000ms)") {
+		t.Errorf("error = %q", got)
 	}
 }
 

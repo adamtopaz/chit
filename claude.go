@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -300,6 +301,7 @@ type claudeProcess struct {
 	model      string // the model's full name, as last reported
 	inTurn     bool   // between a turn's init and its result
 	blocked    *Limit // the usage limit that stops requests, while Claude says one does
+	checking   bool   // checkTools is under way
 	// What it's doing beside its replies (see Live): its todos, by number
 	// (from TaskCreate) or from a TodoWrite, its tasks, and todos created
 	// but not yet numbered, by their tool use's ID.
@@ -782,6 +784,81 @@ func (p *claudeProcess) controlWait(req map[string]any, timeout time.Duration) (
 	}
 }
 
+// checkTools makes sure, as a turn starts, that chit's own tools (its MCP
+// server, "chit") are connected. Claude Code gives the server 30 seconds to
+// start, and on a machine under heavy load it can take longer: the session
+// then runs without chit's tools, so the agent can't reply to anyone, nor say
+// that it can't. Claude Code doesn't try again by itself; a reconnect brings
+// the tools back in the same session, and the turn can use them at its next
+// step.
+func (p *claudeProcess) checkTools() {
+	p.mu.Lock()
+	if p.checking {
+		p.mu.Unlock()
+		return
+	}
+	p.checking = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.checking = false
+		p.mu.Unlock()
+	}()
+	status, why := p.toolsStatus()
+	// Still starting: wait for it to connect or give up, as Claude Code
+	// does after 30 seconds.
+	for deadline := time.Now().Add(2 * time.Minute); status == "pending" && time.Now().Before(deadline); {
+		select {
+		case <-p.done:
+			return
+		case <-time.After(toolsPoll):
+		}
+		status, why = p.toolsStatus()
+	}
+	switch status {
+	case "", "connected", "pending", "disabled":
+		return // fine, or nothing to do about it (an older Claude Code doesn't say)
+	}
+	log.Printf("chit's tools %s in a Claude session (%s); reconnecting them", status, why)
+	if _, err := p.controlWait(map[string]any{"subtype": "mcp_reconnect", "serverName": "chit"}, 2*time.Minute); err != nil {
+		why = err.Error()
+	}
+	if status, again := p.toolsStatus(); status == "connected" {
+		log.Printf("chit's tools are back")
+		return
+	} else if again != "" {
+		why = again
+	}
+	p.ev.Output("error", "chit's tools didn't connect ("+why+"), nor when chit tried again, so the agent can't message anyone or post this turn. "+
+		"chit tries again when its next turn starts; Restart on its machine's page restarts it.")
+}
+
+// toolsPoll is how often checkTools asks again while chit's tools start.
+var toolsPoll = 2 * time.Second
+
+// toolsStatus asks Claude Code how chit's tools server is: pending,
+// connected, failed and so on, and why it failed. It's "" if Claude Code
+// doesn't say.
+func (p *claudeProcess) toolsStatus() (status, why string) {
+	resp, err := p.controlWait(map[string]any{"subtype": "mcp_status"}, 15*time.Second)
+	if err != nil {
+		return "", ""
+	}
+	var r struct {
+		Servers []struct {
+			Name, Status, Error string
+			Code                string `json:"error_code"`
+		} `json:"mcpServers"`
+	}
+	json.Unmarshal(resp, &r)
+	for _, s := range r.Servers {
+		if s.Name == "chit" {
+			return s.Status, cmp.Or(truncate(s.Error, 200), s.Code, s.Status)
+		}
+	}
+	return "", ""
+}
+
 // Interrupt ends the turn under way. Messages steered into it that Claude
 // hasn't taken in yet are withdrawn (cancel_queued), rather than starting a
 // turn of their own once this one stops; they wait for the next turn.
@@ -1044,6 +1121,7 @@ func (p *claudeProcess) handle(line []byte) {
 			p.liveTasks = running
 			p.mu.Unlock()
 			p.ev.Status("working", session)
+			go p.checkTools()
 			if dropped {
 				p.sendLive()
 			}

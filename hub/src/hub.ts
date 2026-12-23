@@ -498,6 +498,8 @@ const MAX_FILE = 20 << 20; // the largest file an agent names that the web app r
 const FILE_LINK_FILES = 50;
 const FILE_LINK_TTL = 3600_000;
 const FILE_LINK_HOST = "2.0.27";
+// The first release whose hosts restart their agents when asked (issue #15).
+const RESTART_HOST = "2.0.29";
 const AGE_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
 
 // tarFolder is the folder a file link's files go in.
@@ -2401,6 +2403,26 @@ export class Hub extends DurableObject<Env> {
       if (!this.row(`SELECT 1 FROM machines WHERE id = ?`, m[1])) throw new HttpError(404, "no such machine");
       if (!this.toHost(m[1], { type: "refresh_limits" })) throw new HttpError(409, "the machine is offline");
       return json({ ok: true });
+    }
+    if ((m = path.match(/^\/api\/machines\/([^/]+)\/restart$/)) && method === "POST") {
+      // The machine reconnects, and its host restarts its agents, each in the
+      // same session: idle ones at once, busy ones when their turn ends. Their
+      // tools (chit's MCP server among them) start afresh (issue #15).
+      if (!this.row(`SELECT 1 FROM machines WHERE id = ?`, m[1])) throw new HttpError(404, "no such machine");
+      const socks = this.ctx.getWebSockets(`host:${m[1]}`);
+      if (!socks.length) throw new HttpError(409, "the machine is offline");
+      const version = this.hostVersion(m[1]);
+      const agents = versionAtLeast(version, RESTART_HOST);
+      for (const ws of socks) {
+        try {
+          if (agents) ws.send(JSON.stringify({ type: "restart_agents" }));
+          ws.close(1012, "the human restarted this machine");
+        } catch (e) {
+          console.error("restarting a machine", e);
+        }
+      }
+      console.log(`machine ${m[1]} restarted by the human${agents ? ", with its agents" : ` (chit ${version}: only reconnected)`}`);
+      return json({ ok: true, agents, version, needs: RESTART_HOST });
     }
     if (path === "/api/limits/refresh" && method === "POST") {
       // Hosts look up their accounts' limits again, and report them.
