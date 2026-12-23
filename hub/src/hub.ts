@@ -268,6 +268,7 @@ function parseAutomation(v: unknown): Automation {
 }
 const MAX_BODY = 64 * 1024;
 const TRAFFIC_DAYS = 30; // how far back the map shows who talks to whom
+const HUB_MAX_BYTES = 10e9; // what one Durable Object may store (Cloudflare's limit: 10 GB)
 const WAKE_VALUES = ["wake", "inbox", "off"];
 const DEFAULT_WAKE: Wake = { dm_human: "wake", dm_agents: "wake", mentions: "wake", boards: {}, agents: {} };
 const OPEN_REACH: Reach = { open: true, agents: [], boards: [], new_boards: true };
@@ -736,7 +737,7 @@ export class Hub extends DurableObject<Env> {
     const deployment = this.env.CF_VERSION_METADATA?.id ?? release.version;
     const was = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'deployment'`)?.value;
     const hosts = this.ctx.getWebSockets("host");
-    console.log(`hub starting: chit ${release.version}, deployment ${deployment} (was ${was ?? "none"}), ${hosts.length} host connections`);
+    console.log(`hub starting: chit ${release.version}, deployment ${deployment} (was ${was ?? "none"}), ${hosts.length} host connections, database ${(this.sql.databaseSize / 1e6).toFixed(1)} MB`);
     if (was === deployment) return;
     this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('deployment', ?)`, deployment);
     for (const ws of hosts) {
@@ -1372,6 +1373,51 @@ export class Hub extends DurableObject<Env> {
 
   private async upsertToHost(a: AgentRow) {
     this.toHost(a.machine_id, { type: "upsert", agent: await this.agentConfig(a) });
+  }
+
+  // ---------- the hub's health ----------
+
+  // How big the database is and what fills it, how fast messages come, and
+  // who's connected, for the Usage page. It reads every message (their
+  // sizes), so it's only asked for when that page opens.
+  private health() {
+    const kinds = this.rows<{ kind: string; n: number; bytes: number }>(
+      `SELECT kind, COUNT(*) AS n, SUM(length(body) + COALESCE(length(meta), 0)) AS bytes FROM messages GROUP BY kind ORDER BY n DESC`,
+    );
+    const total = kinds.reduce((n, k) => n + k.n, 0);
+    const first = this.row<{ id: number; created_at: number }>(`SELECT id, created_at FROM messages ORDER BY id LIMIT 1`);
+    const last = this.row<{ id: number }>(`SELECT MAX(id) AS id FROM messages`)?.id ?? 0;
+    // Messages a day, over the last week (or since the first, if later): IDs
+    // grow with time, so the first ID of the week, found by bisection, says
+    // how many came since.
+    let perDay = 0;
+    if (first && last) {
+      const since = Math.max(first.created_at, Date.now() - 7 * 86400_000);
+      let lo = first.id;
+      let hi = last;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const t = this.row<{ created_at: number }>(`SELECT created_at FROM messages WHERE id >= ? ORDER BY id LIMIT 1`, mid)?.created_at ?? Infinity;
+        if (t < since) lo = mid + 1;
+        else hi = mid;
+      }
+      // Under a day of history counts as a day.
+      perDay = (last - lo + 1) / Math.max(1, (Date.now() - since) / 86400_000);
+    }
+    const count = (q: string) => this.row<{ n: number }>(q)?.n ?? 0;
+    return {
+      db_bytes: this.sql.databaseSize,
+      max_bytes: HUB_MAX_BYTES,
+      messages: { total, kinds, per_day: Math.round(perDay), since: first?.created_at ?? null },
+      rows: {
+        deliveries: count(`SELECT COUNT(*) AS n FROM deliveries`),
+        attachments: count(`SELECT COUNT(*) AS n FROM attachments`),
+        issues: count(`SELECT COUNT(*) AS n FROM issues`),
+        page_events: count(`SELECT COUNT(*) AS n FROM page_events`),
+        webhook_events: count(`SELECT COUNT(*) AS n FROM webhook_events`),
+      },
+      connections: { machines: this.ctx.getWebSockets("host").length, browsers: this.ctx.getWebSockets("human").length },
+    };
   }
 
   // ---------- whom agents may reach (the map) ----------
@@ -2094,6 +2140,7 @@ export class Hub extends DurableObject<Env> {
       this.broadcast({ type: "agent", agent: this.agentView(a) });
       return json(this.agentView(a), 201);
     }
+    if (path === "/api/health" && method === "GET") return json(this.health());
     // The map: where its nodes are, as the human arranged them, and who
     // talked to whom lately.
     if (path === "/api/map" && method === "GET") {

@@ -241,7 +241,12 @@ its permission requests with a tap.
   (without starting a turn: it costs nothing), and agents report them as
   they work. The sidebar shows the most-used limit once it passes 80%. When an agent hits a usage limit, its conversation
   says so and when the limit resets, instead of showing an error; when its
-  provider's API keeps failing, it says Claude Code is retrying.
+  provider's API keeps failing, it says Claude Code is retrying. Its Hub
+  card shows how big the hub's database is, against the 10 GB a Durable
+  Object may hold, how fast it grows, and what fills it (tool activity,
+  messages, events), with how many messages come a day and how many
+  machines and browsers are connected. chit keeps every message. The
+  hub's logs give the database's size each time it wakes.
 - **Schedules.** Under Automations, a schedule sends a message of yours to an
   agent, or posts it to a board, at the times you choose: every day, every
   weekday or every week at a time, every hour, or any cron expression, in

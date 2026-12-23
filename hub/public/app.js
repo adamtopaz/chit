@@ -2334,6 +2334,56 @@ function usageHint() {
 
 let refreshing = 0;
 
+// The hub's health: how big its database is and what fills it. It's loaded
+// when the Usage page opens (it costs the hub a read of every message), and
+// again after a minute.
+const HEALTH = { data: null, at: 0, loading: false, error: "" };
+
+async function loadHealth() {
+  HEALTH.loading = true;
+  try {
+    HEALTH.data = await api("GET", "/api/health");
+    HEALTH.error = "";
+  } catch (err) {
+    HEALTH.error = err.message;
+  }
+  HEALTH.at = Date.now();
+  HEALTH.loading = false;
+  if (S.view.type === "usage") renderMain();
+}
+
+// Sizes in decimal units, as Cloudflare states its limits.
+const mb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} KB`);
+
+function healthCard() {
+  if (!HEALTH.loading && Date.now() - HEALTH.at > 60_000) loadHealth();
+  const h = HEALTH.data;
+  const head = el("div", { class: "card-head" }, el("h3", {}, "Hub"), el("span", { class: "sub" }, "chit's server: one Cloudflare Durable Object"));
+  if (!h) return el("div", { class: "card" }, head, el("p", { class: HEALTH.error ? "error-text" : "sub" }, HEALTH.error ? `Couldn't load it: ${HEALTH.error}` : "Loading…"));
+  const pct = (h.db_bytes / h.max_bytes) * 100;
+  const total = h.messages.total || 1;
+  // Its growth, by how much a message takes (with its share of the rest)
+  // and how many come a day.
+  const perDay = (h.db_bytes / total) * h.messages.per_day;
+  const left = perDay > 0 ? (h.max_bytes - h.db_bytes) / perDay : Infinity;
+  const when = left === Infinity ? "" : left > 730 ? `about ${Math.round(left / 365)} years` : left > 60 ? `about ${Math.round(left / 30)} months` : `about ${Math.round(left)} days`;
+  const kindName = { activity: "tool activity", message: "messages", event: "events" };
+  const kinds = h.messages.kinds.map((k) => `${thousands(k.n)} ${kindName[k.kind] ?? k.kind} (${mb(k.bytes)} of text)`).join(", ");
+  const c = h.connections;
+  return el("div", { class: "card" }, head,
+    el("div", { class: "limits" },
+      el("div", { class: `limit ${pct >= 80 ? "high" : ""}` },
+        el("span", { class: "name" }, "Database"),
+        el("span", { class: "bar" }, el("span", { style: `width:${Math.max(0.5, Math.min(100, pct))}%` })),
+        el("span", { class: "pct" }, pct < 1 ? "<1%" : `${Math.round(pct)}%`),
+        el("span", { class: "sub" }, `${mb(h.db_bytes)} of ${mb(h.max_bytes)}`))),
+    el("p", { class: "sub" }, perDay > 0
+      ? `Grows about ${mb(perDay)} a day; at that rate it would be full in ${when}. chit keeps every message.`
+      : "chit keeps every message."),
+    el("p", { class: "sub" }, `${thousands(h.messages.total)} messages${h.messages.since ? ` since ${new Date(h.messages.since).toLocaleDateString()}` : ""}, about ${thousands(h.messages.per_day)} a day lately: ${kinds}.`),
+    el("p", { class: "sub" }, `Connected: ${c.machines} machine${c.machines === 1 ? "" : "s"}, ${c.browsers} browser${c.browsers === 1 ? "" : "s"}.`));
+}
+
 function renderUsage(main) {
   delete main.dataset.page;
   const refresh = el("button", {
@@ -2374,10 +2424,13 @@ function renderUsage(main) {
           el("span", { class: "pct" }, `${pct}%`),
           el("span", { class: "sub" }, `${thousands(a.usage.context.used)} of ${thousands(a.usage.context.max)} tokens`))))));
   }
+  const none = !cards.length;
+  cards.push(healthCard());
   main.replaceChildren(
-    topbar(el("b", {}, "Usage"), "Your accounts' usage limits, and how full each agent's context is", refresh),
+    topbar(el("b", {}, "Usage"), "Your accounts' usage limits, how full each agent's context is, and the hub's storage", refresh),
     el("div", { class: "cards" },
-      ...(cards.length ? cards : [el("div", { class: "empty" }, "Nothing reported yet. Machines report their accounts' limits when chit host 2.0.5 or later connects, and agents their context after each turn.")])));
+      none ? el("p", { class: "sub" }, "No limits reported yet. Machines report their accounts' limits when chit host 2.0.5 or later connects, and agents their context after each turn.") : null,
+      ...cards));
 }
 
 // ---------- map ----------
