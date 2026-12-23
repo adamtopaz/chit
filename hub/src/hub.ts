@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
   dispatched INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (agent_id, message_id)
 );
+-- The deliveries still waiting, so finding an agent's reads only those, not
+-- every message it ever got.
+CREATE INDEX IF NOT EXISTS deliveries_waiting ON deliveries (agent_id, message_id) WHERE dispatched = 0;
 CREATE TABLE IF NOT EXISTS turns (agent_id TEXT NOT NULL, at INTEGER NOT NULL, by_human INTEGER NOT NULL);
 -- Logins of the human, by token or passkey; the cookie holds the secret.
 CREATE TABLE IF NOT EXISTS sessions (
@@ -1081,7 +1084,8 @@ export class Hub extends DurableObject<Env> {
       // Your messages to it that wait for its next turn, and how many messages
       // wait in all (from you, other agents and boards).
       queued: this.rows<{ id: number }>(
-        `SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
+        // CROSS JOIN: from its waiting deliveries, not its whole conversation.
+        `SELECT m.id FROM deliveries d CROSS JOIN messages m ON m.id = d.message_id
          WHERE d.agent_id = ? AND d.dispatched = 0 AND m.conv = ? AND m.sender = 'human' ORDER BY m.id`,
         a.id,
         dmConv(a.id, "human"),
@@ -1649,7 +1653,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (a.paused || BUSY.has(a.status)) return;
     const pending = this.rows<MessageRow & { wake: number }>(
-      `SELECT m.*, d.wake FROM deliveries d JOIN messages m ON m.id = d.message_id
+      `SELECT m.*, d.wake FROM deliveries d CROSS JOIN messages m ON m.id = d.message_id
        WHERE d.agent_id = ? AND d.dispatched = 0 ORDER BY m.id`,
       agentId,
     );
@@ -2465,7 +2469,7 @@ export class Hub extends DurableObject<Env> {
       if (!a) throw new HttpError(404, "no such agent");
       const id = Number(m[2]);
       const msg = this.row<MessageRow>(
-        `SELECT m.* FROM deliveries d JOIN messages m ON m.id = d.message_id
+        `SELECT m.* FROM deliveries d CROSS JOIN messages m ON m.id = d.message_id
          WHERE d.agent_id = ? AND d.message_id = ? AND d.dispatched = 0 AND m.sender = 'human' AND m.conv = ?`,
         a.id,
         id,
