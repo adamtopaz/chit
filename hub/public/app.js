@@ -3711,8 +3711,11 @@ function pageEventEl(m) {
     pretty ? el("pre", { class: "pe-data" }, pretty) : null);
 }
 
-function messageEl(m, { cont, quoted, sending, queued }) {
+function messageEl(m, { cont, quoted, sending, queued, stamp }) {
   const mine = m.sender === "human";
+  const bubble = m.body?.trim() ? fileLinks(el("div", { class: "bubble md", html: markdown(m.body) }), fileAgent(m)) : null;
+  // A message under another's header has its time beside it.
+  const time = cont && !sending ? stamp : null;
   return el("div", { class: `msg ${mine ? "mine" : ""} ${cont ? "cont" : ""} ${sending ? "sending" : ""} ${queued ? "queued" : ""}`, "data-id": m.id },
     cont ? null : el("div", { class: "meta" },
       el("span", { class: "who" }, senderName(m)),
@@ -3725,8 +3728,9 @@ function messageEl(m, { cont, quoted, sending, queued }) {
           el("b", {}, quoted ? senderName(quoted) : `#${m.reply_to}`), quoted ? ` ${snippet(quoted.body)}` : " an earlier message")
       : null,
     m.meta?.notify ? el("div", { class: "notified", title: "Sent to your devices as a push notification" }, icon("bell"), m.meta.urgent ? "Urgent notification" : "Notification") : null,
-    m.body?.trim() ? fileLinks(el("div", { class: "bubble md", html: markdown(m.body) }), fileAgent(m)) : null,
+    bubble && time ? el("div", { class: "line" }, bubble, time) : bubble,
     attachmentsEl(m.meta?.attachments ?? m.attachments),
+    !bubble && time ? time : null,
     queued ? queuedActions(S.view.id, m) : null,
     S.view.type === "board" && !sending ? el("button", { type: "button", class: "link reply", onclick: () => replyTo(m) }, "Reply") : null);
 }
@@ -3735,7 +3739,7 @@ function messageEl(m, { cont, quoted, sending, queued }) {
 // opened. A line's full text shows when it's tapped.
 const openActivity = new Set(); // the first message id of each opened run, across renders
 
-function activityRun(first) {
+function activityRun(first, stamp) {
   const summary = el("summary", {});
   const rows = el("div", { class: "tools" });
   const box = el("details", { class: "activity", ontoggle: () => (box.open ? openActivity.add(first) : openActivity.delete(first)) }, summary, rows);
@@ -3749,29 +3753,29 @@ function activityRun(first) {
       const arg = m ? m[2] : "";
       rows.append(el("div", { class: "tool", title: body, onclick: (e) => e.currentTarget.classList.toggle("open") }, el("b", {}, name), arg ? el("span", { class: "arg" }, arg) : null));
       n++;
-      summary.replaceChildren(el("span", {}, `${n} tool ${n === 1 ? "call" : "calls"}`), el("span", { class: "last" }, name));
+      summary.replaceChildren(el("span", {}, `${n} tool ${n === 1 ? "call" : "calls"}`), el("span", { class: "last" }, name), stamp);
     },
   };
 }
 
-const errorish = (body) => /\b(error|exited|failed|crashed|overloaded)\b/i.test(body);
+const errorish = (body) => /\b(error|exited|failed|crashed|overloaded)\b|^chit's tools didn't connect/i.test(body);
 
-function eventEl(m, last) {
+function eventEl(m, last, stamp) {
   if (m.meta?.notice === "limit") {
     // A usage limit: when it resets.
     const until = m.meta.until;
     return el("div", { class: "notice-card" }, icon("clock"),
-      el("div", { class: "t" }, m.body, until ? ` It resets ${untilText(until)}; send a message after that to go on.` : ""));
+      el("div", { class: "t" }, m.body, until ? ` It resets ${untilText(until)}; send a message after that to go on.` : ""), stamp);
   }
-  if (m.meta?.notice) return el("div", { class: "event" }, m.body);
-  if (!errorish(m.body)) return el("div", { class: `event ${/denied|wasn't|ended/i.test(m.body) ? "warn" : ""}` }, m.body);
+  if (m.meta?.notice) return el("div", { class: "event" }, m.body, stamp);
+  if (!errorish(m.body)) return el("div", { class: `event ${/denied|wasn't|ended/i.test(m.body) ? "warn" : ""}` }, m.body, stamp);
   // An error is a banner; the latest, while the agent is stopped by it,
   // offers to start it again.
   const a = S.view.type === "agent" ? S.agents.get(S.view.id) : null;
   const again = last && a && agentStatus(a) === "error"
     ? el("button", { type: "button", onclick: () => act(a, "start") }, icon("play"), "Start again")
     : null;
-  return el("div", { class: "event-card" }, icon("alert"), el("div", { class: "t" }, m.body), again);
+  return el("div", { class: "event-card" }, icon("alert"), el("div", { class: "t" }, m.body), stamp, again);
 }
 
 // working says what the open agent is doing, at the end of its conversation.
@@ -3899,16 +3903,25 @@ function renderMessages(keepScroll) {
   let run = null;
   let prev = null;
   let day = null;
+  // Everything in the thread has its time, subtly; a time the last one shown
+  // already says shows only when hovered.
+  let shown = null;
+  const stamp = (t) => {
+    const label = timeOf(t);
+    const same = label === shown;
+    shown = label;
+    return el("time", { class: `stamp ${same ? "same" : ""}`, datetime: new Date(t).toISOString(), title: clock(t) }, label);
+  };
   list.forEach((m, n) => {
     const d = new Date(m.created_at).toDateString();
     if (d !== day) {
       kids.push(el("div", { class: "day" }, dayLabel(m.created_at)));
       day = d;
-      prev = run = null;
+      prev = run = shown = null;
     }
     if (m.kind === "activity") {
       if (!run) {
-        run = activityRun(m.id);
+        run = activityRun(m.id, stamp(m.created_at));
         kids.push(run.el);
       }
       run.add(m.body);
@@ -3916,18 +3929,20 @@ function renderMessages(keepScroll) {
     }
     run = null;
     if (m.kind === "event") {
-      kids.push(eventEl(m, n === lastError));
+      kids.push(eventEl(m, n === lastError, stamp(m.created_at)));
       prev = null;
       return;
     }
     if (m.meta?.page_event) {
+      shown = timeOf(m.created_at); // its head has its time
       kids.push(pageEventEl(m));
       prev = null;
       return;
     }
     // Messages from the same sender within a few minutes share one header.
     const cont = !!prev && prev.sender === m.sender && !m.reply_to && new Date(m.created_at) - new Date(prev.created_at) < 5 * 60e3;
-    kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null, queued: queuedIds.has(m.id) }));
+    const time = stamp(m.created_at); // under its own header, the header has it
+    kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null, queued: queuedIds.has(m.id), stamp: time }));
     prev = m;
   });
   for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, attachments: p.attachments, created_at: Date.now() }, { sending: true }));

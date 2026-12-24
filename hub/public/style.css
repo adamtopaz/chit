@@ -175,6 +175,22 @@ button.pill { background: none; font: inherit; font-size: 12px; padding: 0 8px; 
 .msg.mine { align-self: flex-end; align-items: flex-end; max-width: min(640px, 80%); }
 .msg.mine .meta { justify-content: flex-end; }
 .msg.mine .bubble { background: var(--mine); border-color: transparent; }
+/* Times, subtly: beside a message under another's header, on a run of tool
+   calls and on events. One that repeats the last time shown shows only when
+   hovered. */
+.stamp { font-size: 11px; font-weight: 400; color: var(--muted); opacity: .75; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
+.stamp.same { display: none; }
+@media (hover: hover) {
+  .msg:hover .stamp.same, .activity summary:hover .stamp.same, .event:hover .stamp.same,
+  .event-card:hover .stamp.same, .notice-card:hover .stamp.same { display: inline; }
+}
+.msg .line { display: flex; align-items: flex-end; gap: 6px; max-width: 100%; min-width: 0; }
+.msg.mine .line { flex-direction: row-reverse; }
+.msg .line > .bubble { min-width: 0; }
+.msg .line > .stamp { padding-bottom: 4px; }
+.activity summary .stamp { margin-left: 2px; }
+.event .stamp { margin-left: 8px; }
+.event-card .stamp, .notice-card .stamp { margin-top: 3px; }
 .msg.sending { opacity: .55; }
 /* A message that waits for the agent's next turn. */
 .msg.queued .bubble { background: transparent; border: 1.5px dashed color-mix(in srgb, var(--accent) 45%, var(--line)); }
