@@ -297,6 +297,8 @@ func TestMCP(t *testing.T) {
 			w.Write([]byte(`[{"id":3,"from":"builder","body":"main is red","at":0}]`))
 		case "/api/agent/agents":
 			w.Write([]byte(`[{"name":"builder","machine":"jet","runtime":"claude","model":"claude-opus-5-5","dir":"/w","status":"idle"}]`))
+		case "/api/agent/usage":
+			w.Write([]byte(`{"text":"Your account's usage limits: 5-hour 18% used."}`))
 		default:
 			w.Write([]byte(`[]`))
 		}
@@ -313,6 +315,7 @@ func TestMCP(t *testing.T) {
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_messages","arguments":{"conversation":"#builds"}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"nope"}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"check_usage","arguments":{}}}`,
 	}, "\n") + "\n"
 	var out strings.Builder
 	if err := serveMCP(strings.NewReader(in), &out, c); err != nil {
@@ -324,8 +327,8 @@ func TestMCP(t *testing.T) {
 		json.Unmarshal([]byte(l), &m)
 		replies = append(replies, m)
 	}
-	if len(replies) != 7 {
-		t.Fatalf("got %d replies, want 7 (none for the notification):\n%s", len(replies), out.String())
+	if len(replies) != 8 {
+		t.Fatalf("got %d replies, want 8 (none for the notification):\n%s", len(replies), out.String())
 	}
 	if v := replies[0]["result"].(map[string]any)["protocolVersion"]; v != "2025-06-18" {
 		t.Errorf("protocol version = %v", v)
@@ -352,6 +355,9 @@ func TestMCP(t *testing.T) {
 	}
 	if s, _ := text(6); s != "builder: claude (claude-opus-5-5) on jet, in /w (idle)" {
 		t.Errorf("list_agents = %q", s)
+	}
+	if s, _ := text(7); s != "Your account's usage limits: 5-hour 18% used." {
+		t.Errorf("check_usage = %q", s)
 	}
 	if want := `POST /api/agent/send Bearer chit_agent_t {"text":"hi","to":"builder"}`; got[0] != want {
 		t.Errorf("hub saw %q, want %q", got[0], want)

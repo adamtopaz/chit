@@ -646,6 +646,8 @@ export class Hub extends DurableObject<Env> {
   // Requests to hosts awaiting an answer. The object stays in memory while the
   // HTTP request that made one is open, so a plain map is enough.
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number; machine: string }>();
+  // When each machine was last asked to look up its limits for check_usage.
+  private limitsAsked = new Map<string, number>();
   private savingPayloads = new Set<string>(); // agents whose webhook payloads are being saved
   // Cloudflare Access's signing keys, by key ID, cached for an hour.
   private accessKeys: { keys: Map<string, CryptoKey>; fetched: number } | null = null;
@@ -1097,6 +1099,67 @@ export class Hub extends DurableObject<Env> {
       created_at: a.created_at,
       last_active: a.last_active,
     };
+  }
+
+  // usageOf tells an agent its usage allotment (check_usage): its account's
+  // limits, as its machine last reported them, how full its context is, and
+  // how many turns and urgent messages others may still start or steer into
+  // it this hour. Limits older than a few minutes are looked up again first
+  // (without starting a turn, so at no cost), waiting a few seconds for them.
+  private async usageOf(a: AgentRow): Promise<{ text: string }> {
+    const limitsOf = () => this.row<{ account: string | null; plan: string | null; windows: string; at: number }>(
+      `SELECT account, plan, windows, at FROM limits WHERE machine_id = ? AND runtime = ?`, a.machine_id, a.runtime);
+    let lim = limitsOf();
+    const asked = this.limitsAsked.get(a.machine_id) ?? 0;
+    if ((!lim || Date.now() - lim.at > 5 * 60_000) && Date.now() - asked > 60_000 && this.toHost(a.machine_id, { type: "refresh_limits" })) {
+      this.limitsAsked.set(a.machine_id, Date.now());
+      const before = lim?.at ?? 0;
+      for (let i = 0; i < 40 && (lim?.at ?? 0) <= before; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        lim = limitsOf();
+      }
+    }
+    const now = Date.now();
+    const span = (ms: number) => {
+      const m = Math.max(0, Math.round(ms / 60_000));
+      if (m < 60) return `${m}m`;
+      const h = Math.floor(m / 60);
+      return h < 48 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+    };
+    const utc = (t: number) => new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    const machine = this.row<{ name: string }>(`SELECT name FROM machines WHERE id = ?`, a.machine_id)?.name ?? "its machine";
+    const runtime = a.runtime === "claude" ? "Claude Code" : a.runtime === "codex" ? "Codex" : a.runtime;
+    const lines: string[] = [];
+    const windows = lim ? (JSON.parse(lim.windows) as { name: string; used_percent: number; resets_at: number | null; blocked?: boolean }[]) : [];
+    if (lim && windows.length) {
+      // Others on the same account draw on the same allotment.
+      let others = 0;
+      if (lim.account) {
+        const machines = this.rows<{ machine_id: string }>(`SELECT machine_id FROM limits WHERE runtime = ? AND account = ?`, a.runtime, lim.account).map((r) => r.machine_id);
+        others = this.rows<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM agents WHERE runtime = ? AND id != ? AND machine_id IN (${machines.map(() => "?").join(",")})`,
+          a.runtime, a.id, ...machines,
+        )[0]?.n ?? 0;
+      }
+      const about = [`${runtime} on ${machine}`, lim.plan ? `${lim.plan} plan` : "", others ? `shared with ${others} other agent${others === 1 ? "" : "s"} on the same account` : ""].filter(Boolean).join(", ");
+      lines.push(`Your account's usage limits, as of ${span(now - lim.at)} ago (${about}):`);
+      for (const w of windows) {
+        const resets = w.resets_at ? `; resets in ${span(w.resets_at * 1000 - now)} (${utc(w.resets_at * 1000)})` : "";
+        lines.push(`- ${w.name}: ${Math.round(w.used_percent)}% used${resets}${w.blocked ? ". Reached: requests stop until it resets" : ""}.`);
+      }
+    } else {
+      lines.push(`${runtime} on ${machine} hasn't reported usage limits for your account${lim ? " (an account under an API key has none)" : " yet"}.`);
+    }
+    const ctx = (a.usage ? JSON.parse(a.usage) : {}).context as { used: number; max: number; at: number } | undefined;
+    if (ctx?.max) {
+      lines.push(`Your context: ${ctx.used.toLocaleString("en-US")} of ${ctx.max.toLocaleString("en-US")} tokens (${Math.round((100 * ctx.used) / ctx.max)}%), after your last turn.`);
+    }
+    const hourAgo = now - 3600_000;
+    const turns = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM turns WHERE agent_id = ? AND by_human = 0 AND at > ?`, a.id, hourAgo)!.n;
+    const urgentLimit = parseAutomation(a.automation ? JSON.parse(a.automation) : null).urgent;
+    const urgent = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM urgent_steers WHERE agent_id = ? AND at > ?`, a.id, hourAgo)!.n;
+    lines.push(`In the last hour, others started ${turns} of the ${this.turnLimit(a)} turns they may start for you, and steered ${urgent} of ${urgentLimit} urgent messages into your turns.`);
+    return { text: lines.join("\n") };
   }
 
   // turnLimit is how many turns an hour others may start for an agent: its
@@ -3624,6 +3687,7 @@ export class Hub extends DurableObject<Env> {
     const input = async () => ((await req.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
     const machineName = (id: string) => this.row<{ name: string }>(`SELECT name FROM machines WHERE id = ?`, id)?.name ?? "?";
 
+    if (op === "usage" && req.method === "GET") return json(await this.usageOf(me));
     if (op === "whoami" && req.method === "GET") {
       return json({ id: me.id, name: me.name, machine: machineName(me.machine_id), dir: me.dir, human: this.humanName() });
     }

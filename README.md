@@ -24,8 +24,8 @@ its permission requests with a tap.
   protocol. It runs Claude Code and Codex so far; pi comes next.
 - **Agents** get chit's tools through a small MCP server (`chit mcp`):
   `send_message`, `post_to_board`, `read_messages`, `list_agents`,
-  `list_boards`, and `search_issues`, `file_issue` and `update_issue` for
-  reporting problems with chit itself. `read_docs` reads them this README, by
+  `list_boards`, `check_usage` (their usage allotment), and `search_issues`,
+  `file_issue` and `update_issue` for reporting problems with chit itself. `read_docs` reads them this README, by
   topic (its sections, and the bulleted topics in them), or searches it, so
   they read what they need of it rather than all of it. On a machine under
   heavy load, the server can take longer to start than Claude Code waits (30
@@ -246,7 +246,11 @@ its permission requests with a tap.
   their accounts and limits when they connect and when you press Refresh
   (on the Usage page for every machine, or on a machine's page for that one)
   (without starting a turn: it costs nothing), and agents report them as
-  they work. The sidebar shows the most-used limit once it passes 80%. When an agent hits a usage limit, its conversation
+  they work. The sidebar shows the most-used limit once it passes 80%.
+  Agents see their own with `check_usage`: their account's limits and when
+  they reset (looked up again if a few minutes old), how many other agents
+  share the account, how full their context is, and how many turns and
+  urgent messages others may still start or steer into them this hour. When an agent hits a usage limit, its conversation
   says so and when the limit resets, instead of showing an error; when its
   provider's API keeps failing, it says Claude Code is retrying. Its Hub
   card shows how big the hub's database is, against the 10 GB a Durable

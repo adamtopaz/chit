@@ -55,6 +55,13 @@ var mcpTools = []map[string]any{
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 	},
 	{
+		"name": "check_usage",
+		"description": "Check your usage allotment: your account's usage limits (such as Claude Code's 5-hour and weekly windows) and when they reset, " +
+			"how full your context is, and how many turns and urgent messages others may still start or steer into you this hour. " +
+			"Check before long or costly work, to pace it.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+	},
+	{
 		"name": "search_issues",
 		"description": "Search the issues filed about chit itself (bugs, friction, missing features), or read one in full with its comments. " +
 			"Search before filing, so you add to an existing issue rather than file a duplicate.",
@@ -292,6 +299,13 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			fmt.Fprintf(&b, "%s: %s%s on %s, in %s (%s)\n", x.Name, x.Runtime, model, x.Machine, x.Dir, x.Status)
 		}
 		return strings.TrimSpace(b.String()), nil
+	case "check_usage":
+		// The hub words it, so it can say more without a new release.
+		var u struct{ Text string }
+		if err := c.call("GET", "usage", nil, &u); err != nil {
+			return "", err
+		}
+		return u.Text, nil
 	case "search_issues":
 		if a.Number > 0 {
 			var i issueDoc
