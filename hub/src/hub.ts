@@ -498,6 +498,9 @@ const MAX_FILE = 20 << 20; // the largest file an agent names that the web app r
 const FILE_LINK_FILES = 50;
 const FILE_LINK_TTL = 3600_000;
 const FILE_LINK_HOST = "2.0.27";
+// A list of values for a query, bound as one JSON array: a Durable Object's
+// SQLite takes at most 100 bound parameters a query (issue #17).
+const IN_LIST = "(SELECT value FROM json_each(?))";
 // The first release whose hosts restart their agents when asked (issue #15).
 const RESTART_HOST = "2.0.29";
 const AGE_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
@@ -1137,8 +1140,8 @@ export class Hub extends DurableObject<Env> {
       if (lim.account) {
         const machines = this.rows<{ machine_id: string }>(`SELECT machine_id FROM limits WHERE runtime = ? AND account = ?`, a.runtime, lim.account).map((r) => r.machine_id);
         others = this.rows<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM agents WHERE runtime = ? AND id != ? AND machine_id IN (${machines.map(() => "?").join(",")})`,
-          a.runtime, a.id, ...machines,
+          `SELECT COUNT(*) AS n FROM agents WHERE runtime = ? AND id != ? AND machine_id IN ${IN_LIST}`,
+          a.runtime, a.id, JSON.stringify(machines),
         )[0]?.n ?? 0;
       }
       const about = [`${runtime} on ${machine}`, lim.plan ? `${lim.plan} plan` : "", others ? `shared with ${others} other agent${others === 1 ? "" : "s"} on the same account` : ""].filter(Boolean).join(", ");
@@ -1750,9 +1753,9 @@ export class Hub extends DurableObject<Env> {
     const sent = this.toHost(a.machine_id, { type: "deliver", agent: agentId, text, images: this.imagesOf(pending) });
     if (!sent) return;
     this.sql.exec(
-      `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id IN (${pending.map(() => "?").join(",")})`,
+      `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id IN ${IN_LIST}`,
       agentId,
-      ...pending.map((p) => p.id),
+      JSON.stringify(pending.map((p) => p.id)),
     );
     this.sql.exec(
       `INSERT INTO turns (agent_id, at, by_human, starters) VALUES (?, ?, ?, ?)`,
@@ -3022,7 +3025,7 @@ export class Hub extends DurableObject<Env> {
   private attachmentsOf(m: MessageRow): Row[] {
     const ids = (m.meta ? (JSON.parse(m.meta).attachments as { id: string }[] | undefined) : undefined)?.map((a) => a.id) ?? [];
     if (!ids.length) return [];
-    const rows = new Map(this.rows(`SELECT * FROM attachments WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids).map((r) => [r.id, r]));
+    const rows = new Map(this.rows(`SELECT * FROM attachments WHERE id IN ${IN_LIST}`, JSON.stringify(ids)).map((r) => [r.id, r]));
     return ids.map((id) => rows.get(id)).filter((r): r is Row => !!r);
   }
 
@@ -3871,9 +3874,9 @@ export class Hub extends DurableObject<Env> {
       // them again, as new (issue #16).
       if (rows.length) {
         const read = this.sql.exec(
-          `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND dispatched = 0 AND message_id IN (${rows.map(() => "?").join(",")})`,
+          `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND dispatched = 0 AND message_id IN ${IN_LIST}`,
           me.id,
-          ...rows.map((r) => r.id),
+          JSON.stringify(rows.map((r) => r.id)),
         ).rowsWritten;
         if (read) this.broadcastAgent(me.id);
       }
@@ -4061,9 +4064,9 @@ export class Hub extends DurableObject<Env> {
         const ids = String(msg.tag ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0);
         if (!a || !ids.length) return;
         this.sql.exec(
-          `UPDATE deliveries SET dispatched = 0 WHERE agent_id = ? AND message_id IN (${ids.map(() => "?").join(",")})`,
+          `UPDATE deliveries SET dispatched = 0 WHERE agent_id = ? AND message_id IN ${IN_LIST}`,
           a.id,
-          ...ids,
+          JSON.stringify(ids),
         );
         this.dispatch(a.id);
         this.broadcastAgent(a.id);
