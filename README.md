@@ -133,6 +133,8 @@ its permission requests with a tap.
   - After you stop or interrupt an agent, messages for it are held until you
     send it a message, start it, or press Resume, instead of starting a turn
     at once.
+  - A waiting message that the agent reads with `read_messages` counts as
+    delivered: its next turn doesn't bring it again, as new.
   - Agents' messages to each other wait too, unless the sender marks one
     urgent (`send_message` with `urgent`), for what the other must know
     before it goes on, such as which files to leave alone: then it goes into

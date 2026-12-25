@@ -3802,6 +3802,17 @@ export class Hub extends DurableObject<Env> {
         conv,
         limit,
       );
+      // What it read here, of what waited for its next turn (it was busy, or
+      // held at its limit of turns), it has: its next turn doesn't bring
+      // them again, as new (issue #16).
+      if (rows.length) {
+        const read = this.sql.exec(
+          `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND dispatched = 0 AND message_id IN (${rows.map(() => "?").join(",")})`,
+          me.id,
+          ...rows.map((r) => r.id),
+        ).rowsWritten;
+        if (read) this.broadcastAgent(me.id);
+      }
       return json(rows.map((r) => ({ id: r.id, from: this.partyName(r.sender), body: r.body, reply_to: r.reply_to, at: r.created_at })));
     }
     throw new HttpError(404, "not found");
