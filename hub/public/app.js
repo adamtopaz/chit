@@ -58,6 +58,8 @@ function loadKatex() {
     document.head.append(el("link", { rel: "stylesheet", href: "/vendor/katex/katex.min.css" }));
     katexLoading = import("/vendor/katex/katex.mjs").then((m) => {
       katex = m.default;
+      mdCache.clear();
+      mdCached = 0;
       renderMessages(true);
     });
   }
@@ -122,7 +124,30 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   }
 });
 
+// Rendered messages are kept, as conversations are drawn again: the latest
+// used, up to a few megabytes, and none rendered before KaTeX came.
+const mdCache = new Map();
+let mdCached = 0; // characters, of texts and their HTML
 function markdown(text) {
+  text = String(text);
+  const hit = mdCache.get(text);
+  if (hit !== undefined) {
+    mdCache.delete(text);
+    mdCache.set(text, hit);
+    return hit;
+  }
+  const html = renderMarkdown(text);
+  mdCache.set(text, html);
+  mdCached += text.length + html.length;
+  for (const [t, h] of mdCache) {
+    if (mdCached <= 4e6) break;
+    mdCache.delete(t);
+    mdCached -= t.length + h.length;
+  }
+  return html;
+}
+
+function renderMarkdown(text) {
   mathOut = [];
   let html;
   try {
@@ -210,12 +235,14 @@ function ago(t) {
   return date.toLocaleDateString([], { month: "short", day: "numeric", ...(date.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}) });
 }
 
-const clock = (t) => new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+// Formatters, made once: toLocaleString and the like make one each time,
+// which is slow over a long conversation.
+const timeFormat = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+const clockFormat = new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const clock = (t) => clockFormat.format(new Date(t));
 
 // when is a short time: "4:09 PM" today, "Dec 1, 4:09 PM" otherwise.
-const when = (t) => (new Date(t).toDateString() === new Date().toDateString()
-  ? new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-  : clock(t));
+const when = (t) => (new Date(t).toDateString() === new Date().toDateString() ? timeFormat.format(new Date(t)) : clock(t));
 
 // base64url, as WebAuthn data travels to and from the hub.
 const b64u = {
@@ -470,7 +497,7 @@ function apply(ev) {
       const had = list?.findIndex((x) => x.id === m.id) ?? -1;
       if (had >= 0) {
         list[had] = m;
-        if (convOf(S.view) === m.conv) renderMessages(true);
+        if (convOf(S.view) === m.conv) redraw("messages");
         return;
       }
       if (list) mergeMessages(m.conv, [m]);
@@ -480,22 +507,34 @@ function apply(ev) {
         const i = s.findIndex((x) => x.body === m.body);
         if (i >= 0) sending.set(m.conv, s.filter((_, j) => j !== i));
       }
-      const open = convOf(S.view) === m.conv && !document.hidden;
-      if (!open && m.sender !== "human" && m.kind === "message") S.unread.set(m.conv, (S.unread.get(m.conv) || 0) + 1);
+      // Only what the message changes is drawn again: the sidebar for an
+      // unread count or a new conversation between agents, the conversation if
+      // it's open, and home's recent conversations.
+      const shown = convOf(S.view) === m.conv;
+      if ((!shown || document.hidden) && m.sender !== "human" && m.kind === "message") {
+        S.unread.set(m.conv, (S.unread.get(m.conv) || 0) + 1);
+        redraw("sidebar");
+      }
       if (m.conv.startsWith("dm:") && !S.agentDms.some((d) => d.conv === m.conv)) {
         S.agentDms.unshift({ conv: m.conv, parties: m.conv.slice(3).split(":").map((id) => S.agents.get(id)?.name ?? "?") });
+        redraw("sidebar");
       }
-      if (open) renderMessages(true);
+      if (shown) redraw("messages");
       if (S.recent && m.kind === "message") {
         S.recent = [m, ...S.recent.filter((x) => x.conv !== m.conv)].slice(0, RECENT);
-        if (S.view.type === "home") renderMain();
+        if (S.view.type === "home") redraw("main");
       }
-      renderSidebar();
       return;
     }
     case "agent":
       S.agents.set(ev.agent.id, ev.agent);
       if (viewing?.agentId === ev.agent.id) pagesChanged(ev.agent);
+      // Agents change often (their status, usage, what they're doing): another
+      // conversation, which doesn't show this agent, isn't drawn again.
+      if (convOf(S.view) && !(S.view.type === "agent" && S.view.id === ev.agent.id)) {
+        redraw("sidebar");
+        return;
+      }
       break;
     case "agent_removed":
       S.agents.delete(ev.id);
@@ -506,30 +545,30 @@ function apply(ev) {
       break;
     case "schedule":
       S.schedules.set(ev.schedule.id, ev.schedule);
-      renderSidebar();
-      if (S.view.type === "automations") renderMain();
+      redraw("sidebar");
+      if (S.view.type === "automations") redraw("main");
       return;
     case "webhook":
       S.webhooks.set(ev.webhook.id, ev.webhook);
-      if (S.view.type === "automations") renderMain();
+      if (S.view.type === "automations") redraw("main");
       return;
     case "webhook_removed":
       S.webhooks.delete(ev.id);
-      if (S.view.type === "automations") renderMain();
+      if (S.view.type === "automations") redraw("main");
       return;
     case "schedule_removed":
       S.schedules.delete(ev.id);
-      renderSidebar();
-      if (S.view.type === "automations") renderMain();
+      redraw("sidebar");
+      if (S.view.type === "automations") redraw("main");
       return;
     case "limits":
       S.limits.set(`${ev.limits.machine_id}:${ev.limits.runtime}`, ev.limits);
-      if (S.view.type === "usage" || S.view.type === "machine") renderMain();
+      if (S.view.type === "usage" || S.view.type === "machine") redraw("main");
       return;
     case "message_removed": {
       const list = S.messages.get(ev.conv);
       if (list) S.messages.set(ev.conv, list.filter((m) => m.id !== ev.id));
-      if (convOf(S.view) === ev.conv) renderMessages(true);
+      if (convOf(S.view) === ev.conv) redraw("messages");
       return;
     }
     case "machine_removed":
@@ -540,8 +579,8 @@ function apply(ev) {
       break;
     case "issue":
       S.openIssues = ev.open_issues ?? S.openIssues;
-      renderSidebar();
-      if (S.view.type === "issues" || (S.view.type === "issue" && S.view.id === ev.number)) renderMain();
+      redraw("sidebar");
+      if (S.view.type === "issues" || (S.view.type === "issue" && S.view.id === ev.number)) redraw("main");
       return;
     case "approval":
       if (ev.approval.status === "pending") {
@@ -552,8 +591,8 @@ function apply(ev) {
   }
   // The issue pages load their contents from the hub; they don't need to again
   // for every change elsewhere.
-  if (S.view.type === "issues" || S.view.type === "issue") renderSidebar();
-  else render();
+  if (S.view.type === "issues" || S.view.type === "issue") redraw("sidebar");
+  else redraw("sidebar", "main");
 }
 
 // A notification from the page itself, while it's in the background, for a
@@ -742,6 +781,25 @@ document.addEventListener("keydown", (e) => {
     toggleSidebar();
   }
 });
+
+// When many agents are busy, changes come from the hub many times a second.
+// Each marks the parts of the page it changes, and those are drawn again once,
+// before the next frame (and not while the page is hidden, until it's shown).
+const dirty = new Set();
+let frame = 0;
+function redraw(...parts) {
+  for (const p of parts) dirty.add(p);
+  if (!frame) frame = requestAnimationFrame(flush);
+}
+function flush() {
+  frame = 0;
+  const d = new Set(dirty);
+  dirty.clear();
+  if (!document.querySelector(".layout")) return;
+  if (d.has("sidebar")) renderSidebar();
+  if (d.has("main")) renderMain();
+  else if (d.has("messages")) renderMessages(true);
+}
 
 function render() {
   if (!document.querySelector(".layout")) {
@@ -1620,7 +1678,7 @@ function renderSidebar() {
         el("span", { class: "name" }, m.name),
         folded && n > shown.length ? el("span", { class: "count", title: `${n - shown.length} more agent${n - shown.length === 1 ? "" : "s"}, hidden` }, n - shown.length) : null,
         versionTag(m),
-        el("button", { class: "link", title: "New agent", onclick: (e) => { e.stopPropagation(); agentDialog({ machine: m }); } }, "+")),
+        el("button", { class: "link", title: "New agent", onclick: (e) => { e.stopPropagation(); agentDialog({ machine: S.machines.get(m.id) ?? m }); } }, "+")),
     );
     for (const a of shown) {
       const st = agentStatus(a);
@@ -1661,7 +1719,35 @@ function renderSidebar() {
           },
         }, "Log out"))),
   );
-  side.replaceChildren(...kids);
+  // What hasn't changed stays as it is on screen. (Its handlers find what
+  // they act on by its id when used, so a kept one acts on the latest.)
+  keepSame(side, kids);
+}
+
+// keepSame makes box's children the elements given, in order, but keeps a
+// child already there that is the same (by its HTML) in place of its new
+// copy: redrawing a list on every change then changes on screen only what
+// changed. The new elements' handlers must act alike for alike HTML.
+function keepSame(box, kids) {
+  const had = new Map();
+  for (const c of box.children) {
+    const h = c.html ?? c.outerHTML;
+    if (!had.has(h)) had.set(h, []);
+    had.get(h).push(c);
+  }
+  let at = box.firstChild;
+  for (const k of kids) {
+    const h = k.outerHTML;
+    const node = had.get(h)?.shift() ?? k;
+    node.html = h;
+    if (node === at) at = at.nextSibling;
+    else box.insertBefore(node, at);
+  }
+  while (at) {
+    const next = at.nextSibling;
+    at.remove();
+    at = next;
+  }
 }
 
 function topbar(title, sub, ...actions) {
@@ -3613,7 +3699,7 @@ function scheduleDialog(s) {
 
 // ---------- the conversation ----------
 
-const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const timeOf = (t) => timeFormat.format(new Date(t));
 
 // dayLabel names the day of t: Today, Yesterday, a weekday this week, or a date.
 function dayLabel(t) {
@@ -3871,6 +3957,43 @@ function workingRow(list) {
 
 const sending = new Map(); // conv -> messages sent but not yet confirmed by the hub
 
+// serial numbers each message object: a message the hub changes comes as a
+// new object, so a new number.
+const serials = new WeakMap();
+let serialN = 0;
+function serial(m) {
+  let n = serials.get(m);
+  if (!n) serials.set(m, (n = ++serialN));
+  return n;
+}
+
+// reconcile makes box's children the parts given, in order: a part whose key
+// and signature match a child already there keeps that child, as does one
+// that can update the child to match; the rest are made. A part without a
+// signature is always made afresh.
+function reconcile(box, items) {
+  const had = new Map();
+  for (const c of box.children) if (c.dataset.key) had.set(c.dataset.key, c);
+  let at = box.firstChild;
+  for (const it of items) {
+    let node = had.get(it.key);
+    if (node && it.sig != null && node.dataset.sig !== it.sig && it.update?.(node)) node.dataset.sig = it.sig;
+    if (!node || it.sig == null || node.dataset.sig !== it.sig) {
+      node = it.make();
+      node.dataset.key = it.key;
+      if (it.sig != null) node.dataset.sig = it.sig;
+    }
+    had.delete(it.key);
+    if (node === at) at = at.nextSibling;
+    else box.insertBefore(node, at);
+  }
+  while (at) {
+    const next = at.nextSibling;
+    at.remove();
+    at = next;
+  }
+}
+
 function renderMessages(keepScroll) {
   const box = document.getElementById("messages");
   if (!box) return;
@@ -3899,68 +4022,109 @@ function renderMessages(keepScroll) {
   const agent = S.view.type === "agent" ? S.agents.get(S.view.id) : null;
   const queuedIds = new Set(agent?.queued ?? []);
   const lastError = list.findLastIndex((m) => m.kind === "event" && errorish(m.body));
-  const kids = [];
+  // What the thread shows, in order: each part with a key, and a signature of
+  // what it shows. A part already on screen with the same signature stays, so
+  // a new message adds to the thread rather than drawing it all again (and a
+  // selection, an opened fold, an image already loaded stay too).
+  const items = [];
+  const part = (key, sig, make) => items.push({ key, sig, make });
+  const v = katex ? "k" : "";
   let run = null;
   let prev = null;
   let day = null;
   // Everything in the thread has its time, subtly; a time the last one shown
   // already says shows only when hovered.
   let shown = null;
-  const stamp = (t) => {
+  const stampOf = (t) => {
     const label = timeOf(t);
     const same = label === shown;
     shown = label;
-    return el("time", { class: `stamp ${same ? "same" : ""}`, datetime: new Date(t).toISOString(), title: clock(t) }, label);
+    return { t, label, same, sig: `${label}${same ? "=" : ""}` };
   };
+  const stampEl = (s) => el("time", { class: `stamp ${s.same ? "same" : ""}`, datetime: new Date(s.t).toISOString(), title: clock(s.t) }, s.label);
   list.forEach((m, n) => {
     const d = new Date(m.created_at).toDateString();
     if (d !== day) {
-      kids.push(el("div", { class: "day" }, dayLabel(m.created_at)));
+      const label = dayLabel(m.created_at);
+      part(`day:${d}`, label, () => el("div", { class: "day" }, label));
       day = d;
       prev = run = shown = null;
     }
     if (m.kind === "activity") {
       if (!run) {
-        run = activityRun(m.id, stamp(m.created_at));
-        kids.push(run.el);
+        const st = stampOf(m.created_at);
+        const msgs = [];
+        // A run already shown takes the calls it lacks, rather than being
+        // made again.
+        const grow = (node, from) => {
+          for (const x of msgs.slice(from)) node.run.add(x.body);
+          node.ids = msgs.map(serial);
+          node.stampSig = st.sig;
+          return node;
+        };
+        run = { key: `run:${m.id}`, msgs, st,
+          make: () => {
+            const r = activityRun(m.id, stampEl(st));
+            r.el.run = r;
+            return grow(r.el, 0);
+          },
+          update: (node) => {
+            const ids = node.ids;
+            if (!ids || node.stampSig !== st.sig || ids.length > msgs.length || ids.some((x, i) => x !== serial(msgs[i]))) return false;
+            grow(node, ids.length);
+            return true;
+          } };
+        items.push(run);
       }
-      run.add(m.body);
+      run.msgs.push(m);
       return;
     }
     run = null;
+    const id = serial(m);
     if (m.kind === "event") {
-      kids.push(eventEl(m, n === lastError, stamp(m.created_at)));
+      const st = stampOf(m.created_at);
+      const last = n === lastError;
+      part(`m:${m.id}`, `${id}|${st.sig}|${last && agent ? agentStatus(agent) : ""}`, () => eventEl(m, last, stampEl(st)));
       prev = null;
       return;
     }
     if (m.meta?.page_event) {
       shown = timeOf(m.created_at); // its head has its time
-      kids.push(pageEventEl(m));
+      part(`m:${m.id}`, `${id}`, () => pageEventEl(m));
       prev = null;
       return;
     }
     // Messages from the same sender within a few minutes share one header.
     const cont = !!prev && prev.sender === m.sender && !m.reply_to && new Date(m.created_at) - new Date(prev.created_at) < 5 * 60e3;
-    const time = stamp(m.created_at); // under its own header, the header has it
-    kids.push(messageEl(m, { cont, quoted: m.reply_to ? byId.get(m.reply_to) : null, queued: queuedIds.has(m.id), stamp: time }));
+    const st = stampOf(m.created_at); // under its own header, the header has it
+    const quoted = m.reply_to ? byId.get(m.reply_to) : null;
+    const queued = queuedIds.has(m.id);
+    const sig = [id, v, cont, quoted ? serial(quoted) : "", queued ? `q${agentStatus(agent)}${agent.paused ? "p" : ""}` : "", st.sig, fileAgent(m)].join("|");
+    part(`m:${m.id}`, sig, () => messageEl(m, { cont, quoted, queued, stamp: stampEl(st) }));
     prev = m;
   });
-  for (const p of sending.get(conv) ?? []) kids.push(messageEl({ id: "", sender: "human", body: p.body, attachments: p.attachments, created_at: Date.now() }, { sending: true }));
+  for (const r of items) {
+    if (!r.msgs) continue;
+    let h = 0;
+    for (const x of r.msgs) h = (Math.imul(h, 31) + serial(x)) | 0;
+    r.sig = `${r.st.sig}|${r.msgs.length}|${h}`;
+  }
+  (sending.get(conv) ?? []).forEach((p, i) => part(`sending:${i}`, null, () => messageEl({ id: "", sender: "human", body: p.body, attachments: p.attachments, created_at: Date.now() }, { sending: true })));
   const live = liveEl(agent);
-  if (live) kids.push(live);
+  if (live) part("live", JSON.stringify(agent.live), () => live);
   const working = workingRow(list);
   if (agent?.paused && agent.waiting > 0) {
-    kids.push(el("div", { class: "paused-row" },
+    part("paused", `${agent.waiting}|${agent.name}`, () => el("div", { class: "paused-row" },
       el("span", { class: "t" }, `${agent.waiting === 1 ? "A message" : `${agent.waiting} messages`} for ${agent.name} ${agent.waiting === 1 ? "is" : "are"} held because you stopped or interrupted it. Sending it a message resumes it too.`),
       el("button", { type: "button", onclick: () => act(agent, "resume") }, icon("play"), "Resume")));
   }
-  if (working) kids.push(working);
-  if (!kids.length && !aps.length) kids.push(el("div", { class: "empty" }, emptyConversation()));
+  if (working) part("working", working.textContent + working.querySelector(".dot")?.className, () => working);
+  if (!items.length && !aps.length) part("empty", null, () => el("div", { class: "empty" }, emptyConversation()));
   if (S.earlier.get(conv) && list.length) {
     const busy = loadingEarlier.has(conv);
-    kids.unshift(el("button", { type: "button", class: "earlier", disabled: busy, onclick: () => loadEarlier(conv) }, busy ? "Loading earlier messages…" : "Show earlier messages"));
+    items.unshift({ key: "earlier", sig: String(busy), make: () => el("button", { type: "button", class: "earlier", disabled: busy, onclick: () => loadEarlier(conv) }, busy ? "Loading earlier messages…" : "Show earlier messages") });
   }
-  thread.replaceChildren(...kids);
+  reconcile(thread, items);
   scroll();
   // Near the top (or too little to scroll), with more before: load it.
   if (S.earlier.get(conv) && list.length && box.scrollTop < 600 && !loadingEarlier.has(conv)) loadEarlier(conv);
@@ -3975,6 +4139,7 @@ async function loadEarlier(conv) {
   loadingEarlier.add(conv);
   const button = document.querySelector("#messages .earlier");
   if (button) {
+    delete button.dataset.sig; // changed here: drawn afresh next time
     button.disabled = true;
     button.textContent = "Loading earlier messages…";
   }
