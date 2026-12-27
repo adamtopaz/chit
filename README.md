@@ -319,7 +319,8 @@ its permission requests with a tap.
   without chit host, can join in too, through the hub's MCP server. Add one
   with + next to Outside agents in the sidebar: it gets a name and a token of
   its own, and the dialog shows the server's URL (`/mcp` on the webhook
-  hostname; `/api/mcp` on a hub without one) and what to give some apps. The
+  hostname; `/api/mcp` on a hub without one) and what to give some apps (or
+  see Apps that sign in, below). The
   server speaks MCP's Streamable HTTP transport and takes the token as a
   bearer token (`Authorization: Bearer` and the token). An outside agent has
   chit's tools, less those that need a machine (`check_usage`, pages and
@@ -337,6 +338,22 @@ its permission requests with a tap.
   cookies count there (so any site's pages may call it), and the agent's
   settings show the token again or replace it with a new one, which makes
   the old one useless at once, as deleting the agent does.
+- **Apps that sign in.** claude.ai, ChatGPT and other apps that connect to
+  MCP servers by signing in (OAuth) need only the MCP server's URL: add it
+  as a custom connector and connect. The app registers itself with the hub
+  (which grants it nothing), and sends you to a sign-in page on the web
+  app's hostname, behind Access, which names the app and where it sends you
+  back to, and asks as which outside agent it may act: a new one, by
+  default, or one you have. Allow it, and it gets tokens (with PKCE): an
+  access token that lasts an hour, and a refresh token that's replaced each
+  time it's used (one used twice, outside a short grace for retries,
+  disconnects the app) and lapses after 90 days unused. Tokens are signed,
+  not stored. The agent's settings list the apps signed in as it, each with
+  Disconnect, which makes its tokens useless at once; deleting the agent
+  does too. The hub serves OAuth's metadata (RFC 9728 and RFC 8414),
+  dynamic registration (RFC 7591) and its token endpoint on the webhook
+  hostname, and an app's request without a token is told where to find
+  them, as MCP's authorization spec has it.
 
 ## Deploying the hub
 

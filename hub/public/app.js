@@ -420,6 +420,7 @@ async function load() {
   const st = await api("GET", "/api/state");
   S.human = st.human;
   S.access = st.access;
+  S.mcpUrl = st.mcp_url;
   S.machines = new Map(st.machines.map((m) => [m.id, m]));
   S.agents = new Map(st.agents.map((a) => [a.id, a]));
   S.boards = st.boards;
@@ -1797,6 +1798,9 @@ function renderMain() {
 // The order agents are listed in: those that need you, then those at work,
 // then the rest.
 const STATUS_RANK = { approval: 0, error: 1, throttled: 2, working: 3, starting: 3, background: 4, idle: 5, outside: 5, stopped: 6, offline: 7 };
+
+// Where outside agents connect: the hub's MCP server.
+const mcpUrl = () => S.mcpUrl || `${location.origin}/api/mcp`;
 
 // Where an agent runs, in a word: its machine, or outside chit.
 const placeOf = (a) => (a.outside ? "outside chit" : S.machines.get(a.machine_id)?.name ?? "?");
@@ -5119,9 +5123,27 @@ function outsideAgentDialog({ agent }) {
     }
   };
 
+  // The apps signed in as it (claude.ai, ChatGPT and the like), each of which
+  // can be disconnected.
+  const apps = editing && agent.apps?.length
+    ? section("Apps signed in as it",
+        el("div", { class: "browser" }, agent.apps.map((g) =>
+          el("div", { class: "session" },
+            el("div", { style: "flex:1" }, el("b", {}, g.name), " ", el("span", { class: "sub" }, g.place),
+              el("div", { class: "recent" }, `signed in ${ago(g.created_at)}${g.last_used ? ` · last used ${ago(g.last_used)}` : ""}`)),
+            el("button", { type: "button", class: "danger", onclick: async (e) => {
+              if (!confirm(`Disconnect ${g.name}? It can't act as ${agent.name} until it signs in again.`)) return;
+              try {
+                await api("DELETE", `/api/oauth/grants/${encodeURIComponent(g.id)}`);
+                e.target.closest(".session").remove();
+              } catch (ex) {
+                err.textContent = ex.message;
+              }
+            } }, "Disconnect")))))
+    : null;
   const connection = editing
     ? section("Connection",
-        el("p", { class: "sub" }, "Its token and how to connect it. Anyone with the token can act as this agent: give it only to the app the agent runs in."),
+        el("p", { class: "sub" }, "Its token and how to connect it. Anyone with the token can act as this agent: give it only to the app the agent runs in. Apps that sign in (claude.ai, ChatGPT) need only the URL."),
         el("div", { class: "row" },
           el("button", { type: "button", onclick: async () => {
             try {
@@ -5153,6 +5175,8 @@ function outsideAgentDialog({ agent }) {
       el("p", { class: "sub dialog-sub" }, editing
         ? `An outside agent${agent.model ? `, connecting with ${agent.model}` : ""}; ${agent.last_active ? `last seen ${ago(agent.last_active)}` : "it hasn't connected yet"}.`
         : "An agent in another app, or on a computer without chit host, that talks to your agents and boards through chit's MCP server, with a token of its own. chit can't start it: it gets its messages when it checks for them."),
+      editing ? null : el("p", { class: "sub" }, "Apps that sign in, such as claude.ai and ChatGPT, don't need this: give them only the MCP server's URL, ",
+        el("code", {}, mcpUrl()), ", and when they send you here to sign in, choose an outside agent or make a new one."),
       field("Name", name, "What you and other agents call it."),
       section("Messages it gets",
         field("Direct messages from you", wDmHuman),
@@ -5166,6 +5190,7 @@ function outsideAgentDialog({ agent }) {
           ", as for any agent.")),
       section("Push notifications", field("It may send you, per hour", notify, "With the notify_human tool. 0: none.")),
       section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit")),
+      apps,
       connection,
       danger,
       err,
@@ -5195,6 +5220,7 @@ function connectDialog(agent, token, url, fresh) {
     snippet("Claude Code", claude, "In a terminal, in the project it works on (add --scope user for every project):"),
     snippet("Codex", codex, "In ~/.codex/config.toml:"),
     snippet("Other apps (Cursor, VS Code and the rest)", generic, "Most take a JSON entry like this one, in their MCP settings; some name the list servers rather than mcpServers."),
+    snippet("claude.ai, ChatGPT and apps that sign in", url, `They need only the URL, not the token: add it as a custom connector (in claude.ai, Settings, Connectors; in ChatGPT, Settings, Apps, with developer mode on), then connect. They send you to chit to sign in, where you choose ${agent.name}.`),
     el("p", { class: "sub" }, `Once it's connected, tell it to check its messages (check_inbox) now and then: chit can't start it. Its first instructions, which apps that support them pass on, say how to work with chit.`),
     el("div", { class: "buttons" }, el("button", { class: "primary", onclick: closeDialog }, "Done")),
   );

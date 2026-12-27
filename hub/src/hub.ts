@@ -5,6 +5,10 @@ import type { Env } from "./index";
 import { nextRun, parseCron, validZone } from "./cron";
 import { sendPush, type Vapid } from "./push";
 import { drain, MCP_CORS, serveMcp, ToolError } from "./mcp";
+import {
+  ACCESS_TTL, CODE_TTL, consentPage, errorPage, formOf, MAX_CLIENTS, OAUTH_CORS, oauthError, page, redirectPlace,
+  redirectProblem, REFRESH_GRACE, REFRESH_TTL, REGISTRATIONS_PER_HOUR, REQUEST_TTL, s256, suggestName,
+} from "./oauth";
 // The release this hub is, which hosts are compared with; see version.json.
 import release from "../../version.json";
 
@@ -229,6 +233,35 @@ CREATE TABLE IF NOT EXISTS traffic (
   n INTEGER NOT NULL,
   PRIMARY KEY (sender, conv, day)
 );
+-- OAuth, for apps that sign in as outside agents (claude.ai, ChatGPT): the
+-- apps that registered themselves, the codes they get when the human allows
+-- them, and the grants that come of those, each an app signed in as an agent.
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,             -- JSON
+  auth_method TEXT NOT NULL,               -- none, client_secret_post or client_secret_basic
+  secret_hash TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  challenge TEXT NOT NULL,                 -- PKCE, S256
+  expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_grants (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  refresh_gen INTEGER NOT NULL DEFAULT 1,  -- its refresh token's; tokens are signed, not stored
+  rotated_at INTEGER,
+  expires INTEGER NOT NULL,                -- when its refresh token does, unless used first
+  created_at INTEGER NOT NULL,
+  last_used INTEGER
+);
 `;
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -364,6 +397,26 @@ interface AgentRow {
   token_gen: number;
   created_at: number;
   last_active: number | null;
+}
+
+interface OAuthClient {
+  id: string;
+  name: string;
+  redirect_uris: string;
+  auth_method: string;
+  secret_hash: string | null;
+  created_at: number;
+}
+
+interface OAuthGrant {
+  id: string;
+  agent_id: string;
+  client_id: string;
+  refresh_gen: number;
+  rotated_at: number | null;
+  expires: number;
+  created_at: number;
+  last_used: number | null;
 }
 
 interface PushDeviceRow {
@@ -1109,6 +1162,14 @@ export class Hub extends DurableObject<Env> {
       name: a.name,
       machine_id: a.machine_id,
       outside: isOutside(a),
+      // The apps signed in as an outside agent (OAuth).
+      apps: isOutside(a)
+        ? this.rows<{ id: string; name: string | null; redirect_uris: string | null; created_at: number; last_used: number | null }>(
+            `SELECT g.id, c.name, c.redirect_uris, g.created_at, g.last_used FROM oauth_grants g LEFT JOIN oauth_clients c ON c.id = g.client_id
+             WHERE g.agent_id = ? ORDER BY g.created_at`,
+            a.id,
+          ).map((g) => ({ id: g.id, name: g.name ?? "an app", place: redirectPlace((JSON.parse(g.redirect_uris ?? "[]") as string[])[0] ?? ""), created_at: g.created_at, last_used: g.last_used }))
+        : [],
       runtime: a.runtime,
       dir: a.dir,
       settings: JSON.parse(a.settings),
@@ -1263,6 +1324,9 @@ export class Hub extends DurableObject<Env> {
     return {
       human: this.humanName(),
       access: !!this.accessBase(),
+      // Where outside agents connect, when the hub has a webhooks hostname
+      // (otherwise /api/mcp on the web app's).
+      mcp_url: this.env.HOOKS_HOST ? `https://${this.env.HOOKS_HOST}/mcp` : null,
       version: release.version,
       protocol: release.protocol,
       machines: this.rows(`SELECT * FROM machines ORDER BY name`).map((m) => this.machineView(m)),
@@ -1916,6 +1980,9 @@ export class Hub extends DurableObject<Env> {
     if (url.pathname.startsWith("/get/") && req.method === "GET") return this.filesByLink(url);
     // An outside agent's MCP requests: its token is its authority.
     if (url.pathname === "/mcp" || url.pathname === "/api/mcp") return this.mcp(req, url);
+    // Apps signing in as outside agents.
+    const signIn = await this.oauth(req, url);
+    if (signIn) return signIn;
     const path = url.pathname;
     const method = req.method;
 
@@ -2045,7 +2112,23 @@ export class Hub extends DurableObject<Env> {
       server.serializeAttachment({ kind: "human" });
       return new Response(null, { status: 101, webSocket: client });
     }
-    if (path === "/api/state" && method === "GET") return json(this.state());
+    if (path === "/api/state" && method === "GET") {
+      // Where the web app is: apps that sign in as outside agents are sent
+      // there, to the human.
+      if (this.env.HOOKS_HOST && this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'app_origin'`)?.value !== url.origin) {
+        this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('app_origin', ?)`, url.origin);
+      }
+      return json(this.state());
+    }
+    let gm: RegExpMatchArray | null;
+    if ((gm = path.match(/^\/api\/oauth\/grants\/([^/]+)$/)) && method === "DELETE") {
+      // Disconnects an app signed in as an outside agent.
+      const g = this.row<OAuthGrant>(`SELECT * FROM oauth_grants WHERE id = ?`, gm[1]);
+      if (!g) throw new HttpError(404, "no such app");
+      this.sql.exec(`DELETE FROM oauth_grants WHERE id = ?`, g.id);
+      this.broadcastAgent(g.agent_id);
+      return json({ ok: true });
+    }
 
     if (path === "/api/passkeys" && method === "GET") {
       return json(this.rows(`SELECT id, name, created_at, last_used FROM passkeys ORDER BY created_at`));
@@ -2247,20 +2330,8 @@ export class Hub extends DurableObject<Env> {
       if (n === this.humanName()) throw new HttpError(409, `${n} is the human's name`);
       if (this.row(`SELECT 1 FROM agents WHERE name = ?`, n)) throw new HttpError(409, `an agent named ${n} exists`);
       if (i.outside === true) {
-        // An outside agent: no machine, runtime or folder of chit's. Its
-        // token is shown now, and again when the human asks for it.
-        const id = crypto.randomUUID();
-        this.sql.exec(
-          `INSERT INTO agents (id, name, machine_id, runtime, dir, wake, maintainer, automation, status, created_at) VALUES (?, ?, '', 'outside', '', ?, ?, ?, 'outside', ?)`,
-          id,
-          n,
-          JSON.stringify(parseWake(i.wake)),
-          i.maintainer === true ? 1 : 0,
-          JSON.stringify(parseAutomation(i.automation)),
-          Date.now(),
-        );
-        const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, id)!;
-        this.broadcast({ type: "agent", agent: this.agentView(a) });
+        // Its token is shown now, and again when the human asks for it.
+        const a = this.newOutsideAgent(i);
         return json({ ...this.agentView(a), token: await this.agentToken(a), mcp_url: this.mcpUrl(url) }, 201);
       }
       const machine = this.row(`SELECT * FROM machines WHERE id = ?`, str(i.machine_id, "machine_id", 64));
@@ -3582,6 +3653,8 @@ export class Hub extends DurableObject<Env> {
     this.sql.exec(`DELETE FROM urgent_steers WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM file_links WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM page_events WHERE agent_id = ?`, a.id);
+    this.sql.exec(`DELETE FROM oauth_grants WHERE agent_id = ?`, a.id);
+    this.sql.exec(`DELETE FROM oauth_codes WHERE agent_id = ?`, a.id);
     for (const w of this.rows(`SELECT id FROM webhooks WHERE target = ?`, `agent:${a.id}`)) {
       this.sql.exec(`DELETE FROM webhooks WHERE id = ?`, w.id);
       this.broadcast({ type: "webhook_removed", id: w.id });
@@ -3804,17 +3877,369 @@ export class Hub extends DurableObject<Env> {
     return new Response(a.body, { status: a.status, headers: a.headers });
   }
 
+  // An outside agent: no machine, runtime or folder of chit's.
+  private newOutsideAgent(i: Record<string, unknown>): AgentRow {
+    const n = name(i.name, "the agent name");
+    if (n === this.humanName()) throw new HttpError(409, `${n} is the human's name`);
+    if (this.row(`SELECT 1 FROM agents WHERE name = ?`, n)) throw new HttpError(409, `an agent named ${n} exists`);
+    const id = crypto.randomUUID();
+    this.sql.exec(
+      `INSERT INTO agents (id, name, machine_id, runtime, dir, wake, maintainer, automation, status, created_at) VALUES (?, ?, '', 'outside', '', ?, ?, ?, 'outside', ?)`,
+      id,
+      n,
+      JSON.stringify(parseWake(i.wake)),
+      i.maintainer === true ? 1 : 0,
+      JSON.stringify(parseAutomation(i.automation)),
+      Date.now(),
+    );
+    const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, id)!;
+    this.broadcast({ type: "agent", agent: this.agentView(a) });
+    return a;
+  }
+
+  // ---------- OAuth: apps that sign in as outside agents ----------
+  //
+  // MCP's authorization spec: the MCP server is a protected resource, whose
+  // metadata names the hub as its authorization server; apps register
+  // themselves (that grants nothing), send the human to the hub's sign-in page
+  // on the web app's host (behind Access, if the hub uses it), where the human
+  // allows them as an outside agent, and get tokens with PKCE. Access tokens
+  // last an hour; refresh tokens are replaced at each use. Tokens are signed,
+  // not stored, and an app's grant is its row: removing it ends them.
+
+  private async hmac(msg: string): Promise<string> {
+    return b64url(await crypto.subtle.sign("HMAC", await this.secret, new TextEncoder().encode(msg)));
+  }
+
+  // The MCP server's and OAuth's origin: the webhooks hostname when there is
+  // one, as a request there reached it.
+  private hooksOrigin(url: URL): string {
+    if (!this.env.HOOKS_HOST || url.hostname === this.env.HOOKS_HOST) return url.origin;
+    return `https://${this.env.HOOKS_HOST}`;
+  }
+
+  private mcpPath(): string {
+    return this.env.HOOKS_HOST ? "/mcp" : "/api/mcp";
+  }
+
+  // The web app's origin, where the human signs apps in, as they last used it.
+  private appOrigin(url: URL): string | null {
+    if (!this.env.HOOKS_HOST) return url.origin;
+    return this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'app_origin'`)?.value ?? null;
+  }
+
+  // Whether an app's resource parameter names the hub's MCP server.
+  private ourResource(resource: string, url: URL): boolean {
+    try {
+      const u = new URL(resource);
+      return u.hostname === (this.env.HOOKS_HOST || url.hostname) && u.pathname.replace(/\/+$/, "") === this.mcpPath();
+    } catch {
+      return false;
+    }
+  }
+
+  // Data signed by the hub, for the sign-in form to carry, until it expires.
+  private async signed(kind: string, data: Record<string, unknown> & { e: number }): Promise<string> {
+    const payload = b64url(new TextEncoder().encode(JSON.stringify(data)));
+    return `${payload}.${await this.hmac(`${kind}.${payload}`)}`;
+  }
+
+  private async unsigned<T>(kind: string, s: unknown): Promise<T | null> {
+    if (typeof s !== "string") return null;
+    const [payload, sig] = s.split(".");
+    if (!payload || !sig || !timingSafeEqual(await this.hmac(`${kind}.${payload}`), sig)) return null;
+    const data = JSON.parse(new TextDecoder().decode(b64urlBytes(payload))) as T & { e: number };
+    return data.e > Date.now() ? data : null;
+  }
+
+  // The agent an OAuth access token is for, if it's current.
+  private async agentByOAuth(tok: string): Promise<AgentRow | null> {
+    const m = tok.match(/^chit_oauth_([A-Za-z0-9-]{1,64})\.(\d{1,15})\.([A-Za-z0-9_-]+)$/);
+    if (!m || Number(m[2]) < Date.now()) return null;
+    if (!timingSafeEqual(await this.hmac(`oauth-access.${m[1]}.${m[2]}`), m[3])) return null;
+    const g = this.row<OAuthGrant>(`SELECT * FROM oauth_grants WHERE id = ?`, m[1]);
+    const a = g ? this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, g.agent_id) : undefined;
+    if (!g || !a || !isOutside(a)) return null;
+    if (Date.now() - (g.last_used ?? 0) > 60_000) this.sql.exec(`UPDATE oauth_grants SET last_used = ? WHERE id = ?`, Date.now(), g.id);
+    return a;
+  }
+
+  // OAuth's endpoints and metadata, or null for other paths.
+  private async oauth(req: Request, url: URL): Promise<Response | null> {
+    const p = url.pathname;
+    const meta = p.startsWith("/.well-known/oauth-protected-resource") || p.startsWith("/.well-known/oauth-authorization-server");
+    if (!meta && !["/oauth/register", "/oauth/token", "/oauth/authorize"].includes(p)) return null;
+    if (req.method === "OPTIONS" && p !== "/oauth/authorize") return new Response(null, { status: 204, headers: OAUTH_CORS });
+    const origin = this.hooksOrigin(url);
+    if (p.startsWith("/.well-known/oauth-protected-resource") && req.method === "GET") {
+      return json({ resource: origin + this.mcpPath(), authorization_servers: [origin], bearer_methods_supported: ["header"], scopes_supported: ["chit"], resource_name: "chit" }, 200, OAUTH_CORS);
+    }
+    if (meta && req.method === "GET") {
+      return json(
+        {
+          issuer: origin,
+          authorization_endpoint: `${this.appOrigin(url) ?? origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          registration_endpoint: `${origin}/oauth/register`,
+          response_types_supported: ["code"],
+          response_modes_supported: ["query"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
+          scopes_supported: ["chit"],
+        },
+        200,
+        OAUTH_CORS,
+      );
+    }
+    if (p === "/oauth/register" && req.method === "POST") return this.oauthRegister(req);
+    if (p === "/oauth/token" && req.method === "POST") return this.oauthToken(req);
+    if (p === "/oauth/authorize" && (req.method === "GET" || req.method === "POST")) return this.oauthAuthorize(req, url);
+    await drain(req);
+    return oauthError("invalid_request", "not found", 404);
+  }
+
+  // Dynamic client registration (RFC 7591): an app says who it is and where
+  // to send the human back to. It grants nothing; unused, it's forgotten
+  // after a week.
+  private async oauthRegister(req: Request): Promise<Response> {
+    let i: Record<string, unknown>;
+    try {
+      i = await formOf(req);
+    } catch {
+      return oauthError("invalid_client_metadata", "the request isn't JSON");
+    }
+    const uris = i.redirect_uris;
+    if (!Array.isArray(uris) || !uris.length || uris.length > 10 || !uris.every((u) => typeof u === "string" && u.length <= 2000)) {
+      return oauthError("invalid_redirect_uri", "give redirect_uris: one to ten URLs");
+    }
+    for (const u of uris as string[]) {
+      const why = redirectProblem(u);
+      if (why) return oauthError("invalid_redirect_uri", why);
+    }
+    const method = i.token_endpoint_auth_method === undefined ? "client_secret_basic" : String(i.token_endpoint_auth_method);
+    if (!["none", "client_secret_post", "client_secret_basic"].includes(method)) return oauthError("invalid_client_metadata", `token_endpoint_auth_method ${method} isn't supported`);
+    if (Array.isArray(i.grant_types) && !i.grant_types.includes("authorization_code")) return oauthError("invalid_client_metadata", "grant_types must include authorization_code");
+    const now = Date.now();
+    this.sql.exec(`DELETE FROM oauth_clients WHERE created_at < ? AND id NOT IN (SELECT client_id FROM oauth_grants)`, now - 7 * 86400_000);
+    const recent = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM oauth_clients WHERE created_at > ?`, now - 3600_000)!.n;
+    const total = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM oauth_clients`)!.n;
+    if (recent >= REGISTRATIONS_PER_HOUR || total >= MAX_CLIENTS) return oauthError("temporarily_unavailable", "too many apps registered lately; try again later", 429);
+    const appName = (typeof i.client_name === "string" ? i.client_name : "").replace(/\s+/g, " ").trim().slice(0, 100) || "An app";
+    const id = crypto.randomUUID();
+    const secret = method === "none" ? null : randomToken("chit_client_");
+    this.sql.exec(
+      `INSERT INTO oauth_clients (id, name, redirect_uris, auth_method, secret_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      id, appName, JSON.stringify(uris), method, secret ? await sha256(secret) : null, now,
+    );
+    return json(
+      {
+        client_id: id,
+        client_id_issued_at: Math.floor(now / 1000),
+        client_name: appName,
+        redirect_uris: uris,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: method,
+        ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+      },
+      201,
+      { "Cache-Control": "no-store", ...OAUTH_CORS },
+    );
+  }
+
+  // Sends the human back to the app, with a code or an error.
+  private oauthBack(redirect: string, params: Record<string, string>): Response {
+    const u = new URL(redirect);
+    for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, v);
+    return new Response(null, { status: 302, headers: { Location: u.toString(), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+  }
+
+  private signInFirst(): Response {
+    return page(
+      "Log in to chit",
+      `<h1>Log in to chit first</h1><p>To connect an app, log in to chit in this browser: <a href="/">open chit</a>, log in, then come back to this page and reload it.</p>`,
+      401,
+    );
+  }
+
+  private consent(client: OAuthClient, redirect: string, request: string, error?: string): Response {
+    const agents = this.rows<{ id: string; name: string; apps: number }>(
+      `SELECT a.id, a.name, (SELECT COUNT(*) FROM oauth_grants g WHERE g.agent_id = a.id) AS apps FROM agents a WHERE a.machine_id = '' ORDER BY a.name`,
+    );
+    return consentPage({
+      app: client.name,
+      redirect: redirectPlace(redirect),
+      human: this.humanName(),
+      agents,
+      suggested: suggestName(client.name, (n) => !!this.row(`SELECT 1 FROM agents WHERE name = ?`, n) || n === this.humanName()),
+      request,
+      error,
+    });
+  }
+
+  // The sign-in page (GET), and the human's answer (POST).
+  private async oauthAuthorize(req: Request, url: URL): Promise<Response> {
+    // The human signs in on the web app's host, never the webhooks one.
+    if (this.env.HOOKS_HOST && url.hostname === this.env.HOOKS_HOST) {
+      await drain(req);
+      const app = this.appOrigin(url);
+      if (!app || req.method !== "GET") return errorPage("Open chit first", "Open chit's web app once in this browser, then connect the app again.");
+      return new Response(null, { status: 302, headers: { Location: `${app}/oauth/authorize${url.search}` } });
+    }
+    const human = (await this.auth(req))?.kind === "human";
+    if (req.method === "POST") return this.oauthConsent(req, url, human);
+    const q = url.searchParams;
+    const client = this.row<OAuthClient>(`SELECT * FROM oauth_clients WHERE id = ?`, q.get("client_id") ?? "");
+    if (!client) return errorPage("Unknown app", "This app isn't registered with chit, or its registration expired. Remove it from the app, add it again, and connect.");
+    const uris = JSON.parse(client.redirect_uris) as string[];
+    const redirect = q.get("redirect_uri") ?? (uris.length === 1 ? uris[0] : "");
+    if (!uris.includes(redirect)) return errorPage("Wrong redirect", "The app asked to be sent back to an address it didn't register, so chit won't send you there.");
+    const state = q.get("state") ?? "";
+    if (q.get("response_type") !== "code") return this.oauthBack(redirect, { error: "unsupported_response_type", error_description: "only code is supported", state });
+    const challenge = q.get("code_challenge") ?? "";
+    if (q.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
+      return this.oauthBack(redirect, { error: "invalid_request", error_description: "PKCE with S256 is required", state });
+    }
+    const resource = q.get("resource");
+    if (resource && !this.ourResource(resource, url)) return this.oauthBack(redirect, { error: "invalid_target", error_description: "that isn't chit's MCP server", state });
+    if (!human) return this.signInFirst();
+    const request = await this.signed("oauth-request", { c: client.id, r: redirect, ch: challenge, s: state, e: Date.now() + REQUEST_TTL });
+    return this.consent(client, redirect, request);
+  }
+
+  private async oauthConsent(req: Request, url: URL, human: boolean): Promise<Response> {
+    if (!sameOrigin(req, url)) {
+      await drain(req);
+      return errorPage("Refused", "That request came from another site.", 403);
+    }
+    let f: Record<string, unknown>;
+    try {
+      f = await formOf(req);
+    } catch {
+      return errorPage("Refused", "That request can't be read.");
+    }
+    if (!human) return this.signInFirst();
+    const r = await this.unsigned<{ c: string; r: string; ch: string; s: string }>("oauth-request", f.request);
+    if (!r) return errorPage("Expired", "This sign-in page expired; connect the app again.");
+    const client = this.row<OAuthClient>(`SELECT * FROM oauth_clients WHERE id = ?`, r.c);
+    if (!client || !(JSON.parse(client.redirect_uris) as string[]).includes(r.r)) return errorPage("Unknown app", "This app's registration is gone; connect it again.");
+    if (f.decision !== "allow") return this.oauthBack(r.r, { error: "access_denied", error_description: `${this.humanName()} didn't allow it`, state: r.s });
+    let agent: AgentRow | undefined;
+    if (f.agent === "new") {
+      try {
+        agent = this.newOutsideAgent({ name: String(f.new_name ?? "").trim() });
+      } catch (e) {
+        if (e instanceof HttpError) return this.consent(client, r.r, String(f.request), e.message);
+        throw e;
+      }
+    } else {
+      agent = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, String(f.agent ?? ""));
+      if (!agent || !isOutside(agent)) return this.consent(client, r.r, String(f.request), "Choose an outside agent, or a new one.");
+    }
+    const code = randomToken("chit_code_");
+    const now = Date.now();
+    this.sql.exec(`DELETE FROM oauth_codes WHERE expires < ?`, now);
+    this.sql.exec(
+      `INSERT INTO oauth_codes (hash, client_id, agent_id, redirect_uri, challenge, expires) VALUES (?, ?, ?, ?, ?, ?)`,
+      await sha256(code), client.id, agent.id, r.r, r.ch, now + CODE_TTL,
+    );
+    return this.oauthBack(r.r, { code, state: r.s });
+  }
+
+  // The token endpoint: a code for tokens (with PKCE), or a refresh token for
+  // new ones.
+  private async oauthToken(req: Request): Promise<Response> {
+    let f: Record<string, unknown>;
+    try {
+      f = await formOf(req);
+    } catch {
+      return oauthError("invalid_request", "the request can't be read");
+    }
+    const v = (k: string) => (typeof f[k] === "string" ? (f[k] as string) : "");
+    // The app: by HTTP Basic, or its ID (and secret) in the request.
+    let id = v("client_id");
+    let secret = v("client_secret");
+    const auth = req.headers.get("Authorization") ?? "";
+    if (auth.startsWith("Basic ")) {
+      try {
+        const [u, pw] = atob(auth.slice(6).trim()).split(/:(.*)/s);
+        id = decodeURIComponent(u);
+        secret = decodeURIComponent(pw ?? "");
+      } catch {
+        return oauthError("invalid_client", "bad Basic credentials", 401);
+      }
+    }
+    const client = this.row<OAuthClient>(`SELECT * FROM oauth_clients WHERE id = ?`, id);
+    if (!client) return oauthError("invalid_client", "unknown client", 401);
+    if (client.secret_hash && !(secret && timingSafeEqual(await sha256(secret), client.secret_hash))) return oauthError("invalid_client", "wrong client secret", 401);
+    const now = Date.now();
+    const grantType = v("grant_type");
+    if (grantType === "authorization_code") {
+      const hash = await sha256(v("code"));
+      const c = this.row<{ client_id: string; agent_id: string; redirect_uri: string; challenge: string; expires: number }>(`SELECT * FROM oauth_codes WHERE hash = ?`, hash);
+      // A code works once.
+      this.sql.exec(`DELETE FROM oauth_codes WHERE hash = ? OR expires < ?`, hash, now);
+      if (!c || c.expires < now || c.client_id !== client.id) return oauthError("invalid_grant", "the code is wrong, used or expired");
+      if (v("redirect_uri") && v("redirect_uri") !== c.redirect_uri) return oauthError("invalid_grant", "redirect_uri doesn't match");
+      const verifier = v("code_verifier");
+      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || (await s256(verifier)) !== c.challenge) return oauthError("invalid_grant", "code_verifier doesn't match");
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, c.agent_id);
+      if (!a || !isOutside(a)) return oauthError("invalid_grant", "its agent is gone");
+      const g = crypto.randomUUID();
+      this.sql.exec(`INSERT INTO oauth_grants (id, agent_id, client_id, expires, created_at, last_used) VALUES (?, ?, ?, ?, ?, ?)`, g, a.id, client.id, now + REFRESH_TTL, now, now);
+      this.broadcastAgent(a.id);
+      return this.oauthTokens(g, 1);
+    }
+    if (grantType === "refresh_token") {
+      const m = v("refresh_token").match(/^chit_refresh_([A-Za-z0-9-]{1,64})\.(\d{1,9})\.([A-Za-z0-9_-]+)$/);
+      if (!m || !timingSafeEqual(await this.hmac(`oauth-refresh.${m[1]}.${m[2]}`), m[3])) return oauthError("invalid_grant", "the refresh token is wrong");
+      const g = this.row<OAuthGrant>(`SELECT * FROM oauth_grants WHERE id = ?`, m[1]);
+      if (!g || g.client_id !== client.id || g.expires < now) return oauthError("invalid_grant", "the app was disconnected, or hasn't been used in 90 days; connect it again");
+      const gen = Number(m[2]);
+      if (gen === g.refresh_gen) {
+        this.sql.exec(`UPDATE oauth_grants SET refresh_gen = refresh_gen + 1, rotated_at = ?, expires = ? WHERE id = ?`, now, now + REFRESH_TTL, g.id);
+        return this.oauthTokens(g.id, gen + 1);
+      }
+      // The one it just replaced, again: the app retried, and gets the new one.
+      if (gen === g.refresh_gen - 1 && (g.rotated_at ?? 0) > now - REFRESH_GRACE) return this.oauthTokens(g.id, g.refresh_gen);
+      // An older one: someone has it who shouldn't. The app is disconnected.
+      this.sql.exec(`DELETE FROM oauth_grants WHERE id = ?`, g.id);
+      this.broadcastAgent(g.agent_id);
+      return oauthError("invalid_grant", "that refresh token was used already, so the app was disconnected; connect it again");
+    }
+    return oauthError("unsupported_grant_type", "the grant type is authorization_code or refresh_token");
+  }
+
+  private async oauthTokens(grant: string, gen: number): Promise<Response> {
+    const exp = Date.now() + ACCESS_TTL;
+    return json(
+      {
+        access_token: `chit_oauth_${grant}.${exp}.${await this.hmac(`oauth-access.${grant}.${exp}`)}`,
+        token_type: "Bearer",
+        expires_in: ACCESS_TTL / 1000,
+        refresh_token: `chit_refresh_${grant}.${gen}.${await this.hmac(`oauth-refresh.${grant}.${gen}`)}`,
+        scope: "chit",
+      },
+      200,
+      { "Cache-Control": "no-store", Pragma: "no-cache", ...OAUTH_CORS },
+    );
+  }
+
   // An outside agent's request to the hub's MCP server. Only outside agents'
   // tokens count here (agents on machines have theirs on their machines), and
   // no cookies do, so any site may call it (CORS): a token is the only way in.
   private async mcp(req: Request, url: URL): Promise<Response> {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: MCP_CORS });
     const h = req.headers.get("Authorization") ?? "";
-    const a = h.startsWith("Bearer ") ? await this.agentByToken(h.slice(7).trim()) : null;
+    const tok = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
+    const a = tok.startsWith("chit_oauth_") ? await this.agentByOAuth(tok) : tok ? await this.agentByToken(tok) : null;
     if (!a || !isOutside(a)) {
       await drain(req);
-      return json({ error: "missing or invalid token: give an outside agent's token, from chit's web app, as a bearer token" }, 401, {
-        "WWW-Authenticate": `Bearer realm="chit"`,
+      // Apps that sign in learn where from this (MCP's authorization spec).
+      const meta = `${this.hooksOrigin(url)}/.well-known/oauth-protected-resource${this.mcpPath()}`;
+      return json({ error: "missing or invalid token: sign in, or give an outside agent's token, from chit's web app, as a bearer token" }, 401, {
+        "WWW-Authenticate": `Bearer realm="chit", resource_metadata="${meta}"${tok ? `, error="invalid_token"` : ""}`,
         ...MCP_CORS,
       });
     }

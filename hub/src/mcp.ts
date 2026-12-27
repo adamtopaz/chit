@@ -31,7 +31,7 @@ export async function drain(req: Request): Promise<void> {
 
 // readCapped reads a request's body as text, up to max bytes; past that, it
 // reads the rest without keeping it, and returns null.
-async function readCapped(req: Request, max: number): Promise<string | null> {
+export async function readCapped(req: Request, max: number): Promise<string | null> {
   if (!req.body) return "";
   const r = req.body.getReader();
   const parts: Uint8Array[] = [];

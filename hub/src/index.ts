@@ -39,10 +39,15 @@ export default {
     // The hostname for webhooks serves their URLs, and nothing else.
     // It serves agents' pages by signed links too (another site than the web
     // app's, for HTML pages to run sandboxed with what they load).
-    // And the MCP server, for outside agents (see mcp.ts).
-    const own = (p: string) => p.startsWith("/hook/") || p.startsWith("/page/") || p.startsWith("/get/") || p === "/mcp";
+    // And the MCP server, for outside agents (see mcp.ts), with what apps
+    // need to sign in to it (see oauth.ts).
+    const own = (p: string) =>
+      p.startsWith("/hook/") || p.startsWith("/page/") || p.startsWith("/get/") || p === "/mcp" ||
+      p.startsWith("/.well-known/oauth-") || p === "/oauth/register" || p === "/oauth/token" || p === "/oauth/authorize";
     if (env.HOOKS_HOST) {
       if (url.hostname === env.HOOKS_HOST) return own(url.pathname) ? hub() : new Response("Not found", { status: 404 });
+      // The human allows apps to sign in on the web app's host (behind Access).
+      if (url.pathname === "/oauth/authorize") return hub();
       if (own(url.pathname)) return new Response("Not found", { status: 404 });
     }
     if (url.pathname.startsWith("/api/") || own(url.pathname)) return hub();
