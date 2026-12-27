@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,13 @@ import (
 // systemd started the service's own chit again): it's noted as bad, never
 // switched to again, and the host stays on the chit it is, until a newer
 // release comes.
+//
+// The human can ask for an update from the machine's page in chit: to update
+// as soon as its agents are idle, which also tries again at once after an
+// update that failed (the hub asks its busy agents to pause, and holds
+// others' messages to them meanwhile); or to update now, whatever its agents
+// are doing, which stops their turns. The host tells the hub how an update
+// goes: building, failed, or switching (with the agents whose turns it stops).
 
 // defaultUpdateFlake is where updates come from. The host names it, never the
 // hub: what a host runs is the machine's decision.
@@ -50,9 +58,13 @@ type updater struct {
 	flake string
 	link  string // the latest build, a Nix out-link (and so a garbage collection root)
 
-	mu   sync.Mutex
-	hub  string // the hub's version, as it last said
-	wake chan struct{}
+	mu     sync.Mutex
+	hub    string // the hub's version, as it last said
+	forced bool   // the human asked to update now, whatever the agents are doing
+	wake   chan struct{}
+
+	// report tells the hub how an update goes (update_state), if set.
+	report func(state, note string, busy []string)
 }
 
 func newUpdater(flake string) *updater {
@@ -79,10 +91,38 @@ func (u *updater) hubVersion(v string) {
 	u.hub = v
 	u.mu.Unlock()
 	if changed {
-		select {
-		case u.wake <- struct{}{}:
-		default:
-		}
+		u.poke()
+	}
+}
+
+// ask is the human's request, from the machine's page, to update: now, or as
+// soon as its agents are idle; or, with cancel, not to force it after all.
+// Either request tries again at once, even after a failed update.
+func (u *updater) ask(now, cancel bool) {
+	u.mu.Lock()
+	u.forced = now && !cancel
+	u.mu.Unlock()
+	if !cancel {
+		u.poke()
+	}
+}
+
+func (u *updater) poke() {
+	select {
+	case u.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (u *updater) isForced() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.forced
+}
+
+func (u *updater) tell(state, note string, busy []string) {
+	if u.report != nil {
+		u.report(state, note, busy)
 	}
 }
 
@@ -98,9 +138,10 @@ func (u *updater) wait(ctx context.Context, d time.Duration) bool {
 	return true
 }
 
-// run updates the host once there's something newer and its agents are idle,
-// returning the path of the new chit to run; or "" when ctx ends.
-func (u *updater) run(ctx context.Context, idle func() bool) string {
+// run updates the host once there's something newer and its agents are idle
+// (busy names none), or the human asked to update now, returning the path of
+// the new chit to run; or "" when ctx ends.
+func (u *updater) run(ctx context.Context, busy func() []string) string {
 	for {
 		u.mu.Lock()
 		hub := u.hub
@@ -111,13 +152,14 @@ func (u *updater) run(ctx context.Context, idle func() bool) string {
 			}
 			continue
 		}
-		if !idle() {
+		if len(busy()) > 0 && !u.isForced() {
 			if !u.wait(ctx, 30*time.Second) {
 				return ""
 			}
 			continue
 		}
 		log.Printf("the hub runs chit %s: building it from %s, to update this host when its agents are idle", hub, u.flake)
+		u.tell("building", fmt.Sprintf("building chit %s from %s", hub, u.flake), nil)
 		path, got, err := u.build(ctx)
 		if ctx.Err() != nil {
 			return ""
@@ -125,20 +167,33 @@ func (u *updater) run(ctx context.Context, idle func() bool) string {
 		switch {
 		case err != nil:
 			log.Printf("couldn't update chit: %v; trying again in %v", err, updateRetry)
+			u.tell("failed", fmt.Sprintf("couldn't build chit %s: %v", hub, err), nil)
 		case u.isBad(path):
 			log.Printf("chit %s (%s) failed to start here before; waiting for a newer release", got, path)
+			u.tell("bad", fmt.Sprintf("chit %s failed to start here before; it waits for a newer release", got), nil)
 		case compareVersions(got, version) <= 0:
 			log.Printf("the newest chit at %s is %s, no newer than this; trying again in %v", u.flake, got, updateRetry)
+			u.tell("current", fmt.Sprintf("the newest chit at %s is %s, no newer than this", u.flake, got), nil)
 		default:
 			// A turn may have started during the build.
-			for !idle() {
+			for len(busy()) > 0 && !u.isForced() {
 				if !u.wait(ctx, 30*time.Second) {
 					return ""
 				}
 			}
-			log.Printf("updating to chit %s; its agents' sessions resume at their next messages", got)
+			cut := busy()
+			if len(cut) > 0 {
+				log.Printf("updating to chit %s now, as the human asked, which stops %d agents' turns; their sessions resume at their next messages", got, len(cut))
+			} else {
+				log.Printf("updating to chit %s; its agents' sessions resume at their next messages", got)
+			}
+			u.tell("switching", "updating to chit "+got, cut)
 			return path
 		}
+		// An update that failed isn't forced again: the human asks again.
+		u.mu.Lock()
+		u.forced = false
+		u.mu.Unlock()
 		if !u.wait(ctx, updateRetry) {
 			return ""
 		}
@@ -272,23 +327,26 @@ func (u *updater) passed() {
 	}
 }
 
-// idle says whether none of the host's agents is in a turn, waiting for the
-// human, or running background work.
-func (h *host) allIdle() bool {
+// busyAgents names the host's agents (by ID) in a turn, waiting for the
+// human, or running background work: the host updates itself when there are
+// none.
+func (h *host) busyAgents() []string {
 	h.mu.Lock()
 	all := make([]*agent, 0, len(h.agents))
 	for _, a := range h.agents {
 		all = append(all, a)
 	}
 	h.mu.Unlock()
+	var busy []string
 	for _, a := range all {
 		a.mu.Lock()
 		st := a.status
 		a.mu.Unlock()
 		switch st {
 		case "starting", "working", "approval", "background":
-			return false
+			busy = append(busy, a.id)
 		}
 	}
-	return true
+	sort.Strings(busy)
+	return busy
 }

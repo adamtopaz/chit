@@ -262,6 +262,21 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
   created_at INTEGER NOT NULL,
   last_used INTEGER
 );
+-- An update of a machine's chit that the human asked for from its page, until
+-- its host comes back on the new release, the update fails or times out, or
+-- the human calls it off. "graceful" waits for the machine's agents to pause,
+-- which the busy ones are asked to (asked); "now" updates whatever they're
+-- doing (cut: the agents whose turns it stopped). Meanwhile, messages to its
+-- agents wait, but the human's. After it, those agents are told to carry on.
+CREATE TABLE IF NOT EXISTS machine_updates (
+  machine_id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL,                      -- graceful | now
+  version TEXT NOT NULL,                   -- the release it updates to
+  at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  asked TEXT NOT NULL DEFAULT '[]',        -- JSON: agent IDs
+  cut TEXT NOT NULL DEFAULT '[]'           -- JSON: agent IDs
+);
 `;
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -372,6 +387,16 @@ interface Reach {
 }
 type Role = { kind: "human" } | { kind: "host"; machine: string } | { kind: "agent"; agent: string };
 type Row = Record<string, SqlStorageValue>;
+
+interface UpdateRow {
+  machine_id: string;
+  mode: "graceful" | "now";
+  version: string;
+  at: number;
+  expires_at: number;
+  asked: string;
+  cut: string;
+}
 
 interface AgentRow {
   id: string;
@@ -576,6 +601,18 @@ const FILE_LINK_HOST = "2.0.27";
 const IN_LIST = "(SELECT value FROM json_each(?))";
 // The first release whose hosts restart their agents when asked (issue #15).
 const RESTART_HOST = "2.0.29";
+// The first release whose hosts update now when asked, and say whether they
+// update themselves and how an update goes. Older ones (with --auto-update)
+// still update when their agents pause.
+const UPDATE_HOST = "2.0.35";
+// How long an update the human asked for may wait for the machine's agents to
+// pause, and how long one asked for now may take (a build can take minutes);
+// then it's off, and messages to its agents go again.
+const UPDATE_WAIT = 60 * 60_000;
+const UPDATE_NOW_WAIT = 30 * 60_000;
+// An agent's status while it's busy, as far as updating its machine goes: in
+// a turn, waiting for the human, or with background work running.
+const UPDATE_BUSY = new Set(["starting", "working", "approval", "background"]);
 const AGE_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
 
 // tarFolder is the folder a file link's files go in.
@@ -1153,7 +1190,15 @@ export class Hub extends DurableObject<Env> {
       info: JSON.parse((m.info as string) || "{}"),
       created_at: m.created_at,
       last_seen: m.last_seen,
+      update: this.updateView(m.id as string),
     };
+  }
+
+  // The update the human asked for, if one is under way.
+  private updateView(machine: string) {
+    const u = this.row<UpdateRow>(`SELECT * FROM machine_updates WHERE machine_id = ?`, machine);
+    if (!u) return null;
+    return { mode: u.mode, version: u.version, at: u.at, expires_at: u.expires_at, asked: JSON.parse(u.asked), cut: JSON.parse(u.cut) };
   }
 
   private agentView(a: AgentRow) {
@@ -1450,6 +1495,110 @@ export class Hub extends DurableObject<Env> {
     } catch {
       return "";
     }
+  }
+
+  // ---------- updating a machine ----------
+
+  // updating says whether an update the human asked for holds messages to
+  // the machine's agents.
+  private updating(machine: string): boolean {
+    return !!machine && !!this.row(`SELECT 1 FROM machine_updates WHERE machine_id = ?`, machine);
+  }
+
+  // startUpdate asks a machine to update its chit to the hub's release: when
+  // its agents pause, which the busy ones are asked to, by a message from the
+  // human; or now, whatever they're doing. Meanwhile others' messages to its
+  // agents wait. Asking again asks agents busy since; asking for now after
+  // asking to wait turns it into an update now.
+  private startUpdate(machine: string, now: boolean) {
+    const mrow = this.row(`SELECT * FROM machines WHERE id = ?`, machine)!;
+    if (!this.machineOnline(machine)) throw new HttpError(409, "the machine is offline");
+    const version = this.hostVersion(machine);
+    if (versionAtLeast(version, release.version)) throw new HttpError(409, `it already runs chit ${version}, the hub's release`);
+    let info: Record<string, unknown> = {};
+    try {
+      info = JSON.parse((mrow.info as string) || "{}");
+    } catch {
+      /* none */
+    }
+    const knows = versionAtLeast(version, UPDATE_HOST);
+    if (knows && info.auto_update === false) throw new HttpError(409, "it doesn't update itself: run chit host there with --auto-update, under systemd");
+    if (now && !knows) throw new HttpError(409, `updating now needs chit ${UPDATE_HOST} there, and it runs ${version || "an older version"}: update it when its agents pause instead`);
+    const at = Date.now();
+    let up = this.row<UpdateRow>(`SELECT * FROM machine_updates WHERE machine_id = ?`, machine);
+    if (!up) {
+      this.sql.exec(
+        `INSERT INTO machine_updates (machine_id, mode, version, at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+        machine,
+        now ? "now" : "graceful",
+        release.version,
+        at,
+        at + (now ? UPDATE_NOW_WAIT : UPDATE_WAIT),
+      );
+    } else if (now && up.mode !== "now") {
+      this.sql.exec(`UPDATE machine_updates SET mode = 'now', expires_at = ? WHERE machine_id = ?`, at + UPDATE_NOW_WAIT, machine);
+    }
+    up = this.row<UpdateRow>(`SELECT * FROM machine_updates WHERE machine_id = ?`, machine)!;
+    const asked: string[] = JSON.parse(up.asked);
+    const askedNow: string[] = [];
+    if (up.mode === "graceful") {
+      const name = mrow.name as string;
+      for (const a of this.rows<AgentRow>(`SELECT * FROM agents WHERE machine_id = ? ORDER BY name`, machine)) {
+        if (a.paused || !UPDATE_BUSY.has(a.status) || asked.includes(a.id)) continue;
+        const v = this.post({
+          conv: dmConv(a.id, "human"),
+          sender: "human",
+          kind: "message",
+          body: `chit on ${name} is about to update to ${release.version}, which restarts your process. Please bring what you're doing to a safe stopping point soon: ` +
+            `finish or pause the step you're on, stop background tasks you started (or let them finish), note where you are, and end your turn. ` +
+            `Don't start anything new. Messages from others wait until after the update, and you'll be told when to carry on.`,
+          meta: { update: { kind: "pause", version: release.version } },
+        });
+        this.steer(a.id, v.id);
+        asked.push(a.id);
+        askedNow.push(a.name);
+      }
+      this.sql.exec(`UPDATE machine_updates SET asked = ? WHERE machine_id = ?`, JSON.stringify(asked), machine);
+    }
+    this.toHost(machine, { type: "update", now: up.mode === "now" });
+    console.log(`machine ${machine} asked to update to ${release.version} ${up.mode === "now" ? "now" : "when its agents pause"}${askedNow.length ? `, asking ${askedNow.length} agents to pause` : ""}`);
+    this.armAlarm();
+    this.broadcast({ type: "machine", machine: this.machineView(this.row(`SELECT * FROM machines WHERE id = ?`, machine)!) });
+    return { ok: true, mode: up.mode, asked: askedNow, version: release.version };
+  }
+
+  // endUpdate ends a machine's update: done (its host is back on the new
+  // release), failed, called off by the human, or expired. The agents asked to
+  // pause, and those whose turns it stopped, are told to carry on (unless the
+  // human paused them since), and the messages that waited go.
+  private endUpdate(machine: string, how: "done" | "failed" | "off" | "expired", note = "") {
+    const up = this.row<UpdateRow>(`SELECT * FROM machine_updates WHERE machine_id = ?`, machine);
+    if (!up) return;
+    this.sql.exec(`DELETE FROM machine_updates WHERE machine_id = ?`, machine);
+    const name = this.row<{ name: string }>(`SELECT name FROM machines WHERE id = ?`, machine)?.name ?? "this machine";
+    const cut = new Set<string>(JSON.parse(up.cut));
+    const told = new Set<string>([...JSON.parse(up.asked), ...cut]);
+    const why = how === "failed" ? (note ? ` (${note.replace(/\s+/g, " ").slice(0, 300)})` : " (it failed)") : how === "expired" ? " (it waited too long)" : "";
+    for (const id of told) {
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ? AND machine_id = ?`, id, machine);
+      if (!a || a.paused) continue;
+      const body = how === "done"
+        ? cut.has(id)
+          ? `chit on ${name} updated to ${up.version} while you were busy, which stopped what you were doing (your turn, or background work). Carry on where you left off.`
+          : `chit on ${name} is now ${up.version}. Carry on with what you paused for the update.`
+        : cut.has(id)
+          ? `chit on ${name} restarted for an update while you were busy, which stopped what you were doing (your turn, or background work), and the update is off for now${why}. Carry on where you left off.`
+          : `The update of chit on ${name} is off for now${why}. Carry on with what you paused for it.`;
+      const v = this.post({ conv: dmConv(id, "human"), sender: "human", kind: "message", body, meta: { update: { kind: how === "done" ? "done" : "off", version: up.version } } });
+      this.steer(id, v.id);
+    }
+    // A host still forced to update now isn't, any more.
+    if (how !== "done" && up.mode === "now") this.toHost(machine, { type: "update", cancel: true });
+    console.log(`machine ${machine}'s update to ${up.version}: ${how}${why}`);
+    for (const a of this.rows<{ id: string }>(`SELECT id FROM agents WHERE machine_id = ?`, machine)) this.dispatch(a.id);
+    this.armAlarm();
+    const m = this.row(`SELECT * FROM machines WHERE id = ?`, machine);
+    if (m) this.broadcast({ type: "machine", machine: this.machineView(m) });
   }
 
   // notifyTool says whether the agent's host has notify_human (2.0.10 on).
@@ -1772,6 +1921,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (isOutside(to)) return { steered: false, note: `${to.name} is an outside agent, and gets it when it next checks its messages` };
     if (to.paused) return { steered: false, note: `${to.name} is paused by ${this.humanName()}; it gets it at its next turn` };
+    if (this.updating(to.machine_id)) return { steered: false, note: `${to.name}'s machine is updating chit; it gets it after the update` };
     if (to.status === "throttled") return { steered: false, note: `${to.name} is held, at its limit of turns others may start an hour; it gets it when it next runs` };
     if (!["starting", "working"].includes(to.status)) {
       return { steered: false, note: to.status === "approval" ? `${to.name} is waiting for ${this.humanName()}; it gets it at its next turn` : later };
@@ -1857,6 +2007,8 @@ export class Hub extends DurableObject<Env> {
     if (!pending.some((p) => p.wake)) return;
 
     const byHuman = pending.some((p) => p.sender === "human");
+    // While its machine updates, others' messages wait (the human's go).
+    if (!byHuman && this.updating(a.machine_id)) return;
     if (!byHuman) {
       const limit = this.turnLimit(a);
       const recent = this.row<{ n: number }>(
@@ -2319,6 +2471,7 @@ export class Hub extends DurableObject<Env> {
       for (const a of this.rows<AgentRow>(`SELECT * FROM agents WHERE machine_id = ?`, id)) this.deleteAgent(a);
       this.sql.exec(`DELETE FROM machines WHERE id = ?`, id);
       this.sql.exec(`DELETE FROM limits WHERE machine_id = ?`, id);
+      this.sql.exec(`DELETE FROM machine_updates WHERE machine_id = ?`, id);
       for (const ws of this.ctx.getWebSockets(`host:${id}`)) ws.close(4001, "machine removed");
       this.broadcast({ type: "machine_removed", id });
       return json({ ok: true });
@@ -2657,6 +2810,17 @@ export class Hub extends DurableObject<Env> {
       }
       console.log(`machine ${m[1]} restarted by the human${agents ? ", with its agents" : ` (chit ${version}: only reconnected)`}`);
       return json({ ok: true, agents, version, needs: RESTART_HOST });
+    }
+    if ((m = path.match(/^\/api\/machines\/([^/]+)\/update$/)) && (method === "POST" || method === "DELETE")) {
+      // The human asks the machine to update its chit to the hub's release:
+      // when its agents pause (they're asked to), or now; or calls it off.
+      if (!this.row(`SELECT 1 FROM machines WHERE id = ?`, m[1])) throw new HttpError(404, "no such machine");
+      if (method === "DELETE") {
+        this.endUpdate(m[1], "off");
+        return json({ ok: true });
+      }
+      const i = await input();
+      return json(this.startUpdate(m[1], i.now === true));
     }
     if (path === "/api/limits/refresh" && method === "POST") {
       // Hosts look up their accounts' limits again, and report them.
@@ -3465,9 +3629,12 @@ export class Hub extends DurableObject<Env> {
     return this.insertSchedule({ name: nm, target, body: text, cron: "", tz: "UTC", next: t, once: true, by: me.id, expires: null });
   }
 
-  // armAlarm sets the object's alarm for the next schedule due.
+  // armAlarm sets the object's alarm for the next schedule due, or update
+  // that may wait no longer.
   private armAlarm() {
-    const next = this.row<{ t: number | null }>(`SELECT MIN(next_at) AS t FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL`)?.t;
+    const sched = this.row<{ t: number | null }>(`SELECT MIN(next_at) AS t FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL`)?.t;
+    const upd = this.row<{ t: number | null }>(`SELECT MIN(expires_at) AS t FROM machine_updates`)?.t;
+    const next = sched && upd ? Math.min(sched, upd) : sched || upd;
     if (next) this.ctx.storage.setAlarm(next);
     else this.ctx.storage.deleteAlarm();
   }
@@ -3510,9 +3677,12 @@ export class Hub extends DurableObject<Env> {
   }
 
   // The alarm runs the schedules that are due, once each however late, and
-  // sets the next.
+  // sets the next. It also ends updates that may wait no longer.
   async alarm() {
     const now = Date.now();
+    for (const u of this.rows<UpdateRow>(`SELECT * FROM machine_updates WHERE expires_at <= ?`, now + 1000)) {
+      this.endUpdate(u.machine_id, "expired");
+    }
     for (const s of this.rows(`SELECT * FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL AND next_at <= ?`, now + 1000)) {
       let next: number | null = null;
       if (!s.once) {
@@ -4441,9 +4611,11 @@ export class Hub extends DurableObject<Env> {
           ? `${a.name} is an outside agent, and gets it when it next checks its messages`
           : fresh.status === "throttled"
             ? `${a.name} is held, at its limit of turns others may start an hour, and gets it when it next runs`
-            : ["starting", "working", "approval"].includes(fresh.status)
-              ? `${a.name} is in a turn, and gets it at its next`
-              : undefined;
+            : this.updating(fresh.machine_id)
+              ? `${a.name}'s machine is updating chit, and it gets it after the update`
+              : ["starting", "working", "approval"].includes(fresh.status)
+                ? `${a.name} is in a turn, and gets it at its next`
+                : undefined;
       return json({ id: v.id, note }, 201);
     }
     if (op === "post" && req.method === "POST") {
@@ -4604,6 +4776,8 @@ export class Hub extends DurableObject<Env> {
           commit: String(msg.commit ?? "").slice(0, 40),
           roots: Array.isArray(msg.roots) ? msg.roots.map(String) : [],
           runtimes: Array.isArray(msg.runtimes) ? msg.runtimes : [],
+          // Whether it updates itself; hosts before 2.0.35 don't say.
+          ...(typeof msg.auto_update === "boolean" ? { auto_update: msg.auto_update } : {}),
         };
         this.sql.exec(`UPDATE machines SET info = ?, last_seen = ? WHERE id = ?`, JSON.stringify(info), Date.now(), machine);
         const m = this.row(`SELECT * FROM machines WHERE id = ?`, machine);
@@ -4614,6 +4788,44 @@ export class Hub extends DurableObject<Env> {
           hub: { version: release.version, protocol: release.protocol },
           agents: await Promise.all(agents.map((a) => this.agentConfig(a))),
         });
+        // Back on the release it updated to, the update is done; on an older
+        // one (it restarted, or the new chit didn't start), it's asked again.
+        const up = this.row<UpdateRow>(`SELECT * FROM machine_updates WHERE machine_id = ?`, machine);
+        if (up) {
+          if (versionAtLeast(info.version, up.version)) {
+            // Should the host's word on whose work it stopped have been lost,
+            // its agents busy as the hub last heard (before they report
+            // afresh) were.
+            if (up.mode === "now" && JSON.parse(up.cut).length === 0) {
+              const busy = this.rows<AgentRow>(`SELECT * FROM agents WHERE machine_id = ?`, machine).filter((a) => UPDATE_BUSY.has(a.status)).map((a) => a.id);
+              this.sql.exec(`UPDATE machine_updates SET cut = ? WHERE machine_id = ?`, JSON.stringify(busy), machine);
+            }
+            this.endUpdate(machine, "done");
+          } else this.toHost(machine, { type: "update", now: up.mode === "now" });
+        }
+        return;
+      }
+      case "update_state": {
+        // How an update of the host goes: building, failed (and why), or
+        // switching to the new chit, stopping the turns of the agents named.
+        const mrow = this.row(`SELECT * FROM machines WHERE id = ?`, machine);
+        if (!mrow) return;
+        const state = String(msg.state ?? "").slice(0, 20);
+        const note = String(msg.note ?? "").slice(0, 600);
+        let info: Record<string, unknown> = {};
+        try {
+          info = mrow.info ? JSON.parse(mrow.info as string) : {};
+        } catch {
+          /* none yet */
+        }
+        info.update = { state, note, at: Date.now() };
+        this.sql.exec(`UPDATE machines SET info = ? WHERE id = ?`, JSON.stringify(info), machine);
+        if (state === "switching" && Array.isArray(msg.busy)) {
+          const ids = msg.busy.map(String).filter((id: string) => agentOf(id));
+          this.sql.exec(`UPDATE machine_updates SET cut = ? WHERE machine_id = ?`, JSON.stringify(ids.slice(0, 500)), machine);
+        }
+        if (["failed", "bad", "current", "manual"].includes(state)) this.endUpdate(machine, "failed", note);
+        this.broadcast({ type: "machine", machine: this.machineView(this.row(`SELECT * FROM machines WHERE id = ?`, machine)!) });
         return;
       }
       case "model": {

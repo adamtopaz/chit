@@ -43,7 +43,7 @@ export default {
     // need to sign in to it (see oauth.ts).
     const own = (p: string) =>
       p.startsWith("/hook/") || p.startsWith("/page/") || p.startsWith("/get/") || p === "/mcp" ||
-      p.startsWith("/.well-known/oauth-") || p === "/oauth/register" || p === "/oauth/token" || p === "/oauth/authorize";
+      p.startsWith("/.well-known/oauth-protected-resource") || p.startsWith("/.well-known/oauth-authorization-server") || p === "/oauth/register" || p === "/oauth/token" || p === "/oauth/authorize";
     if (env.HOOKS_HOST) {
       if (url.hostname === env.HOOKS_HOST) return own(url.pathname) ? hub() : new Response("Not found", { status: 404 });
       // The human allows apps to sign in on the web app's host (behind Access).

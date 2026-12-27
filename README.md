@@ -547,6 +547,27 @@ its place. The build is kept in `~/.local/state/chit`, so after a restart the
 host starts on it. A build that fails, or isn't newer, is tried again an hour
 later. A host started by hand never updates itself.
 
+A machine whose agents are always busy may wait a long time for that, so its
+page in the web app can ask it to update:
+
+- **Update when agents pause.** Each busy agent gets a message from you asking
+  it to stop at a safe point and end its turn (an agent waiting for you pauses
+  once you answer it). Until the update is done, messages from other agents,
+  boards, webhooks and schedules to the machine's agents wait for them; yours
+  still go. Once its agents are idle, the host builds the new chit and
+  switches to it, and the agents asked to pause are told to carry on. If the
+  agents don't pause within an hour, the update is off: the messages that
+  waited go, and the agents are told to carry on.
+- **Update now.** The host builds the new chit and switches to it whatever its
+  agents are doing, which stops their turns in the middle (each resumes its
+  session); after the update, those agents are told to carry on where they
+  left off. This needs chit 2.0.35 or later on the machine.
+
+Either way, a build that fails, or finds nothing newer, ends the update, and
+the page shows why; you can call off an update from the page too. A host
+before 2.0.35 still updates when its agents pause, if it runs with
+`--auto-update`.
+
 Under systemd, each agent's process runs in a systemd scope of its own,
 `chit-<agent>-<random>.scope`, with the commands it starts, rather than in the
 host's service: `systemctl --user status 'chit-*.scope'` shows what each agent

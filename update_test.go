@@ -2,13 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
+
+func noneBusy() []string { return nil }
 
 // fakeNix puts a nix on the PATH whose build makes a chit that says it's
 // version v, linked where --out-link says.
@@ -46,7 +55,7 @@ func TestUpdater(t *testing.T) {
 	u := newUpdater("github:example/chit")
 	u.hubVersion("99.0.0")
 	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
-	if path := u.run(short, func() bool { return true }); path != "" {
+	if path := u.run(short, noneBusy); path != "" {
 		t.Errorf("updated to %s with nothing newer", path)
 	}
 	stop()
@@ -59,7 +68,14 @@ func TestUpdater(t *testing.T) {
 	var busy atomic.Bool
 	busy.Store(true)
 	done := make(chan string, 1)
-	go func() { done <- u.run(ctx, func() bool { return !busy.Load() }) }()
+	go func() {
+		done <- u.run(ctx, func() []string {
+			if busy.Load() {
+				return []string{"a"}
+			}
+			return nil
+		})
+	}()
 	select {
 	case p := <-done:
 		t.Fatalf("updated to %s while agents were busy", p)
@@ -86,20 +102,20 @@ func TestUpdater(t *testing.T) {
 	u2.hubVersion(version)
 	short, stop = context.WithTimeout(ctx, 200*time.Millisecond)
 	defer stop()
-	if p := u2.run(short, func() bool { return true }); p != "" {
+	if p := u2.run(short, noneBusy); p != "" {
 		t.Errorf("updated to %s with the hub no newer", p)
 	}
 }
 
-func TestAllIdle(t *testing.T) {
-	h := &host{agents: map[string]*agent{"a": {status: "idle"}, "b": {status: "stopped"}}}
-	if !h.allIdle() {
-		t.Error("idle agents aren't idle")
+func TestBusyAgents(t *testing.T) {
+	h := &host{agents: map[string]*agent{"a": {id: "a", status: "idle"}, "b": {id: "b", status: "stopped"}}}
+	if b := h.busyAgents(); len(b) != 0 {
+		t.Errorf("idle agents are busy: %v", b)
 	}
 	for _, st := range []string{"working", "approval", "background", "starting"} {
-		h.agents["c"] = &agent{status: st}
-		if h.allIdle() {
-			t.Errorf("an agent %s is idle", st)
+		h.agents["c"] = &agent{id: "c", status: st}
+		if b := h.busyAgents(); len(b) != 1 || b[0] != "c" {
+			t.Errorf("an agent %s: busy = %v", st, b)
 		}
 	}
 }
@@ -115,7 +131,7 @@ func TestUpdateTrials(t *testing.T) {
 	fakeNix(t, "99.0.0")
 	u := newUpdater("github:example/chit")
 	u.hubVersion("99.0.0")
-	path := u.run(ctx, func() bool { return true })
+	path := u.run(ctx, noneBusy)
 	if path == "" {
 		t.Fatal("no update")
 	}
@@ -138,7 +154,7 @@ func TestUpdateTrials(t *testing.T) {
 	u2.hubVersion("99.0.0")
 	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer stop()
-	if p := u2.run(short, func() bool { return true }); p != "" {
+	if p := u2.run(short, noneBusy); p != "" {
 		t.Errorf("updated to the failed build %s", p)
 	}
 
@@ -153,5 +169,173 @@ func TestUpdateTrials(t *testing.T) {
 	u2.passed()
 	if u2.trying() != "" || u2.isBad(me) {
 		t.Errorf("after passing: trying = %q, bad = %v", u2.trying(), u2.isBad(me))
+	}
+}
+
+// Asked to update now, the host updates whatever its agents are doing, and
+// tells the hub how it goes, with the agents whose turns it stops. Asked to
+// update when they're idle, it tries again at once after a failure.
+func TestUpdateNow(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	var states []string
+	var cut []string
+	report := func(state, note string, busy []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		states = append(states, state)
+		if state == "switching" {
+			cut = busy
+		}
+	}
+	busy := func() []string { return []string{"a", "b"} }
+
+	// A build that fails: told, and not forced again.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "nix"), []byte("#!/bin/sh\necho no network >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	u := newUpdater("github:example/chit")
+	u.report = report
+	u.hubVersion("99.0.0")
+	u.ask(true, false)
+	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	if p := u.run(short, busy); p != "" {
+		t.Errorf("updated to %s with a failed build", p)
+	}
+	stop()
+	mu.Lock()
+	if len(states) < 2 || states[0] != "building" || states[1] != "failed" {
+		t.Errorf("states = %v", states)
+	}
+	states = nil
+	mu.Unlock()
+	if u.isForced() {
+		t.Error("still forced after a failed update")
+	}
+
+	// Busy agents: it waits, until asked to update now.
+	fakeNix(t, "99.0.0")
+	done := make(chan string, 1)
+	go func() { done <- u.run(ctx, busy) }()
+	select {
+	case p := <-done:
+		t.Fatalf("updated to %s while agents were busy", p)
+	case <-time.After(200 * time.Millisecond):
+	}
+	u.ask(true, false)
+	var path string
+	select {
+	case path = <-done:
+	case <-ctx.Done():
+		t.Fatal("no update")
+	}
+	if !strings.HasSuffix(path, "/chit-99.0.0/bin/chit") {
+		t.Errorf("update = %q", path)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 || states[0] != "building" || states[1] != "switching" || len(cut) != 2 {
+		t.Errorf("states = %v, cut = %v", states, cut)
+	}
+}
+
+// The hub's update message reaches the updater; a host that doesn't update
+// itself says so, as its hello does.
+func TestUpdateMessage(t *testing.T) {
+	h := testHost(t)
+	var hello map[string]any
+	json.Unmarshal(h.hello(), &hello)
+	if hello["auto_update"] != false {
+		t.Errorf("hello auto_update = %v", hello["auto_update"])
+	}
+	h.handle(hubMessage{Type: "update", Now: true})
+	if m := next(t, h, "update_state"); m["state"] != "manual" {
+		t.Errorf("update_state = %v", m)
+	}
+
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	h.upd = newUpdater("github:example/chit")
+	json.Unmarshal(h.hello(), &hello)
+	if hello["auto_update"] != true {
+		t.Errorf("hello auto_update = %v", hello["auto_update"])
+	}
+	h.handle(hubMessage{Type: "update", Now: true})
+	if !h.upd.isForced() {
+		t.Error("update now didn't force it")
+	}
+	select {
+	case <-h.upd.wake:
+	default:
+		t.Error("update now didn't wake the updater")
+	}
+	h.handle(hubMessage{Type: "update", Cancel: true})
+	if h.upd.isForced() {
+		t.Error("still forced after it was called off")
+	}
+	h.handle(hubMessage{Type: "update"})
+	if h.upd.isForced() {
+		t.Error("forced by a request to update when idle")
+	}
+}
+
+// flush waits for what's queued to be written to the hub, so a host about to
+// switch to a new chit tells the hub first.
+func TestFlush(t *testing.T) {
+	got := make(chan string, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, b, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(b, &m) == nil {
+				got <- fmt.Sprint(m["type"])
+			}
+		}
+	}))
+	defer srv.Close()
+	h, err := newHost(hostConfig{Hub: srv.URL, Token: "chit_host_x", IdleTimeout: "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.limitsProbed = time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.connect(ctx)
+	if typ := <-got; typ != "hello" {
+		t.Fatalf("first message: %s", typ)
+	}
+	h.send(map[string]any{"type": "update_state", "state": "switching"})
+	start := time.Now()
+	h.flush(3 * time.Second)
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("flush took %v", took)
+	}
+	cancel()
+	select {
+	case typ := <-got:
+		if typ != "update_state" {
+			t.Errorf("got %s", typ)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the hub never heard")
+	}
+	// With nothing to write it to, flush gives up in time.
+	h2, _ := newHost(hostConfig{Hub: srv.URL, Token: "chit_host_x", IdleTimeout: "1h"})
+	h2.send(map[string]any{"type": "x"})
+	start = time.Now()
+	h2.flush(200 * time.Millisecond)
+	if took := time.Since(start); took < 150*time.Millisecond || took > time.Second {
+		t.Errorf("flush with no connection took %v", took)
 	}
 }

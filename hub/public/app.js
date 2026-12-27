@@ -3836,6 +3836,7 @@ function messageEl(m, { cont, quoted, sending, queued, stamp }) {
       el("span", { class: "who" }, senderName(m)),
       el("time", { title: clock(m.created_at) }, sending ? "Sending…" : timeOf(m.created_at)),
       m.meta?.schedule ? el("span", { class: "sched", title: "Sent on a schedule" }, `scheduled · ${m.meta.schedule.name}`) : null,
+      m.meta?.update ? el("span", { class: "sched", title: "Sent by chit for you, for an update of chit you asked for on the machine's page" }, `for the update to ${m.meta.update.version}`) : null,
       m.meta?.urgent ? el("span", { class: "sched", title: m.meta.steered ? "Marked urgent, and taken into the turn the agent was working on" : "Marked urgent" }, m.meta.steered ? "urgent · into its turn" : "urgent") : null,
       sending ? null : el("span", { class: "id" }, `#${m.id}`)),
     m.reply_to
@@ -4608,7 +4609,7 @@ function renderApprovals(main) {
   main.querySelector(".ap-none").hidden = aps.length > 0;
 }
 
-function versionCard(m) {
+function versionCard(m, agents) {
   const mv = machineVersion(m);
   if (!mv.text) return null;
   const commit = m.info.commit ? ` (${m.info.commit})` : "";
@@ -4617,15 +4618,84 @@ function versionCard(m) {
     el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, UPDATE_CMD), copyButton("Copy", UPDATE_CMD)),
     el("p", { class: "sub" }, "Do it while its agents are idle: restarting stops their processes, and each resumes its session at its next message."),
   ];
+  // A host that updates itself (or, before 2.0.35, may: it doesn't say) is
+  // asked to from here.
+  const selfUpdating = m.info.auto_update !== false;
   const body = {
     current: [el("p", {}, `chit ${mv.text}${commit}: up to date with the hub.`)],
-    outdated: [el("p", {}, `chit ${mv.text}${commit}. The hub is at ${S.hub.version}, so an update is available.`), ...update],
+    outdated: [el("p", {}, `chit ${mv.text}${commit}. The hub is at ${S.hub.version}, so an update is available.`), ...(selfUpdating ? updateControls(m, agents) : update)],
     incompatible: [el("p", {}, `chit ${mv.text}${commit} speaks protocol ${m.info.protocol ?? 1}, and the hub speaks ${S.hub.protocol}, so they can't work together until you update it.`), ...update],
     ahead: [el("p", {}, `chit ${mv.text}${commit}, newer than the hub's ${S.hub.version}. Deploy the hub to bring it up to date.`)],
     "hub-behind": [el("p", {}, `chit ${mv.text}${commit} speaks protocol ${m.info.protocol ?? 1}, newer than the hub's ${S.hub.protocol}, so they can't work together until you deploy the hub.`)],
     unknown: [el("p", {}, `chit ${mv.text}${commit}.`)],
   }[mv.state];
   return el("div", { class: `card version-${mv.state}` }, el("h3", {}, "Version"), ...body);
+}
+
+// The first release whose hosts update now when asked, and say whether they
+// update themselves.
+const UPDATE_HOST = "2.0.35";
+const UPDATE_BUSY = ["starting", "working", "approval", "background"];
+
+// updateControls asks a machine that updates itself to update to the hub's
+// release: when its agents pause (the busy ones are asked to, by a message
+// from you), or now, whatever they're doing; and shows how it goes.
+function updateControls(m, agents) {
+  const up = m.update;
+  const knows = compareVersions(m.info.version, UPDATE_HOST) >= 0;
+  const busy = agents.filter((a) => !a.paused && UPDATE_BUSY.includes(a.status));
+  const doing = (a) => a.status === "approval" ? "waiting for you" : a.status === "background" ? "background work" : "working";
+  const names = (list) => list.map((a) => `${a.name} (${doing(a)})`).join(", ");
+  const call = async (method, body) => {
+    try {
+      await api(method, `/api/machines/${m.id}/update`, body);
+    } catch (ex) {
+      alert(ex.message);
+    }
+  };
+  const askNow = () => {
+    const cut = busy.length ? ` ${busy.length === 1 ? "Its busy agent" : "Its busy agents"}, ${names(busy)}, ${busy.length === 1 ? "loses its turn" : "lose their turns"} in the middle, and ${busy.length === 1 ? "is" : "are"} told to carry on after.` : "";
+    if (confirm(`Update ${m.name} to chit ${S.hub.version} now? It builds the new chit (a few minutes), then restarts.${cut} Messages from others to its agents wait until it's done.`)) call("POST", { now: true });
+  };
+  const state = m.info.update;
+  const hostSays = state && state.note && Date.now() - state.at < 6 * 3600_000
+    ? el("p", { class: "sub" }, `${state.state === "failed" || state.state === "bad" || state.state === "current" || state.state === "manual" ? "Its last try" : "Now"}: ${state.note} (${ago(state.at)}).`)
+    : null;
+  if (up) {
+    const notAsked = busy.filter((a) => !up.asked.includes(a.id));
+    return [
+      up.mode === "now"
+        ? el("p", {}, `Updating to chit ${up.version} now, as you asked ${ago(up.at)}.`)
+        : el("p", {}, `Updating to chit ${up.version} when its agents pause, as you asked ${ago(up.at)}. ` +
+          (busy.length ? `Waiting for ${names(busy)}.` : "Its agents are idle, so it's updating.")),
+      busy.some((a) => a.status === "approval") && up.mode !== "now" ? el("p", { class: "sub" }, "An agent waiting for you pauses once you answer it.") : null,
+      el("p", { class: "sub" }, `Messages from others to its agents wait until it's done, or until ${new Date(up.expires_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}, when it's off.`),
+      hostSays,
+      el("div", { class: "buttons left" },
+        up.mode !== "now" && notAsked.length ? el("button", { onclick: () => call("POST", {}) , title: `Ask ${notAsked.map((a) => a.name).join(", ")} to pause too` }, "Ask again") : null,
+        up.mode !== "now" && knows ? el("button", { onclick: askNow }, "Update now") : null,
+        el("button", { onclick: () => confirm(`Call off updating ${m.name}? Messages that waited go to its agents, and those asked to pause are told to carry on.`) && call("DELETE") }, "Call off")),
+    ];
+  }
+  return [
+    el("p", { class: "sub" }, knows
+      ? "It updates itself when its agents are idle. To update it sooner, ask the busy ones to pause, or update it now."
+      : `If it runs with --auto-update, it updates itself when its agents are idle: ask the busy ones to pause. (Updating now needs chit ${UPDATE_HOST} there.)`),
+    hostSays,
+    el("div", { class: "buttons left" },
+      el("button", {
+        class: "primary",
+        disabled: !m.online,
+        title: m.online ? "" : `${m.name} is offline`,
+        onclick: () => {
+          const ask = busy.length
+            ? ` ${names(busy)} ${busy.length === 1 ? "is" : "are"} asked, in a message from you, to stop at a safe point and end ${busy.length === 1 ? "its turn" : "their turns"}; they're told to carry on after.`
+            : " Its agents are idle, so it updates right away.";
+          if (confirm(`Update ${m.name} to chit ${S.hub.version} when its agents pause?${ask} Messages from others to its agents wait meanwhile, for at most an hour.`)) call("POST", {});
+        },
+      }, busy.length ? "Update when agents pause" : "Update"),
+      knows && busy.length ? el("button", { disabled: !m.online, onclick: askNow }, "Update now") : null),
+  ];
 }
 
 function renderMachine(main) {
@@ -4637,7 +4707,7 @@ function renderMachine(main) {
     topbar([el("b", {}, m.name), el("span", { class: `pill ${m.online ? "online" : ""}` }, m.online ? "online" : "offline")], m.info?.hostname ? `host ${m.info.hostname} · chit ${m.info.version}${m.info.commit ? ` (${m.info.commit})` : ""}` : "never connected",
       iconButton("plus", "New agent", () => agentDialog({ machine: m }), { disabled: !m.online })),
     el("div", { class: "cards" },
-      versionCard(m),
+      versionCard(m, agents),
       el("div", { class: "card" },
         el("div", { class: "card-head" }, el("h3", {}, "Agents"), el("span", { class: "sub" }, `${agents.length}`)),
         agents.length

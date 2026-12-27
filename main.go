@@ -172,11 +172,16 @@ func cmdHost(args []string) error {
 		}()
 	}
 	if upd != nil {
+		upd.report = func(state, note string, busy []string) {
+			h.send(map[string]any{"type": "update_state", "state": state, "note": note, "busy": busy})
+		}
 		go func() {
-			if path := upd.run(ctx, h.allIdle); path != "" {
+			if path := upd.run(ctx, h.busyAgents); path != "" {
 				// Disconnect and stop the agents (run returns once it has),
-				// then run the new chit in this process's place.
+				// then run the new chit in this process's place; first, the
+				// hub hears that it's updating.
 				h.closing.Store(true)
+				h.flush(3 * time.Second)
 				next <- path
 				restart()
 			}

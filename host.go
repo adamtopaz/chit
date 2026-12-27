@@ -171,8 +171,10 @@ type host struct {
 	rtSent     string
 	checkingRT atomic.Bool
 
-	upd     *updater    // set with --auto-update, under systemd
-	closing atomic.Bool // it's about to run a new chit: start no agent processes
+	upd     *updater     // set with --auto-update, under systemd
+	closing atomic.Bool  // it's about to run a new chit: start no agent processes
+	queued  atomic.Int64 // messages queued for the hub
+	wrote   atomic.Int64 // and written to it
 	synced  chan struct{}
 	once    sync.Once // closes synced, at the hub's first sync
 }
@@ -200,8 +202,18 @@ func (h *host) send(v any) {
 	}
 	select {
 	case h.out <- b:
+		h.queued.Add(1)
 	default:
 		log.Printf("the queue to the hub is full; dropping a message")
+	}
+}
+
+// flush waits, for at most d, for the messages queued for the hub so far to
+// be written to it: before the host stops, say to tell the hub it's updating.
+func (h *host) flush(d time.Duration) {
+	want := h.queued.Load()
+	for end := time.Now().Add(d); h.wrote.Load() < want && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -346,10 +358,12 @@ func (h *host) connect(ctx context.Context) error {
 		defer ping.Stop()
 		for {
 			var b []byte
+			queued := false
 			select {
 			case <-cctx.Done():
 				return
 			case b = <-h.out:
+				queued = true
 			case <-ping.C:
 				b = []byte("ping")
 			}
@@ -357,6 +371,9 @@ func (h *host) connect(ctx context.Context) error {
 				werr <- err
 				cancel()
 				return
+			}
+			if queued {
+				h.wrote.Add(1)
 			}
 		}
 	}()
@@ -452,6 +469,9 @@ func (h *host) hello() []byte {
 	b, _ := json.Marshal(map[string]any{
 		"type": "hello", "hostname": hostname, "version": version, "protocol": protocol, "commit": buildCommit(),
 		"roots": h.cfg.Roots, "runtimes": rts,
+		// Whether it updates itself (--auto-update, under systemd), so the
+		// human can ask it to from its page.
+		"auto_update": h.upd != nil,
 	})
 	return b
 }
@@ -476,6 +496,8 @@ type hubMessage struct {
 	Tag     string              `json:"tag"`    // in deliver: to report it undelivered by
 	Method  string              `json:"method"`
 	Params  json.RawMessage     `json:"params"`
+	Now     bool                `json:"now"`    // in update: now, whatever the agents are doing
+	Cancel  bool                `json:"cancel"` // in update: not now after all
 	Hub     struct {
 		Version  string `json:"version"`
 		Protocol int    `json:"protocol"`
@@ -577,6 +599,24 @@ func (h *host) handle(m hubMessage) {
 		for _, a := range all {
 			a.do(a.restartProcess)
 		}
+	case "update":
+		// The human asked, from the machine's page, to update it: now,
+		// whatever its agents are doing, or as soon as they're idle (the
+		// hub asks the busy ones to pause); or not to force it after all.
+		if h.upd == nil {
+			log.Printf("the human asked to update this host, which doesn't update itself: run chit host with --auto-update, under systemd")
+			h.send(map[string]any{"type": "update_state", "state": "manual", "note": "it doesn't update itself: run chit host with --auto-update, under systemd"})
+			return
+		}
+		switch {
+		case m.Cancel:
+			log.Printf("the human called off updating this host now; it updates when its agents are idle")
+		case m.Now:
+			log.Printf("the human asked to update this host now, whatever its agents are doing")
+		default:
+			log.Printf("the human asked to update this host when its agents are idle")
+		}
+		h.upd.ask(m.Now, m.Cancel)
 	case "refresh_limits":
 		go h.probeLimits()
 	case "rpc":
