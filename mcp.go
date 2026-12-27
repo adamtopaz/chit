@@ -344,7 +344,10 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		}
 		return strings.TrimSpace(b.String()), nil
 	case "list_agents":
-		var agents []struct{ Name, Machine, Runtime, Model, Dir, Status string }
+		var agents []struct {
+			Name, Machine, Runtime, Model, Dir, Status string
+			Outside                                    bool // it runs outside chit, and reads messages when it checks
+		}
 		if err := c.call("GET", "agents", nil, &agents); err != nil {
 			return "", err
 		}
@@ -353,6 +356,10 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			model := ""
 			if x.Model != "" {
 				model = " (" + x.Model + ")"
+			}
+			if x.Outside {
+				fmt.Fprintf(&b, "%s: an outside agent%s, %s\n", x.Name, model, x.Status)
+				continue
 			}
 			fmt.Fprintf(&b, "%s: %s%s on %s, in %s (%s)\n", x.Name, x.Runtime, model, x.Machine, x.Dir, x.Status)
 		}

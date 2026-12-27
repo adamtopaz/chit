@@ -383,7 +383,8 @@ func TestMCP(t *testing.T) {
 		case "/api/agent/read":
 			w.Write([]byte(`[{"id":3,"from":"builder","body":"main is red","at":0}]`))
 		case "/api/agent/agents":
-			w.Write([]byte(`[{"name":"builder","machine":"jet","runtime":"claude","model":"claude-opus-5-5","dir":"/w","status":"idle"}]`))
+			w.Write([]byte(`[{"name":"builder","machine":"jet","runtime":"claude","model":"claude-opus-5-5","dir":"/w","status":"idle"},` +
+				`{"name":"scout","outside":true,"machine":"outside chit","runtime":"outside agent","dir":"its own place","model":"cursor 1.0","status":"reads messages when it checks; last seen 3 minutes ago"}]`))
 		case "/api/agent/usage":
 			w.Write([]byte(`{"text":"Your account's usage limits: 5-hour 18% used."}`))
 		default:
@@ -445,7 +446,7 @@ func TestMCP(t *testing.T) {
 	if replies[5]["error"] == nil {
 		t.Error("an unknown method succeeded")
 	}
-	if s, _ := text(6); s != "builder: claude (claude-opus-5-5) on jet, in /w (idle)" {
+	if s, _ := text(6); s != "builder: claude (claude-opus-5-5) on jet, in /w (idle)\nscout: an outside agent (cursor 1.0), reads messages when it checks; last seen 3 minutes ago" {
 		t.Errorf("list_agents = %q", s)
 	}
 	if s, _ := text(7); s != "Your account's usage limits: 5-hour 18% used." {

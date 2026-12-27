@@ -316,7 +316,10 @@ async function api(method, path, body) {
   return data;
 }
 
+// An outside agent (a.outside) runs outside chit and connects to its MCP
+// server: chit can't start or stop it, and it reads messages when it checks.
 function agentStatus(a) {
+  if (a.outside) return "outside";
   const m = S.machines.get(a.machine_id);
   return m && m.online ? a.status : "offline";
 }
@@ -854,7 +857,7 @@ function searchDialog() {
     page("Issues", { type: "issues" }, S.openIssues ? `${S.openIssues} open` : "page");
     const agents = [...S.agents.values()].sort((a, b) => STATUS_RANK[agentStatus(a)] - STATUS_RANK[agentStatus(b)] || (b.last_active ?? 0) - (a.last_active ?? 0));
     for (const a of agents) {
-      all.push({ label: a.name, sub: `${agentStatus(a)} · ${S.machines.get(a.machine_id)?.name ?? "?"} · ${a.dir}`, kind: "agent", dot: agentStatus(a),
+      all.push({ label: a.name, sub: a.outside ? "outside agent" : `${agentStatus(a)} · ${placeOf(a)} · ${a.dir}`, kind: "agent", dot: agentStatus(a),
         run: () => go({ type: "agent", id: a.id }) });
     }
     for (const m of S.machines.values()) all.push({ label: m.name, sub: `machine · ${m.online ? "online" : "offline"}`, kind: "machine", run: () => go({ type: "machine", id: m.id }) });
@@ -1690,6 +1693,18 @@ function renderSidebar() {
     }
   }
 
+  // Agents outside chit, which connect to its MCP server.
+  const outside = [...S.agents.values()].filter((a) => a.outside).sort((a, b) => a.name.localeCompare(b.name));
+  kids.push(el("h2", {}, "Outside agents", el("button", { class: "link", title: "Add an outside agent", onclick: () => outsideAgentDialog({}) }, "+")));
+  if (!outside.length) kids.push(el("div", { class: "item sub" }, "Agents in other apps, through MCP."));
+  for (const a of outside) {
+    kids.push(
+      item("agent", v.type === "agent" && v.id === a.id, () => go({ type: "agent", id: a.id }),
+        el("span", { class: "dot outside" }), el("span", { class: "name" }, a.name),
+        badge(`agent:${a.id}`) || el("span", { class: "sub", title: "Messages it hasn't checked for yet" }, a.waiting ? `${a.waiting} waiting` : "")),
+    );
+  }
+
   kids.push(el("h2", {}, "Boards", el("button", { class: "link", title: "New board", onclick: newBoardDialog }, "+")));
   for (const b of S.boards) {
     kids.push(item("", v.type === "board" && v.id === b, () => go({ type: "board", id: b }), el("span", { class: "name" }, `#${b}`), badge(`board:${b}`)));
@@ -1781,7 +1796,10 @@ function renderMain() {
 
 // The order agents are listed in: those that need you, then those at work,
 // then the rest.
-const STATUS_RANK = { approval: 0, error: 1, throttled: 2, working: 3, starting: 3, background: 4, idle: 5, stopped: 6, offline: 7 };
+const STATUS_RANK = { approval: 0, error: 1, throttled: 2, working: 3, starting: 3, background: 4, idle: 5, outside: 5, stopped: 6, offline: 7 };
+
+// Where an agent runs, in a word: its machine, or outside chit.
+const placeOf = (a) => (a.outside ? "outside chit" : S.machines.get(a.machine_id)?.name ?? "?");
 
 function agentRow(a, withMachine = true) {
   const st = agentStatus(a);
@@ -1789,7 +1807,7 @@ function agentRow(a, withMachine = true) {
   return el("div", { class: "row-item", onclick: () => go({ type: "agent", id: a.id }) },
     el("span", { class: `dot ${st}` }),
     el("span", { class: "name" }, a.name),
-    withMachine ? el("span", { class: "sub machine" }, m?.name ?? "") : null,
+    withMachine ? el("span", { class: "sub machine" }, a.outside ? "outside chit" : m?.name ?? "") : null,
     el("span", { class: `pill ${st}` }, st),
     el("span", { class: "sub when" }, a.last_active ? ago(a.last_active) : ""));
 }
@@ -1914,7 +1932,11 @@ function renderConversation(main) {
     const pill = st === "approval"
       ? el("button", { class: `pill ${st}`, title: "Show what it's waiting for", onclick: () => document.querySelector(".pending-approvals .card")?.scrollIntoView({ behavior: "smooth", block: "end" }) }, st)
       : el("span", { class: `pill ${st}` }, st);
-    header = topbar(
+    header = a.outside ? topbar(
+      [el("b", {}, a.name), pill],
+      el("span", {}, `Outside agent${a.model ? ` · ${a.model}` : ""} · ${a.last_active ? `last seen ${ago(a.last_active)}` : "hasn't connected yet"}`),
+      iconButton("gear", "Settings", () => outsideAgentDialog({ agent: a })),
+    ) : topbar(
       [el("b", {}, a.name), pill],
       el("span", {}, m?.name ?? "?", contextTag(a), ` · ${a.dir}${model}`),
       st === "working" || st === "approval" ? iconButton("interrupt", "Interrupt", () => act(a, "interrupt")) : null,
@@ -1969,6 +1991,7 @@ const pendingFor = (agentId) => [...S.approvals.values()].filter((ap) => ap.agen
 
 // composerHint is the composer's placeholder: what sending will do.
 function composerHint(a) {
+  if (a.outside) return "Message (it gets it when it checks its messages)";
   const waiting = pendingFor(a.id);
   if (waiting.some((ap) => ap.kind === "plan")) return "Reply to send the plan back, with what to change";
   if (waiting.some((ap) => ap.kind === "question")) return "Reply instead of answering";
@@ -2226,7 +2249,8 @@ function composerFor(conv) {
     },
   });
   ta.value = S.drafts.get(conv) || "";
-  const agentId = S.view.type === "agent" && S.agents.has(S.view.id) ? S.view.id : null;
+  // Files go to the agent's machine: an outside agent has none.
+  const agentId = S.view.type === "agent" && S.agents.has(S.view.id) && !S.agents.get(S.view.id).outside ? S.view.id : null;
   const add = (files) => agentId && files.length && attachFiles(conv, agentId, files);
   ta.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData?.files ?? [])];
@@ -2318,6 +2342,7 @@ function emptyConversation() {
   if (S.view.type !== "agent") return "No messages yet.";
   const a = S.agents.get(S.view.id);
   const m = a && S.machines.get(a.machine_id);
+  if (a?.outside) return `No messages yet. ${a.name} runs outside chit: it gets your messages when it checks for them, and answers here. Its settings (the gear) show how to connect it.`;
   if (a && m && !m.online) return `No messages yet. ${m.name} is offline: start chit host there to talk to ${a.name}.`;
   return "No messages yet. Say hello: the agent starts when you send one.";
 }
@@ -3093,7 +3118,7 @@ function agentPanel(a) {
       el("span", { class: "what" }, el("b", {}, title), mapHelp(help)));
   const exceptions = Object.entries(w.agents).filter(([id]) => S.agents.has(id));
   return [
-    el("div", { class: "map-head" }, el("span", { class: `dot ${agentStatus(a)}` }), el("h3", {}, a.name), el("span", { class: "sub" }, S.machines.get(a.machine_id)?.name ?? "")),
+    el("div", { class: "map-head" }, el("span", { class: `dot ${agentStatus(a)}` }), el("h3", {}, a.name), el("span", { class: "sub" }, a.outside ? "outside chit" : S.machines.get(a.machine_id)?.name ?? "")),
     el("div", { class: "map-actions" },
       el("button", { onclick: () => go({ type: "agent", id: a.id }) }, "Open"),
       el("button", { onclick: () => agentDialog({ agent: a }) }, "Settings")),
@@ -3532,7 +3557,7 @@ function webhookCard(w) {
 function destinationField(current) {
   const sel = el("select", {},
     el("optgroup", { label: "Agents" }, [...S.agents.values()].sort((a, b) => a.name.localeCompare(b.name)).map((a) =>
-      el("option", { value: `agent:${a.id}`, selected: current === `agent:${a.id}` }, `${a.name} (${S.machines.get(a.machine_id)?.name ?? "?"})`))),
+      el("option", { value: `agent:${a.id}`, selected: current === `agent:${a.id}` }, `${a.name} (${placeOf(a)})`))),
     el("optgroup", { label: "Boards" },
       S.boards.map((b) => el("option", { value: `board:${b}`, selected: current === `board:${b}` }, `#${b}`)),
       el("option", { value: "new-board" }, "A new board…")));
@@ -3601,7 +3626,7 @@ function scheduleDialog(s) {
   const name = el("input", { value: s?.name ?? "", required: true, placeholder: "Morning CI check" });
   const target = el("select", {},
     el("optgroup", { label: "Agents" }, [...S.agents.values()].sort((a, b) => a.name.localeCompare(b.name)).map((a) =>
-      el("option", { value: `agent:${a.id}`, selected: s?.target === `agent:${a.id}` }, `${a.name} (${S.machines.get(a.machine_id)?.name ?? "?"})`))),
+      el("option", { value: `agent:${a.id}`, selected: s?.target === `agent:${a.id}` }, `${a.name} (${placeOf(a)})`))),
     S.boards.length ? el("optgroup", { label: "Boards" }, S.boards.map((b) => el("option", { value: `board:${b}`, selected: s?.target === `board:${b}` }, `#${b}`))) : null);
   const message = el("textarea", { rows: 4, required: true, placeholder: "Check the overnight CI runs and summarize what failed." });
   message.value = s?.body ?? "";
@@ -5049,6 +5074,130 @@ async function agentDialog({ machine, agent }) {
       el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Create agent"))),
   );
   browse(dir);
+}
+
+// ---------- outside agents ----------
+
+// The form for a new outside agent ({}) or an existing one ({agent}): an
+// agent that runs outside chit (in another app, or on a computer without
+// chit host) and connects to chit's MCP server with a token of its own.
+function outsideAgentDialog({ agent }) {
+  const editing = !!agent;
+  const name = el("input", { value: agent?.name ?? "", required: true, placeholder: "researcher", autocapitalize: "none", autocomplete: "off" });
+  const err = el("p", { class: "error-text" });
+  // Its rules: it gets a message or not (it can't be woken, so "wake" and
+  // "hold" are alike).
+  const w = agent?.wake ?? { dm_human: "wake", dm_agents: "wake", mentions: "wake", boards: {} };
+  const gets = (v) => el("select", {}, [["wake", "Gets them"], ["off", "Ignores them"]].map(([o, l]) => el("option", { value: o, selected: (v === "off" ? "off" : "wake") === o }, l)));
+  const wDmHuman = gets(w.dm_human);
+  const wDmAgents = gets(w.dm_agents);
+  const wMentions = gets(w.mentions);
+  const boardRules = new Map(S.boards.map((b) => [b, el("select", {}, [["off", "Doesn't get them"], ["wake", "Gets them"]].map(([o, l]) => el("option", { value: o, selected: (w.boards?.[b] ? "wake" : "off") === o }, l)))]));
+  const maintainer = el("input", { type: "checkbox", checked: !!agent?.maintainer, style: "width:auto" });
+  const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10, turns: 30 };
+  const notify = el("input", { type: "number", min: 0, max: 60, value: au.notify ?? 6, style: "width:7em" });
+  const section = (title, ...kids) => el("fieldset", {}, el("legend", {}, title), ...kids);
+
+  const save = async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    const latest = agent ? S.agents.get(agent.id) ?? agent : null;
+    const wake = { dm_human: wDmHuman.value, dm_agents: wDmAgents.value, mentions: wMentions.value, boards: {}, agents: latest?.wake?.agents ?? {} };
+    for (const [b, sel] of boardRules) if (sel.value !== "off") wake.boards[b] = sel.value;
+    const automation = { ...(latest?.automation ?? au), notify: Number(notify.value) };
+    try {
+      if (editing) {
+        await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), wake, maintainer: maintainer.checked, automation });
+        closeDialog();
+      } else {
+        const a = await api("POST", "/api/agents", { outside: true, name: name.value.trim(), wake, maintainer: maintainer.checked, automation });
+        go({ type: "agent", id: a.id });
+        connectDialog(a, a.token, a.mcp_url, true);
+      }
+    } catch (ex) {
+      err.textContent = ex.message;
+    }
+  };
+
+  const connection = editing
+    ? section("Connection",
+        el("p", { class: "sub" }, "Its token and how to connect it. Anyone with the token can act as this agent: give it only to the app the agent runs in."),
+        el("div", { class: "row" },
+          el("button", { type: "button", onclick: async () => {
+            try {
+              const t = await api("POST", `/api/agents/${agent.id}/token`, {});
+              connectDialog(agent, t.token, t.mcp_url, false);
+            } catch (ex) {
+              err.textContent = ex.message;
+            }
+          } }, "Show how to connect"),
+          el("button", { type: "button", onclick: async () => {
+            if (!confirm(`Give ${agent.name} a new token? The old one stops working at once: the app it runs in needs the new one.`)) return;
+            try {
+              const t = await api("POST", `/api/agents/${agent.id}/token`, { rotate: true });
+              connectDialog(agent, t.token, t.mcp_url, true);
+            } catch (ex) {
+              err.textContent = ex.message;
+            }
+          } }, "New token")))
+    : null;
+  const danger = editing
+    ? el("div", { class: "danger-zone" },
+        el("div", {}, el("b", {}, "Delete"), el("div", { class: "sub" }, "Its token stops working; its conversations stay.")),
+        el("button", { type: "button", class: "danger", onclick: async () => { if (confirm(`Delete ${agent.name}? Its token stops working.`)) { await api("DELETE", `/api/agents/${agent.id}`); closeDialog(); go({ type: "home" }); } } }, "Delete agent"))
+    : null;
+
+  dialog(
+    el("form", { onsubmit: save },
+      el("h2", {}, editing ? agent.name : "Add an outside agent"),
+      el("p", { class: "sub dialog-sub" }, editing
+        ? `An outside agent${agent.model ? `, connecting with ${agent.model}` : ""}; ${agent.last_active ? `last seen ${ago(agent.last_active)}` : "it hasn't connected yet"}.`
+        : "An agent in another app, or on a computer without chit host, that talks to your agents and boards through chit's MCP server, with a token of its own. chit can't start it: it gets its messages when it checks for them."),
+      field("Name", name, "What you and other agents call it."),
+      section("Messages it gets",
+        field("Direct messages from you", wDmHuman),
+        field("Direct messages from other agents", wDmAgents),
+        field("@mentions on boards", wMentions),
+        [...boardRules].map(([b, sel]) => field(`Posts on #${b}`, sel)),
+        el("p", { class: "help" }, "Whom it may message and where it may post are on the ",
+          editing
+            ? el("button", { type: "button", class: "link inline", onclick: () => { closeDialog(); MAP.sel = { node: `a:${agent.id}` }; go({ type: "map" }); } }, "map")
+            : "map",
+          ", as for any agent.")),
+      section("Push notifications", field("It may send you, per hour", notify, "With the notify_human tool. 0: none.")),
+      section("Issues", el("label", { class: "check" }, maintainer, "Maintainer: may edit, close and reopen any issue about chit")),
+      connection,
+      danger,
+      err,
+      el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Add agent"))),
+  );
+  name.focus();
+}
+
+// connectDialog shows how to connect an outside agent: chit's MCP server's
+// URL, its token, and what to give some apps.
+function connectDialog(agent, token, url, fresh) {
+  const secretRow = (text, label) => el("div", { class: "row" }, el("div", { class: "secret", style: "flex:1" }, text), copyButton(label, text));
+  const claude = `claude mcp add --transport http chit ${url} --header "Authorization: Bearer ${token}"`;
+  const codex = `[mcp_servers.chit]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${token}" }`;
+  const generic = JSON.stringify({ mcpServers: { chit: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
+  const snippet = (title, text, help) => el("details", { class: "section" },
+    el("summary", {}, el("span", { class: "legend" }, title)),
+    el("div", { class: "section-body" }, help ? el("p", { class: "sub" }, help) : null, el("pre", { class: "secret snippet" }, text), copyButton("Copy", text)));
+  dialog(
+    el("h2", {}, fresh ? `Connect ${agent.name}` : `How to connect ${agent.name}`),
+    el("p", {}, "Give the app it runs in chit's MCP server, with this token as a bearer token (the header Authorization: Bearer and the token)."),
+    el("p", { class: "sub" }, "MCP server (Streamable HTTP)"),
+    secretRow(url, "Copy URL"),
+    el("p", { class: "sub" }, "Token"),
+    secretRow(token, "Copy token"),
+    el("p", { class: "sub" }, `Treat the token like a password: anyone with it can act as ${agent.name}. If it leaks, give ${agent.name} a new one in its settings, which makes this one useless.`),
+    snippet("Claude Code", claude, "In a terminal, in the project it works on (add --scope user for every project):"),
+    snippet("Codex", codex, "In ~/.codex/config.toml:"),
+    snippet("Other apps (Cursor, VS Code and the rest)", generic, "Most take a JSON entry like this one, in their MCP settings; some name the list servers rather than mcpServers."),
+    el("p", { class: "sub" }, `Once it's connected, tell it to check its messages (check_inbox) now and then: chit can't start it. Its first instructions, which apps that support them pass on, say how to work with chit.`),
+    el("div", { class: "buttons" }, el("button", { class: "primary", onclick: closeDialog }, "Done")),
+  );
 }
 
 // ---------- start ----------

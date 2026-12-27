@@ -39,7 +39,8 @@ export default {
     // The hostname for webhooks serves their URLs, and nothing else.
     // It serves agents' pages by signed links too (another site than the web
     // app's, for HTML pages to run sandboxed with what they load).
-    const own = (p: string) => p.startsWith("/hook/") || p.startsWith("/page/") || p.startsWith("/get/");
+    // And the MCP server, for outside agents (see mcp.ts).
+    const own = (p: string) => p.startsWith("/hook/") || p.startsWith("/page/") || p.startsWith("/get/") || p === "/mcp";
     if (env.HOOKS_HOST) {
       if (url.hostname === env.HOOKS_HOST) return own(url.pathname) ? hub() : new Response("Not found", { status: 404 });
       if (own(url.pathname)) return new Response("Not found", { status: 404 });
