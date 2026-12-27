@@ -161,7 +161,10 @@ its permission requests with a tap.
   finishes; Codex doesn't, so when a command or subagent finishes after
   Codex's turn has ended, chit tells Codex what finished (the command's exit
   code and the end of its output, or what the subagent said), which starts a
-  turn, and the conversation notes that it did.
+  turn, and the conversation notes that it did. Work from an earlier turn
+  that finishes while Codex is in a later one is told in that turn instead:
+  Codex may have read how it ended already (with write_stdin, which chit
+  can't see), and a turn of its own after would be for nothing.
 - **Themes.** Theme, at the foot of the sidebar (or in search), picks one for
   this device: System (light or dark, as the device is), Light, Dark, Paper,
   Midnight or Forest.

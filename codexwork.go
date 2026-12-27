@@ -37,8 +37,12 @@ type codexSub struct {
 // start together.
 const backgroundAfter = 2 * time.Second
 
-// Work that finishes within this time of other work wakes Codex once.
-var wakeDelay = 1500 * time.Millisecond
+// Work that finishes within this time of other work wakes Codex once. Work
+// that finishes while Codex is at work is told it sooner, in its turn.
+var (
+	wakeDelay  = 1500 * time.Millisecond
+	steerDelay = 200 * time.Millisecond
+)
 
 // sendLive reports the todo list and the tasks.
 func (p *codexProcess) sendLive() {
@@ -104,24 +108,47 @@ func (p *codexProcess) endTask(id, status, summary, turn, wake, note string) boo
 		p.wakeNotes = append(p.wakeNotes, note)
 		if !p.waking {
 			p.waking = true
-			time.AfterFunc(wakeDelay, p.wake)
+			d := wakeDelay
+			if p.turn != "" {
+				d = steerDelay
+			}
+			time.AfterFunc(d, p.wake)
 		}
 	}
 	return true
 }
 
-// wake tells Codex what finished, starting a turn (or joining the next one,
-// if a turn is under way).
+// wake tells Codex what finished. Between turns, that starts a turn. In a
+// turn (work from an earlier one, finishing as Codex works), it joins that
+// turn: Codex may well have read how it ended already (write_stdin gives
+// that, and chit can't see it), and telling it after would start a turn for
+// nothing (issue #20).
 func (p *codexProcess) wake() {
 	p.mu.Lock()
+	if p.turn == "" && p.starting {
+		// A turn is starting: told in it once it has.
+		time.AfterFunc(steerDelay, p.wake)
+		p.mu.Unlock()
+		return
+	}
 	wakes, notes := p.wakes, p.wakeNotes
 	p.wakes, p.wakeNotes, p.waking = nil, nil, false
+	inTurn := p.turn != ""
 	p.mu.Unlock()
 	if len(wakes) == 0 {
 		return
 	}
+	list := strings.Join(wakes, "\n\n")
+	if inTurn {
+		err := p.Steer("[chit] Background work you started in an earlier turn has finished, as you work (if you've read how it ended already, with write_stdin, there's nothing new here).\n\n"+list, "", nil)
+		if err == nil {
+			p.ev.Notice("wake", "Told Codex, in its turn, that background work finished: "+strings.Join(notes, " · "), 0)
+			return
+		}
+		// The turn just ended: told as one starts.
+	}
 	p.ev.Notice("wake", "Told Codex that background work finished: "+strings.Join(notes, " · "), 0)
-	p.Send("[chit] Background work you started has finished.\n\n"+strings.Join(wakes, "\n\n"), nil)
+	p.Send("[chit] Background work you started has finished.\n\n"+list, nil)
 }
 
 // ---------- commands ----------

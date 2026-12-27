@@ -53,6 +53,7 @@ func fakeCodex() {
 		}
 	}
 	thread, turns, slow := "", 0, ""
+	lateTurn := "" // the turn late1 started in, while it runs
 	for {
 		m, ok := read()
 		if !ok {
@@ -112,7 +113,11 @@ func fakeCodex() {
 			slow = ""
 		case "thread/backgroundTerminals/list":
 			// bg1's terminal still runs; gone1's has gone without a word.
-			respond(m.ID, map[string]any{"data": []any{map[string]any{"itemId": "bg1", "processId": "p1", "command": "npm run dev", "cwd": "/w"}}, "nextCursor": nil})
+			live := []any{map[string]any{"itemId": "bg1", "processId": "p1", "command": "npm run dev", "cwd": "/w"}}
+			if lateTurn != "" {
+				live = append(live, map[string]any{"itemId": "late1", "processId": "p3", "command": "lake build", "cwd": "/w"})
+			}
+			respond(m.ID, map[string]any{"data": live, "nextCursor": nil})
 			// Then bg1 finishes, after its turn.
 			notify("item/completed", map[string]any{"threadId": thread, "turnId": "turn-1", "item": map[string]any{
 				"type": "commandExecution", "id": "bg1", "status": "completed", "command": "/bin/bash -lc 'npm run dev'",
@@ -133,6 +138,14 @@ func fakeCodex() {
 				text += fmt.Sprintf(" [images=%d]", n)
 			}
 			notify("item/started", map[string]any{"item": map[string]any{"type": "commandExecution", "id": "c1", "command": "/bin/bash -lc 'echo hi'"}})
+			if strings.Contains(text, "COLLECT") && lateTurn != "" {
+				// The command from an earlier turn ends in this one (Codex
+				// reads it with write_stdin, which chit doesn't see).
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": lateTurn, "item": map[string]any{
+					"type": "commandExecution", "id": "late1", "status": "failed", "command": "/bin/bash -lc 'lake build'",
+					"processId": "p3", "exitCode": 1, "aggregatedOutput": "error: unsolved goals\n"}})
+				lateTurn = ""
+			}
 			if strings.Contains(text, "SLOW") {
 				slow = turn
 				continue
@@ -156,6 +169,15 @@ func fakeCodex() {
 					map[string]any{"step": "Read the code", "status": "completed"},
 					map[string]any{"step": "Fix it", "status": "inProgress"},
 					map[string]any{"step": "Test", "status": "pending"}}})
+			case strings.Contains(text, "LATESTART"):
+				// A check left running as the turn ends.
+				notify("item/started", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{
+					"type": "commandExecution", "id": "late1", "status": "inProgress", "command": "/bin/bash -lc 'lake build'", "processId": "p3",
+					"startedAtMs": time.Now().Add(-5 * time.Second).UnixMilli()}})
+				lateTurn = turn
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]any{"type": "agentMessage", "text": "checking"}})
+				notify("turn/completed", map[string]any{"threadId": thread, "turn": map[string]any{"id": turn, "status": "completed"}})
+				continue
 			case strings.Contains(text, "BACKGROUND"):
 				// One command runs on while Codex goes on; another is still
 				// running as the turn ends.
@@ -626,6 +648,66 @@ func (e *events) until(t *testing.T, prefix string) []string {
 			}
 		case <-deadline:
 			t.Fatalf("no event starting with %q after %q", prefix, got)
+		}
+	}
+}
+
+// A command from an earlier turn that ends as Codex works (it may have read
+// how it ended with write_stdin) is told in that turn, not in a turn of its
+// own after (issue #20).
+func TestCodexWakeInTurn(t *testing.T) {
+	useFakeCodex(t)
+	defer func(w, s time.Duration) { wakeDelay, steerDelay = w, s }(wakeDelay, steerDelay)
+	wakeDelay, steerDelay = 50*time.Millisecond, 20*time.Millisecond
+	ev := newEvents()
+	p, err := codexRuntime{}.Start(AgentSpec{ID: "a1", Dir: t.TempDir()}, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	ev.waitFor(t, "status idle")
+	p.Send("LATESTART the checks", nil)
+	ev.waitFor(t, "status background")
+	// The next turn: the check ends as Codex works.
+	p.Send("SLOW COLLECT the results", nil)
+	// The note joins the turn, and the human sees that it did (in either
+	// order).
+	var notice, got string
+	idle := false
+	for timeout := time.After(5 * time.Second); notice == "" || got == ""; {
+		select {
+		case e := <-ev.ch:
+			switch {
+			case strings.HasPrefix(e, "notice"):
+				notice = e
+			case strings.HasPrefix(e, "output text steered:"):
+				got = e
+			case strings.HasPrefix(e, "status idle"):
+				idle = true
+			}
+		case <-timeout:
+			t.Fatalf("notice %q, steered %q", notice, got)
+		}
+	}
+	if notice != "notice wake Told Codex, in its turn, that background work finished: command lake build (exit 1) until=0" {
+		t.Errorf("notice = %q", notice)
+	}
+	if !strings.HasPrefix(got, "output text steered: [chit] Background work you started in an earlier turn has finished, as you work (if you've read how it ended already, with write_stdin, there's nothing new here).\n\nBackground command finished (exit 1): lake build\n\nOutput tail:\nerror: unsolved goals") {
+		t.Errorf("steered = %q", got)
+	}
+	if !idle {
+		ev.waitFor(t, "status idle")
+	}
+	// And no turn of its own after.
+	quiet := time.After(300 * time.Millisecond)
+	for done := false; !done; {
+		select {
+		case e := <-ev.ch:
+			if strings.Contains(e, "Background work") || strings.HasPrefix(e, "status working") {
+				t.Errorf("after the turn: %q", e)
+			}
+		case <-quiet:
+			done = true
 		}
 	}
 }
