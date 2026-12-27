@@ -365,10 +365,13 @@ func TestMCPRetries(t *testing.T) {
 }
 
 func TestMCP(t *testing.T) {
+	var mu sync.Mutex
 	var got []string
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
 		got = append(got, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("Authorization")+" "+string(b))
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/api/agent/send":
 			if strings.Contains(string(b), "nobody") {
@@ -405,14 +408,19 @@ func TestMCP(t *testing.T) {
 	if err := serveMCP(strings.NewReader(in), &out, c); err != nil {
 		t.Fatal(err)
 	}
-	var replies []map[string]any
+	// Calls are answered as each is done, in any order: put them in order.
+	replies := make([]map[string]any, 8)
+	n := 0
 	for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
 		var m map[string]any
 		json.Unmarshal([]byte(l), &m)
-		replies = append(replies, m)
+		if id, ok := m["id"].(float64); ok && id >= 1 && id <= 8 {
+			replies[int(id)-1] = m
+			n++
+		}
 	}
-	if len(replies) != 8 {
-		t.Fatalf("got %d replies, want 8 (none for the notification):\n%s", len(replies), out.String())
+	if n != 8 || slices.ContainsFunc(replies, func(m map[string]any) bool { return m == nil }) {
+		t.Fatalf("got %d replies, want 8 (none for the notification):\n%s", n, out.String())
 	}
 	if v := replies[0]["result"].(map[string]any)["protocolVersion"]; v != "2025-06-18" {
 		t.Errorf("protocol version = %v", v)
@@ -443,11 +451,11 @@ func TestMCP(t *testing.T) {
 	if s, _ := text(7); s != "Your account's usage limits: 5-hour 18% used." {
 		t.Errorf("check_usage = %q", s)
 	}
-	if want := `POST /api/agent/send Bearer chit_agent_t {"text":"hi","to":"builder"}`; got[0] != want {
-		t.Errorf("hub saw %q, want %q", got[0], want)
+	if want := `POST /api/agent/send Bearer chit_agent_t {"text":"hi","to":"builder"}`; !slices.Contains(got, want) {
+		t.Errorf("hub saw %q, want %q", got, want)
 	}
-	if !strings.HasPrefix(got[2], "GET /api/agent/read?conversation=%23builds ") {
-		t.Errorf("hub saw %q", got[2])
+	if !slices.ContainsFunc(got, func(g string) bool { return strings.HasPrefix(g, "GET /api/agent/read?conversation=%23builds ") }) {
+		t.Errorf("hub saw %q", got)
 	}
 }
 

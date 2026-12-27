@@ -283,6 +283,14 @@ func (h *host) hubURL(path string) string {
 	return u
 }
 
+// hostPing is how often the host pings the hub, and hostSilence how long it
+// waits to hear from it (an answer to a ping, if nothing else) before it
+// takes the connection for dead.
+var (
+	hostPing    = 25 * time.Second
+	hostSilence = 70 * time.Second
+)
+
 // errRejected means the hub refused this machine's token: it was rotated, or
 // the machine was removed.
 var errRejected = errors.New("the hub rejected this machine's token")
@@ -309,9 +317,32 @@ func (h *host) connect(ctx context.Context) error {
 	}
 	log.Printf("connected to %s (chit %s)", cfg.Hub, versionString())
 	go h.probeLimits()
+	// The hub answers every ping: a connection it has said nothing on for
+	// hostSilence is dead, though nothing says so (a network that dropped it
+	// without a word), and is replaced rather than waited on.
+	var heard atomic.Int64
+	heard.Store(time.Now().UnixNano())
+	silent := make(chan error, 1)
+	go func() {
+		t := time.NewTicker(hostSilence / 7)
+		defer t.Stop()
+		for {
+			select {
+			case <-cctx.Done():
+				return
+			case <-t.C:
+				if d := time.Since(time.Unix(0, heard.Load())); d > hostSilence {
+					silent <- fmt.Errorf("no word from the hub for %v", d.Round(time.Second))
+					cancel()
+					c.CloseNow()
+					return
+				}
+			}
+		}
+	}()
 	werr := make(chan error, 1)
 	go func() {
-		ping := time.NewTicker(25 * time.Second)
+		ping := time.NewTicker(hostPing)
 		defer ping.Stop()
 		for {
 			var b []byte
@@ -333,12 +364,15 @@ func (h *host) connect(ctx context.Context) error {
 		_, b, err := c.Read(cctx)
 		if err != nil {
 			select {
+			case e := <-silent:
+				return e
 			case e := <-werr:
 				return e
 			default:
 				return err
 			}
 		}
+		heard.Store(time.Now().UnixNano())
 		if string(b) == "pong" {
 			continue
 		}

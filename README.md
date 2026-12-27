@@ -34,7 +34,11 @@ its permission requests with a tap.
   aren't; if that fails too, the agent's conversation says so. Codex gives
   them a minute to start. A tool call whose connection to the hub drops is
   tried again, up to three times, with the same key, so the hub does it once
-  even if the first try reached it.
+  even if the first try reached it. A connection that goes quiet is pinged,
+  so one the network dropped without a word is replaced within seconds
+  rather than left to time out each call on it; tool calls don't wait on
+  each other; and the host, likewise, reconnects when the hub hasn't
+  answered its pings for 70 seconds.
 
 [docs/design.md](docs/design.md) explains the design and the research behind it.
 

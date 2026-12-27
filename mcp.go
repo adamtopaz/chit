@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -178,10 +179,15 @@ type agentClient struct {
 }
 
 // callTries is how many times a call is tried when the hub can't be reached,
-// and callWait the wait before the first retry (doubling after).
+// callWait the wait before the first retry (doubling after), callTry how
+// long one try may take (the hub may ask the agent's machine for something),
+// and callBudget how long all may take: less than the minute Codex gives a
+// tool call.
 var (
-	callTries = 3
-	callWait  = time.Second
+	callTries  = 3
+	callWait   = time.Second
+	callTry    = 30 * time.Second
+	callBudget = 50 * time.Second
 )
 
 // call calls the hub. A connection can drop with the call under way (an idle
@@ -202,14 +208,20 @@ func (c *agentClient) call(method, path string, in, out any) error {
 	}
 	var resp *http.Response
 	var err error
-	start := time.Now()
+	deadline := time.Now().Add(callBudget)
 	wait := callWait
 	for try := 1; ; try++ {
 		var body io.Reader
 		if in != nil {
 			body = bytes.NewReader(b)
 		}
-		req, rerr := http.NewRequest(method, strings.TrimRight(c.hub, "/")+"/api/agent/"+path, body)
+		end := time.Now().Add(callTry)
+		if end.After(deadline) {
+			end = deadline
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), end)
+		defer cancel() // after the answer is read
+		req, rerr := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.hub, "/")+"/api/agent/"+path, body)
 		if rerr != nil {
 			return rerr
 		}
@@ -223,11 +235,15 @@ func (c *agentClient) call(method, path string, in, out any) error {
 		if err == nil {
 			break
 		}
-		if try >= callTries || time.Since(start) > 45*time.Second {
-			if key != "" {
-				return fmt.Errorf("can't reach the chit hub, after %d tries: %w. It may not have been done: check (read_messages shows what you sent) before trying again", try, err)
+		if try >= callTries || time.Until(deadline) < wait+2*time.Second {
+			tries := ""
+			if try > 1 {
+				tries = fmt.Sprintf(", after %d tries", try)
 			}
-			return fmt.Errorf("can't reach the chit hub, after %d tries: %w", try, err)
+			if key != "" {
+				return fmt.Errorf("can't reach the chit hub%s: %w. It may not have been done: check (read_messages shows what you sent) before trying again", tries, err)
+			}
+			return fmt.Errorf("can't reach the chit hub%s: %w", tries, err)
 		}
 		log.Printf("chit mcp: %s %s: %v; trying again", method, path, err)
 		time.Sleep(wait)
@@ -637,6 +653,8 @@ func serveMCP(in io.Reader, out io.Writer, c *agentClient) error {
 		wmu.Unlock()
 	}
 	br := bufio.NewReader(in)
+	var calls sync.WaitGroup
+	defer calls.Wait()
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
@@ -648,12 +666,18 @@ func serveMCP(in io.Reader, out io.Writer, c *agentClient) error {
 			if json.Unmarshal(line, &req) != nil {
 				write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": rpcError{-32700, "parse error"}})
 			} else if len(req.ID) > 0 { // requests have IDs; notifications don't need answers
-				result, rerr := mcpHandle(c, req.Method, req.Params)
-				if rerr != nil {
-					write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rerr})
-				} else {
-					write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-				}
+				// Each in its own time: one waiting on the hub doesn't hold up
+				// the rest.
+				calls.Add(1)
+				go func() {
+					defer calls.Done()
+					result, rerr := mcpHandle(c, req.Method, req.Params)
+					if rerr != nil {
+						write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rerr})
+					} else {
+						write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+					}
+				}()
 			}
 		}
 		if err == io.EOF {
@@ -701,12 +725,21 @@ func mcpHandle(c *agentClient, method string, params json.RawMessage) (any, *rpc
 	return nil, &rpcError{-32601, "method not found: " + method}
 }
 
-// hubTransport keeps an idle connection to the hub for half a minute only:
-// an agent can be quiet for hours, and a connection idle that long may have
-// been dropped along the way without a word.
-func hubTransport() http.RoundTripper {
+// hubPing is how long a connection to the hub may be silent before it's
+// pinged, and how long the answer may take before the connection is taken
+// for dead.
+var hubPing = 5 * time.Second
+
+// hubTransport is how chit mcp reaches the hub. A connection idle for half a
+// minute is closed: an agent can be quiet for hours, and one idle that long
+// may have been dropped along the way. And one that's quiet is pinged (it's
+// HTTP/2, so every call goes over it): unanswered, it's dropped, and the call
+// on it tried again on a new one, rather than every call waiting on a dead
+// connection till it times out (issue #19).
+func hubTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.IdleConnTimeout = 30 * time.Second
+	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: hubPing, PingTimeout: hubPing, WriteByteTimeout: 2 * hubPing}
 	return t
 }
 
@@ -716,7 +749,7 @@ func cmdMCP() error {
 		token:        os.Getenv("CHIT_AGENT_TOKEN"),
 		accessID:     os.Getenv("CHIT_ACCESS_CLIENT_ID"),
 		accessSecret: os.Getenv("CHIT_ACCESS_CLIENT_SECRET"),
-		http:         &http.Client{Timeout: 30 * time.Second, Transport: hubTransport()},
+		http:         &http.Client{Transport: hubTransport()},
 	}
 	if c.hub == "" || c.token == "" {
 		return errors.New("chit mcp runs inside an agent that chit host started; CHIT_HUB and CHIT_AGENT_TOKEN aren't set")
