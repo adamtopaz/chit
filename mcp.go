@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -174,22 +177,61 @@ type agentClient struct {
 	http                               *http.Client
 }
 
+// callTries is how many times a call is tried when the hub can't be reached,
+// and callWait the wait before the first retry (doubling after).
+var (
+	callTries = 3
+	callWait  = time.Second
+)
+
+// call calls the hub. A connection can drop with the call under way (an idle
+// one the network closed, say): it's tried again, with the same
+// Idempotency-Key, so the hub, if the first try did reach it, answers as it
+// did then rather than doing it twice (and Go's HTTP client itself retries
+// such a request on a connection found dead).
 func (c *agentClient) call(method, path string, in, out any) error {
-	var body io.Reader
+	var b []byte
 	if in != nil {
-		b, _ := json.Marshal(in)
-		body = bytes.NewReader(b)
+		b, _ = json.Marshal(in)
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(c.hub, "/")+"/api/agent/"+path, body)
-	if err != nil {
-		return err
+	key := ""
+	if method == http.MethodPost {
+		k := make([]byte, 16)
+		rand.Read(k)
+		key = hex.EncodeToString(k)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Content-Type", "application/json")
-	accessHeaders(req.Header, c.accessID, c.accessSecret)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("can't reach the chit hub: %w", err)
+	var resp *http.Response
+	var err error
+	start := time.Now()
+	wait := callWait
+	for try := 1; ; try++ {
+		var body io.Reader
+		if in != nil {
+			body = bytes.NewReader(b)
+		}
+		req, rerr := http.NewRequest(method, strings.TrimRight(c.hub, "/")+"/api/agent/"+path, body)
+		if rerr != nil {
+			return rerr
+		}
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		accessHeaders(req.Header, c.accessID, c.accessSecret)
+		resp, err = c.http.Do(req)
+		if err == nil {
+			break
+		}
+		if try >= callTries || time.Since(start) > 45*time.Second {
+			if key != "" {
+				return fmt.Errorf("can't reach the chit hub, after %d tries: %w. It may not have been done: check (read_messages shows what you sent) before trying again", try, err)
+			}
+			return fmt.Errorf("can't reach the chit hub, after %d tries: %w", try, err)
+		}
+		log.Printf("chit mcp: %s %s: %v; trying again", method, path, err)
+		time.Sleep(wait)
+		wait *= 2
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
@@ -659,13 +701,22 @@ func mcpHandle(c *agentClient, method string, params json.RawMessage) (any, *rpc
 	return nil, &rpcError{-32601, "method not found: " + method}
 }
 
+// hubTransport keeps an idle connection to the hub for half a minute only:
+// an agent can be quiet for hours, and a connection idle that long may have
+// been dropped along the way without a word.
+func hubTransport() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.IdleConnTimeout = 30 * time.Second
+	return t
+}
+
 func cmdMCP() error {
 	c := &agentClient{
 		hub:          os.Getenv("CHIT_HUB"),
 		token:        os.Getenv("CHIT_AGENT_TOKEN"),
 		accessID:     os.Getenv("CHIT_ACCESS_CLIENT_ID"),
 		accessSecret: os.Getenv("CHIT_ACCESS_CLIENT_SECRET"),
-		http:         &http.Client{Timeout: 30 * time.Second},
+		http:         &http.Client{Timeout: 30 * time.Second, Transport: hubTransport()},
 	}
 	if c.hub == "" || c.token == "" {
 		return errors.New("chit mcp runs inside an agent that chit host started; CHIT_HUB and CHIT_AGENT_TOKEN aren't set")

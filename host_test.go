@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -278,6 +279,89 @@ func TestMCPIssues(t *testing.T) {
 	if !strings.HasPrefix(seen[0], "GET /api/agent/issues?q=approvals&state=open ") {
 		t.Errorf("search request = %q", seen[0])
 	}
+}
+
+// TestMCPRetries: a call whose connection is reset (issue #18) is tried
+// again with the same Idempotency-Key, so the hub can do it once.
+func TestMCPRetries(t *testing.T) {
+	defer func(n int, w time.Duration) { callTries, callWait = n, w }(callTries, callWait)
+	callWait = 10 * time.Millisecond
+	var mu sync.Mutex
+	var keys []string
+	resets := 0 // how many more POSTs to reset
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		mu.Lock()
+		keys = append(keys, r.Method+" "+r.Header.Get("Idempotency-Key"))
+		reset := r.Method == "POST" && resets > 0
+		if reset {
+			resets--
+		}
+		mu.Unlock()
+		if reset {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.(*net.TCPConn).SetLinger(0) // a reset, not a close
+			conn.Close()
+			return
+		}
+		switch r.URL.Path {
+		case "/api/agent/whoami":
+			w.Write([]byte(`{"name":"me"}`))
+		default:
+			w.Write([]byte(`{"id":12}`))
+		}
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "t", http: hub.Client()}
+	sent := func() ([]string, error) {
+		mu.Lock()
+		keys = nil
+		mu.Unlock()
+		_, err := c.tool("send_message", json.RawMessage(`{"to":"builder","text":"hi"}`))
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(keys), err
+	}
+	sameKey := func(ks []string) bool {
+		for _, k := range ks {
+			if k != ks[0] || k == "POST " {
+				return false
+			}
+		}
+		return true
+	}
+	// A connection used before, then reset; and a fresh one reset.
+	for _, warm := range []bool{true, false} {
+		if warm {
+			c.call("GET", "whoami", nil, nil)
+		} else {
+			hub.CloseClientConnections()
+		}
+		mu.Lock()
+		resets = 1
+		mu.Unlock()
+		ks, err := sent()
+		if err != nil || len(ks) != 2 || !sameKey(ks) {
+			t.Errorf("warm %v: err %v, hub saw %q", warm, err, ks)
+		}
+	}
+	// The hub can't be reached at all: the agent is told it may not be done.
+	mu.Lock()
+	resets = 100
+	mu.Unlock()
+	ks, err := sent()
+	if err == nil || !strings.Contains(err.Error(), "after 3 tries") || !strings.Contains(err.Error(), "may not have been done") || len(ks) < 3 || !sameKey(ks) {
+		t.Errorf("unreachable: err %v, hub saw %q", err, ks)
+	}
+	mu.Lock()
+	resets = 0
+	keys = nil
+	mu.Unlock()
+	c.call("GET", "whoami", nil, nil)
+	if mu.Lock(); len(keys) != 1 || keys[0] != "GET " {
+		t.Errorf("a GET has no key: %q", keys)
+	}
+	mu.Unlock()
 }
 
 func TestMCP(t *testing.T) {

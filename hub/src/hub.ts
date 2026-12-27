@@ -651,6 +651,10 @@ export class Hub extends DurableObject<Env> {
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number; machine: string }>();
   // When each machine was last asked to look up its limits for check_usage.
   private limitsAsked = new Map<string, number>();
+  // An agent's calls by their Idempotency-Key, for a few minutes: the call
+  // under way or its answer, given again to a retry (its connection dropped
+  // before the answer came) rather than doing it twice.
+  private calls = new Map<string, { at: number; answer: Promise<{ status: number; headers: [string, string][]; body: string }> }>();
   private savingPayloads = new Set<string>(); // agents whose webhook payloads are being saved
   // Cloudflare Access's signing keys, by key ID, cached for an hour.
   private accessKeys: { keys: Map<string, CryptoKey>; fetched: number } | null = null;
@@ -1896,6 +1900,8 @@ export class Hub extends DurableObject<Env> {
     }
     if (path.startsWith("/api/agent/")) {
       if (role.kind !== "agent") throw new HttpError(403, "this needs an agent token");
+      const key = method === "POST" ? req.headers.get("Idempotency-Key") : null;
+      if (key) return this.once(`${role.agent}:${path}:${key.slice(0, 100)}`, () => this.agentApi(req, role.agent, path.slice("/api/agent/".length), url));
       return this.agentApi(req, role.agent, path.slice("/api/agent/".length), url);
     }
     if (role.kind !== "human") throw new HttpError(403, "this needs the human's token");
@@ -3684,6 +3690,26 @@ export class Hub extends DurableObject<Env> {
   }
 
   // ---------- the agents' API (used by chit mcp) ----------
+
+  // once runs an agent's call once for its key: a retry, while it's under way
+  // or for five minutes after, gets the same answer. One that failed (threw)
+  // isn't kept, so a retry runs it again.
+  private async once(key: string, run: () => Promise<Response>): Promise<Response> {
+    const now = Date.now();
+    for (const [k, c] of this.calls) {
+      if (now - c.at < 5 * 60e3 && this.calls.size <= 5000) break;
+      this.calls.delete(k);
+    }
+    let c = this.calls.get(key);
+    if (!c) {
+      const answer = run().then(async (r) => ({ status: r.status, headers: [...r.headers], body: await r.text() }));
+      c = { at: now, answer };
+      this.calls.set(key, c);
+      answer.catch(() => this.calls.get(key) === c && this.calls.delete(key));
+    }
+    const a = await c.answer;
+    return new Response(a.body, { status: a.status, headers: a.headers });
+  }
 
   private async agentApi(req: Request, agentId: string, op: string, url: URL): Promise<Response> {
     const me = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, agentId)!;

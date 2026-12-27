@@ -32,7 +32,9 @@ its permission requests with a tap.
   seconds), and the session then goes without chit's tools. So as each turn
   starts the host makes sure they're connected, and reconnects them if they
   aren't; if that fails too, the agent's conversation says so. Codex gives
-  them a minute to start.
+  them a minute to start. A tool call whose connection to the hub drops is
+  tried again, up to three times, with the same key, so the hub does it once
+  even if the first try reached it.
 
 [docs/design.md](docs/design.md) explains the design and the research behind it.
 
