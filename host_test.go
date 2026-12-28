@@ -889,3 +889,59 @@ func TestCheckRuntimes(t *testing.T) {
 		t.Errorf("after removing it: %v", m["runtimes"])
 	}
 }
+
+// list_agents gives the hub's words, with statuses (and one agent, named);
+// set_status sets and clears the agent's status.
+func TestMCPStatus(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/agent/agents":
+			if r.URL.Query().Get("format") != "text" {
+				w.WriteHeader(400)
+				return
+			}
+			if n := r.URL.Query().Get("name"); n != "" {
+				w.Write([]byte(`{"text":"` + n + `: claude on jet, in /w (idle)\nIts status, set just now:\nreviewer for the parser"}`))
+				return
+			}
+			w.Write([]byte(`{"text":"builder: claude on jet, in /w (idle)\n  status: reviewer for the parser"}`))
+		case "/api/agent/status":
+			var in struct{ Text string }
+			json.Unmarshal(b, &in)
+			fmt.Fprintf(w, `{"ok":true,"length":%d}`, len(in.Text))
+		}
+	}))
+	defer hub.Close()
+	c := &agentClient{hub: hub.URL, token: "chit_agent_t", http: hub.Client()}
+	call := func(name, args string) string {
+		t.Helper()
+		s, err := c.tool(name, json.RawMessage(args))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return s
+	}
+	if s := call("list_agents", `{}`); s != "builder: claude on jet, in /w (idle)\n  status: reviewer for the parser" {
+		t.Errorf("list_agents = %q", s)
+	}
+	if s := call("list_agents", `{"name":"builder"}`); !strings.HasSuffix(s, "Its status, set just now:\nreviewer for the parser") {
+		t.Errorf("list_agents builder = %q", s)
+	}
+	if s := call("set_status", `{"text":"hello"}`); s != "Your status is set (5 characters)." {
+		t.Errorf("set_status = %q", s)
+	}
+	if s := call("set_status", `{"text":""}`); s != "Your status is cleared." {
+		t.Errorf("set_status clear = %q", s)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(got, "GET /api/agent/agents?format=text&name=builder ") || !slices.Contains(got, `POST /api/agent/status {"text":"hello"}`) {
+		t.Errorf("hub saw %q", got)
+	}
+}

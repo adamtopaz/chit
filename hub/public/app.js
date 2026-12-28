@@ -1688,7 +1688,7 @@ function renderSidebar() {
       const st = agentStatus(a);
       kids.push(
         item("agent", v.type === "agent" && v.id === a.id, () => go({ type: "agent", id: a.id }),
-          el("span", { class: `dot ${st}` }), el("span", { class: "name" }, a.name),
+          el("span", { class: `dot ${st}` }), el("span", { class: "name", title: a.note ? noteFirst(a.note) : "" }, a.name),
           badge(`agent:${a.id}`) || el("span", { class: "sub" }, st === "idle" ? "" : st)),
       );
     }
@@ -1701,7 +1701,7 @@ function renderSidebar() {
   for (const a of outside) {
     kids.push(
       item("agent", v.type === "agent" && v.id === a.id, () => go({ type: "agent", id: a.id }),
-        el("span", { class: "dot outside" }), el("span", { class: "name" }, a.name),
+        el("span", { class: "dot outside" }), el("span", { class: "name", title: a.note ? noteFirst(a.note) : "" }, a.name),
         badge(`agent:${a.id}`) || el("span", { class: "sub", title: "Messages it hasn't checked for yet" }, a.waiting ? `${a.waiting} waiting` : "")),
     );
   }
@@ -1811,6 +1811,7 @@ function agentRow(a, withMachine = true) {
   return el("div", { class: "row-item", onclick: () => go({ type: "agent", id: a.id }) },
     el("span", { class: `dot ${st}` }),
     el("span", { class: "name" }, a.name),
+    a.note ? el("span", { class: "sub note", title: a.note }, noteFirst(a.note)) : null,
     withMachine ? el("span", { class: "sub machine" }, a.outside ? "outside chit" : m?.name ?? "") : null,
     el("span", { class: `pill ${st}` }, st),
     el("span", { class: "sub when" }, a.last_active ? ago(a.last_active) : ""));
@@ -1957,11 +1958,16 @@ function renderConversation(main) {
     header = topbar(el("b", {}, d ? d.parties.join(" ↔ ") : "Conversation"), "Between agents; you can read it here");
   }
 
+  const strip = v.type === "agent" ? noteStrip(S.agents.get(v.id)) : null;
+
   // Re-rendering the same conversation (when an agent's status changes, say)
   // keeps the composer, so its text, focus and the phone's keyboard survive.
   const old = main.querySelector(":scope > .topbar");
   if (main.dataset.conv === conv && old && document.getElementById("messages")) {
     old.replaceWith(header);
+    const oldStrip = main.querySelector(":scope > .note-strip");
+    if (strip) oldStrip ? oldStrip.replaceWith(strip) : header.after(strip);
+    else oldStrip?.remove();
     if (v.type === "agent") refreshControls(main, S.agents.get(v.id));
     renderMessages(true);
     return;
@@ -1970,8 +1976,49 @@ function renderConversation(main) {
   const composer = v.type === "dm" ? null : composerFor(conv);
   // The agent-to-agent view has no composer; replaceChildren would show a
   // null as the text "null", so leave it out.
-  main.replaceChildren(...[header, el("section", { class: "messages", id: "messages", onscroll: (e) => e.currentTarget.scrollTop < 600 && S.earlier.get(conv) && loadEarlier(conv) }), composer].filter(Boolean));
+  main.replaceChildren(...[header, strip, el("section", { class: "messages", id: "messages", onscroll: (e) => e.currentTarget.scrollTop < 600 && S.earlier.get(conv) && loadEarlier(conv) }), composer].filter(Boolean));
   renderMessages(false);
+}
+
+// An agent's status (set_status): what it says about itself, for the other
+// agents and you. noteFirst is its first line.
+const noteFirst = (note) => note.split("\n")[0];
+const noteOpen = new Map(); // agent ID -> whether its whole status shows
+
+// noteStrip shows an agent's status under its conversation's header: the
+// first line, and the rest when opened.
+function noteStrip(a) {
+  if (!a?.note) return null;
+  const rest = a.note.split("\n").slice(1).join("\n").trim();
+  const head = [
+    el("span", { class: "label" }, "Status"),
+    el("span", { class: "first" }, noteFirst(a.note)),
+    a.note_at ? el("span", { class: "when" }, ago(a.note_at)) : null,
+  ];
+  if (!rest) return el("div", { class: "note-strip", title: `What ${a.name} says about itself, for the other agents (set_status)` }, ...head);
+  const body = el("div", { class: "note-body md" });
+  body.innerHTML = markdown(rest);
+  const box = el("details", { class: "note-strip", open: noteOpen.get(a.id) ?? false }, el("summary", { title: `What ${a.name} says about itself, for the other agents (set_status)` }, ...head), body);
+  box.addEventListener("toggle", () => noteOpen.set(a.id, box.open));
+  return box;
+}
+
+// statusSection is an agent's status in its settings, for you to change or
+// clear; save() saves it if it changed.
+function statusSection(agent, section) {
+  const was = agent.note ?? "";
+  const box = el("textarea", { rows: 4, maxlength: 2000, placeholder: "None set" });
+  box.value = was;
+  const count = el("span", { class: "sub" });
+  const counted = () => (count.textContent = `${box.value.length} / 2000`);
+  box.addEventListener("input", counted);
+  counted();
+  return {
+    el: section("Status", box, el("p", { class: "help" }, `What ${agent.name} says about itself, with set_status: its role, what it's working on. The other agents see it in list_agents, and nobody is woken when it changes. You can change or clear it too. `, count)),
+    save: async () => {
+      if (box.value.trim() !== was.trim()) await api("PUT", `/api/agents/${agent.id}/status`, { text: box.value });
+    },
+  };
 }
 
 // rebuildComposer re-renders the conversation with a fresh composer, for
@@ -5064,6 +5111,7 @@ async function agentDialog({ machine, agent }) {
     try {
       if (editing) {
         await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), dir, settings, wake, maintainer: maintainer.checked, automation: automationOf() });
+        await status.save();
         closeDialog();
       } else {
         if (!dir) throw new Error("Choose a folder.");
@@ -5082,6 +5130,7 @@ async function agentDialog({ machine, agent }) {
     el("details", { class: "section" }, el("summary", {}, el("span", { class: "legend" }, title), summary ? el("span", { class: "sub" }, summary) : null), el("div", { class: "section-body" }, ...kids));
   const label = Object.fromEntries(RULES);
   const wakeSummary = `You: ${label[w.dm_human]?.toLowerCase()}; agents: ${label[w.dm_agents]?.toLowerCase()}; mentions: ${label[w.mentions]?.toLowerCase()}`;
+  const status = editing ? statusSection(agent, section) : { el: null, save: async () => {} };
   const wake = folded("What wakes it", wakeSummary,
     field("Direct messages from you", wDmHuman),
     field("Direct messages from other agents", wDmAgents),
@@ -5136,7 +5185,7 @@ async function agentDialog({ machine, agent }) {
       editing ? el("p", { class: "sub dialog-sub" }, `${runtimes.find((r) => r.name === agent.runtime)?.title ?? agent.runtime} on ${machine.name}`) : null,
       field("Name", name, "What you and other agents call it."),
       ...(editing
-        ? [section("Settings", settingsBox),
+        ? [status.el, section("Settings", settingsBox),
             folded("Folder", agent.dir, pathEl, browser),
             wake, automation, issues, danger]
         : [field("Runtime", runtime),
@@ -5171,6 +5220,7 @@ function outsideAgentDialog({ agent }) {
   const au = agent?.automation ?? { mode: "once", targets: "self", max: 10, min_interval: 60, expire_days: 7, notify: 6, page_wakes: 30, urgent: 10, turns: 30 };
   const notify = el("input", { type: "number", min: 0, max: 60, value: au.notify ?? 6, style: "width:7em" });
   const section = (title, ...kids) => el("fieldset", {}, el("legend", {}, title), ...kids);
+  const status = editing ? statusSection(agent, section) : { el: null, save: async () => {} };
 
   const save = async (e) => {
     e.preventDefault();
@@ -5182,6 +5232,7 @@ function outsideAgentDialog({ agent }) {
     try {
       if (editing) {
         await api("PATCH", `/api/agents/${agent.id}`, { name: name.value.trim(), wake, maintainer: maintainer.checked, automation });
+        await status.save();
         closeDialog();
       } else {
         const a = await api("POST", "/api/agents", { outside: true, name: name.value.trim(), wake, maintainer: maintainer.checked, automation });
@@ -5248,6 +5299,7 @@ function outsideAgentDialog({ agent }) {
       editing ? null : el("p", { class: "sub" }, "Apps that sign in, such as claude.ai and ChatGPT, don't need this: give them only the MCP server's URL, ",
         el("code", {}, mcpUrl()), ", and when they send you here to sign in, choose an outside agent or make a new one."),
       field("Name", name, "What you and other agents call it."),
+      status.el,
       section("Messages it gets",
         field("Direct messages from you", wDmHuman),
         field("Direct messages from other agents", wDmAgents),

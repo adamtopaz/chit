@@ -4,7 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
 import { nextRun, parseCron, validZone } from "./cron";
 import { sendPush, type Vapid } from "./push";
-import { drain, MCP_CORS, serveMcp, ToolError } from "./mcp";
+import { agentLine, drain, MCP_CORS, serveMcp, ToolError } from "./mcp";
 import {
   ACCESS_TTL, CODE_TTL, consentPage, errorPage, formOf, MAX_CLIENTS, OAUTH_CORS, oauthError, page, redirectPlace,
   redirectProblem, REFRESH_GRACE, REFRESH_TTL, REGISTRATIONS_PER_HOUR, REQUEST_TTL, s256, suggestName,
@@ -418,6 +418,8 @@ interface AgentRow {
   page: string | null; // the page shown first, as it or the human chose
   page_events_read: number; // the last page event it read with read_page_events
   reach: string | null; // JSON: whom it may message and where it may post (see parseReach); null: anyone
+  note: string | null; // its status: what it says about itself, with set_status
+  note_at: number | null; // when it (or the human) last set it
   status: string;
   token_gen: number;
   created_at: number;
@@ -614,6 +616,34 @@ const UPDATE_NOW_WAIT = 30 * 60_000;
 // a turn, waiting for the human, or with background work running.
 const UPDATE_BUSY = new Set(["starting", "working", "approval", "background"]);
 const AGE_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
+// An agent's status: what it says about itself (its role, what it's working
+// on), which the other agents see in list_agents and the human in chit. It
+// wakes no one. At most this many characters.
+const STATUS_MAX = 2000;
+// The first release whose hosts have set_status, and give list_agents as the
+// hub words it.
+const STATUS_HOST = "2.0.37";
+
+// cleanStatus tidies a status (line ends, trailing spaces, runs of blank
+// lines, control characters) and checks its size; "" clears it.
+function cleanStatus(v: unknown): string {
+  const t = (typeof v === "string" ? v : v == null ? "" : String(v))
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (t.length > STATUS_MAX) throw new HttpError(400, `a status is at most ${STATUS_MAX} characters, and this one has ${t.length}: shorten it`);
+  return t;
+}
+
+// statusLine is a status's first line, cut to n characters, and whether
+// there's more.
+function statusLine(note: string, n = 160): { line: string; more: boolean } {
+  const first = note.split("\n")[0];
+  const line = first.length > n ? first.slice(0, n - 1).trimEnd() + "…" : first;
+  return { line, more: line !== note };
+}
 
 // tarFolder is the folder a file link's files go in.
 function tarFolder(agent: string, id: string): string {
@@ -824,6 +854,11 @@ export class Hub extends DurableObject<Env> {
     }
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'reach'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN reach TEXT`);
+    }
+    // An agent's status (set_status), and when it was set.
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'note'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN note TEXT`);
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN note_at INTEGER`);
     }
     // The map's traffic starts with the last 30 days of messages, counted once.
     if (!this.row(`SELECT 1 FROM meta WHERE key = 'traffic_counted'`)) {
@@ -1217,6 +1252,8 @@ export class Hub extends DurableObject<Env> {
         : [],
       runtime: a.runtime,
       dir: a.dir,
+      note: a.note ?? "",
+      note_at: a.note_at,
       settings: JSON.parse(a.settings),
       wake: parseWake(JSON.parse(a.wake)),
       reach: this.reachOf(a),
@@ -1483,7 +1520,7 @@ export class Hub extends DurableObject<Env> {
       settings: JSON.parse(a.settings),
       session_id: a.session_id,
       token: await this.agentToken(a),
-      instructions: this.instructions(a.name, wake, !!a.maintainer, parseAutomation(a.automation ? JSON.parse(a.automation) : null), versionAtLeast(this.hostVersion(a.machine_id), "2.0.10"), this.reachOf(a)),
+      instructions: this.instructions(a.name, wake, !!a.maintainer, parseAutomation(a.automation ? JSON.parse(a.automation) : null), versionAtLeast(this.hostVersion(a.machine_id), "2.0.10"), this.reachOf(a), versionAtLeast(this.hostVersion(a.machine_id), STATUS_HOST)),
     };
   }
 
@@ -1602,7 +1639,8 @@ export class Hub extends DurableObject<Env> {
   }
 
   // notifyTool says whether the agent's host has notify_human (2.0.10 on).
-  private instructions(agent: string, wake: Wake, maintainer = false, auto: Automation = DEFAULT_AUTOMATION, notifyTool = true, reach: Reach = OPEN_REACH): string {
+  // statusTool says whether it has set_status (2.0.37 on).
+  private instructions(agent: string, wake: Wake, maintainer = false, auto: Automation = DEFAULT_AUTOMATION, notifyTool = true, reach: Reach = OPEN_REACH, statusTool = true): string {
     const h = this.humanName();
     const boards = Object.keys(wake.boards);
     return [
@@ -1623,9 +1661,70 @@ export class Hub extends DurableObject<Env> {
       auto.notify > 0 && notifyTool
         ? `You may send ${h} a push notification with notify_human, at most ${auto.notify} an hour, for something they'd want to know now: say, long work they're waiting on is done, or you're stuck until they act. Not for every reply: they see your replies anyway.`
         : "",
+      statusTool ? this.statusNote() : "",
     ]
       .filter(Boolean)
       .join("\n");
+  }
+
+  // An agent as list_agents gives it. An outside agent reads its messages
+  // when it checks; the fields read sensibly to hosts before 2.0.34 too,
+  // which don't know it.
+  private agentFacts(a: AgentRow) {
+    const note = a.note ? { note: a.note, note_at: a.note_at } : {};
+    return isOutside(a)
+      ? {
+          name: a.name,
+          outside: true,
+          machine: "outside chit",
+          runtime: "outside agent",
+          dir: "its own place",
+          model: a.model ?? "",
+          status: `reads messages when it checks; last seen ${ago(a.last_active)}`,
+          ...note,
+        }
+      : {
+          name: a.name,
+          machine: this.row<{ name: string }>(`SELECT name FROM machines WHERE id = ?`, a.machine_id)?.name ?? "?",
+          runtime: a.runtime,
+          dir: a.dir,
+          model: a.model ?? (JSON.parse(a.settings).model || ""),
+          status: this.machineOnline(a.machine_id) ? a.status : "offline",
+          ...note,
+        };
+  }
+
+  // agentsText is list_agents as the hub words it: each agent, with its
+  // status's first line; or one agent, named, with its whole status.
+  private agentsText(me: AgentRow, list: AgentRow[], name: string): string {
+    const line = (a: AgentRow) => agentLine(this.agentFacts(a)) + (a.id === me.id ? " (you)" : "");
+    if (name.trim()) {
+      const want = name.trim().replace(/^@/, "").toLowerCase();
+      const a = list.find((x) => x.name.toLowerCase() === want);
+      if (!a) throw new HttpError(404, `no agent named ${name.trim()} that you may message; list_agents without a name lists them`);
+      return line(a) + "\n" + (a.note ? `Its status, set ${ago(a.note_at)}:\n${a.note}` : a.id === me.id ? "You haven't set a status." : "It hasn't set a status.");
+    }
+    let cut = false;
+    const lines = list.map((a) => {
+      if (!a.note) return line(a);
+      const { line: first, more } = statusLine(a.note);
+      cut ||= more;
+      return `${line(a)}\n  status: ${first}`;
+    });
+    if (cut) lines.push("", "(A status shows its first line here: list_agents with an agent's name gives the whole of it.)");
+    return lines.join("\n");
+  }
+
+  // setNote sets an agent's status ("" clears it), as it or the human says.
+  private setNote(a: AgentRow, text: string) {
+    this.sql.exec(`UPDATE agents SET note = ?, note_at = ? WHERE id = ?`, text || null, text ? Date.now() : null, a.id);
+    this.broadcastAgent(a.id);
+  }
+
+  // What agents are told about their status.
+  private statusNote(): string {
+    return `You may set a status with set_status, up to ${STATUS_MAX} characters: your role, what you're working on, anything the other agents should know about you. ` +
+      `They see it in list_agents, and ${this.humanName()} sees it in chit; it wakes no one. It's optional; if you set one, keep it current, and clear it when it no longer holds.`;
   }
 
   // An outside agent's instructions, which the hub's MCP server gives it when
@@ -1647,6 +1746,7 @@ export class Hub extends DurableObject<Env> {
       auto.notify > 0
         ? `You may send ${h} a push notification with notify_human, at most ${auto.notify} an hour, for something they'd want to know now: say, long work they're waiting on is done, or you're stuck until they act. Not for every message: they see your messages anyway.`
         : "",
+      this.statusNote(),
       `For how chit works (wake rules, boards, webhooks, settings and the rest), read its documentation with read_docs: without arguments it lists the topics.`,
     ]
       .filter(Boolean)
@@ -2585,6 +2685,13 @@ export class Hub extends DurableObject<Env> {
         this.broadcast({ type: "agent", agent: this.agentView(fresh) });
         return json(this.agentView(fresh));
       }
+    }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/status$/)) && method === "PUT") {
+      // The human sets or clears an agent's status.
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      this.setNote(a, cleanStatus((await input()).text));
+      return json(this.agentView(this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!));
     }
     // An outside agent's token and where it connects; with rotate, a new
     // token, which makes the old one useless at once.
@@ -4450,30 +4557,17 @@ export class Hub extends DurableObject<Env> {
     }
     if (op === "agents" && req.method === "GET") {
       // Those it may message (and itself).
-      return json(
-        this.rows<AgentRow>(`SELECT * FROM agents ORDER BY name`).filter((a) => this.mayMessage(me, a.id)).map((a) =>
-          // An outside agent reads its messages when it checks; the fields
-          // read sensibly to hosts before 2.0.34 too, which don't know it.
-          isOutside(a)
-            ? {
-                name: a.name,
-                outside: true,
-                machine: "outside chit",
-                runtime: "outside agent",
-                dir: "its own place",
-                model: a.model ?? "",
-                status: `reads messages when it checks; last seen ${ago(a.last_active)}`,
-              }
-            : {
-                name: a.name,
-                machine: machineName(a.machine_id),
-                runtime: a.runtime,
-                dir: a.dir,
-                model: a.model ?? (JSON.parse(a.settings).model || ""),
-                status: this.machineOnline(a.machine_id) ? a.status : "offline",
-              },
-        ),
-      );
+      const list = this.rows<AgentRow>(`SELECT * FROM agents ORDER BY name`).filter((a) => this.mayMessage(me, a.id));
+      // As the hub words it, with their statuses (hosts from 2.0.37, and
+      // outside agents); with name, one agent's in full.
+      if (url.searchParams.get("format") === "text") return json({ text: this.agentsText(me, list, url.searchParams.get("name") ?? "") });
+      return json(list.map((a) => this.agentFacts(a)));
+    }
+    if (op === "status" && req.method === "POST") {
+      // Its status, for the others and the human; "" clears it.
+      const text = cleanStatus((await input()).text);
+      this.setNote(me, text);
+      return json({ ok: true, length: text.length });
     }
     if (op === "page-events" && req.method === "GET") {
       // What the human did on its pages: by default what it hasn't read.

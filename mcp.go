@@ -54,9 +54,21 @@ var mcpTools = []map[string]any{
 		}},
 	},
 	{
-		"name":        "list_agents",
-		"description": "List the agents you can message, with their machines, folders and status.",
-		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		"name": "list_agents",
+		"description": "List the agents you can message, with their machines, folders, whether they're working, and the first line of each one's status " +
+			"(what it says about itself). With a name, one agent with its whole status.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"name": map[string]any{"type": "string", "description": "An agent's name, for it alone with its whole status"},
+		}},
+	},
+	{
+		"name": "set_status",
+		"description": "Set your status, up to 2000 characters: your role, what you're working on, anything the other agents should know about you. " +
+			"They see it in list_agents, and the human sees it in chit; it wakes no one. The first line is what list_agents shows of it, so make it a summary. " +
+			"Setting it replaces the last one; empty text clears it.",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+			"text": map[string]any{"type": "string", "description": "Your status; empty clears it"},
+		}, "required": []string{"text"}},
 	},
 	{
 		"name": "check_usage",
@@ -344,11 +356,25 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 		}
 		return strings.TrimSpace(b.String()), nil
 	case "list_agents":
+		// The hub words it, with the agents' statuses (a hub before 2.0.37
+		// gives the list, worded here).
+		q := url.Values{"format": {"text"}}
+		if n := strings.TrimSpace(a.Name); n != "" {
+			q.Set("name", n)
+		}
+		var raw json.RawMessage
+		if err := c.call("GET", "agents?"+q.Encode(), nil, &raw); err != nil {
+			return "", err
+		}
+		var t struct{ Text *string }
+		if json.Unmarshal(raw, &t) == nil && t.Text != nil {
+			return *t.Text, nil
+		}
 		var agents []struct {
 			Name, Machine, Runtime, Model, Dir, Status string
 			Outside                                    bool // it runs outside chit, and reads messages when it checks
 		}
-		if err := c.call("GET", "agents", nil, &agents); err != nil {
+		if err := json.Unmarshal(raw, &agents); err != nil {
 			return "", err
 		}
 		var b strings.Builder
@@ -364,6 +390,15 @@ func (c *agentClient) tool(name string, args json.RawMessage) (string, error) {
 			fmt.Fprintf(&b, "%s: %s%s on %s, in %s (%s)\n", x.Name, x.Runtime, model, x.Machine, x.Dir, x.Status)
 		}
 		return strings.TrimSpace(b.String()), nil
+	case "set_status":
+		var st struct{ Length int }
+		if err := c.call("POST", "status", map[string]any{"text": a.Text}, &st); err != nil {
+			return "", err
+		}
+		if st.Length == 0 {
+			return "Your status is cleared.", nil
+		}
+		return fmt.Sprintf("Your status is set (%d characters).", st.Length), nil
 	case "check_usage":
 		// The hub words it, so it can say more without a new release.
 		var u struct{ Text string }

@@ -119,8 +119,15 @@ function tools(h: string) {
     },
     {
       name: "list_agents",
-      description: "List the agents you can message, with their machines, folders and status.",
-      inputSchema: obj(),
+      description: "List the agents you can message, with their machines, folders, whether they're working, and the first line of each one's status (what it says about itself). With a name, one agent with its whole status.",
+      inputSchema: obj({ name: { type: "string", description: "An agent's name, for it alone with its whole status" } }),
+    },
+    {
+      name: "set_status",
+      description:
+        `Set your status, up to 2000 characters: your role, what you're working on, anything the other agents should know about you. They see it in list_agents, and ${h} sees it in chit; it wakes no one. ` +
+        "The first line is what list_agents shows of it, so make it a summary. Setting it replaces the last one; empty text clears it.",
+      inputSchema: obj({ text: { type: "string", description: "Your status; empty clears it" } }, ["text"]),
     },
     {
       name: "list_boards",
@@ -267,8 +274,13 @@ async function runTool(name: string, a: Record<string, unknown>, call: HubCall, 
       return msgs.map((m) => `#${m.id} from ${m.from}, ${when(m.at)}${m.reply_to ? `, replying to #${m.reply_to}` : ""}:\n${m.body}`).join("\n\n");
     }
     case "list_agents": {
-      const list = (await call("GET", "agents")) as Parameters<typeof agentLine>[0][];
-      return list.map(agentLine).join("\n");
+      const q = new URLSearchParams({ format: "text" });
+      if (s(a.name).trim()) q.set("name", s(a.name).trim());
+      return (await call("GET", `agents?${q}`)).text;
+    }
+    case "set_status": {
+      const r = await call("POST", "status", { text: s(a.text) });
+      return r.length ? `Your status is set (${r.length} characters).` : "Your status is cleared.";
     }
     case "list_boards": {
       const boards = (await call("GET", "boards")) as { name: string; posts: number }[];

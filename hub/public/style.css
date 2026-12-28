@@ -827,3 +827,18 @@ button.link.inline { padding: 0; color: var(--accent); font-size: inherit; text-
 .pill.outside { color: var(--accent); border-color: currentColor; }
 .secret.snippet { white-space: pre-wrap; margin: 6px 0; }
 .buttons.left { justify-content: flex-start; margin-top: 8px; }
+/* An agent's status (set_status), under its conversation's header. */
+.note-strip { flex: none; background: var(--panel); border-bottom: 1px solid var(--line); padding: 6px 16px; font-size: 13px; max-height: 40vh; overflow: auto; }
+.note-strip > summary, div.note-strip { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.note-strip > summary { cursor: pointer; list-style: none; }
+.note-strip > summary::-webkit-details-marker { display: none; }
+.note-strip > summary::after { content: "more"; color: var(--accent); font-size: 12px; flex: none; }
+.note-strip[open] > summary::after { content: "less"; }
+.note-strip .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; flex: none; }
+.note-strip .first { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-strip[open] .first { white-space: normal; }
+.note-strip .when { color: var(--muted); font-size: 12px; flex: none; }
+.note-strip .note-body { padding: 4px 0 2px; }
+.note-strip .note-body > :first-child { margin-top: 0; }
+.note-strip .note-body > :last-child { margin-bottom: 0; }
+.row-item .note { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
