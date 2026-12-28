@@ -380,9 +380,15 @@ func (h *host) connect(ctx context.Context) error {
 	for {
 		_, b, err := c.Read(cctx)
 		if err != nil {
+			// Silence first: the watchdog says so before it cancels, which
+			// also makes a write fail, and a select picks at random among
+			// what's ready.
 			select {
 			case e := <-silent:
 				return e
+			default:
+			}
+			select {
 			case e := <-werr:
 				return e
 			default:
