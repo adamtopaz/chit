@@ -277,6 +277,17 @@ CREATE TABLE IF NOT EXISTS machine_updates (
   asked TEXT NOT NULL DEFAULT '[]',        -- JSON: agent IDs
   cut TEXT NOT NULL DEFAULT '[]'           -- JSON: agent IDs
 );
+-- The sessions each agent ran, where it ran them, for forking or moving it
+-- with its past sessions: recorded as each becomes its current session.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  agent_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  machine_id TEXT NOT NULL,
+  dir TEXT NOT NULL,
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, session_id)
+);
 `;
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -420,6 +431,7 @@ interface AgentRow {
   reach: string | null; // JSON: whom it may message and where it may post (see parseReach); null: anyone
   note: string | null; // its status: what it says about itself, with set_status
   note_at: number | null; // when it (or the human) last set it
+  arrival: string | null; // a note for its next turn, after it was forked or moved
   status: string;
   token_gen: number;
   created_at: number;
@@ -623,6 +635,38 @@ const STATUS_MAX = 2000;
 // The first release whose hosts have set_status, and give list_agents as the
 // hub words it.
 const STATUS_HOST = "2.0.37";
+// The first release whose hosts copy agents' sessions, for forking an agent
+// or moving it to another folder or machine.
+const FORK_HOST = "2.0.38";
+// How many past sessions of an agent the hub remembers.
+const SESSIONS_KEPT = 200;
+// How long a fork or move may copy sessions: packing, carrying, unpacking.
+const TRANSFER_STEP = 20 * 60_000;
+// How much of an agent's chat with the human its fork gets: its last messages.
+const FORK_CHAT = 20000;
+
+// b64Size is how many bytes a base64 string holds.
+function b64Size(s: string): number {
+  if (typeof s !== "string") return -1;
+  return (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
+}
+
+// A fork or a move under way, or just over: what the web app shows.
+interface Transfer {
+  id: string;
+  agent: string; // the agent forked or moved
+  mode: "fork" | "move";
+  name: string; // the fork's name, or the agent's
+  from: { machine: string; dir: string };
+  to: { machine: string; dir: string };
+  state: "preparing" | "stopping" | "packing" | "copying" | "unpacking" | "finishing" | "done" | "failed";
+  sent: number; // bytes carried, of size
+  size: number;
+  error?: string;
+  result?: { agent: string; sessions: Record<string, string>; missing: string[] };
+  started_at: number;
+  ended_at?: number;
+}
 
 // cleanStatus tidies a status (line ends, trailing spaces, runs of blank
 // lines, control characters) and checks its size; "" clears it.
@@ -789,6 +833,11 @@ export class Hub extends DurableObject<Env> {
   // Requests to hosts awaiting an answer. The object stays in memory while the
   // HTTP request that made one is open, so a plain map is enough.
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number; machine: string }>();
+  // Forks and moves under way, or just over, by ID; and the agents being
+  // moved, whose messages wait meanwhile.
+  private transfers = new Map<string, Transfer>();
+  private moving = new Set<string>();
+  private stopWaiters = new Map<string, () => void>();
   // When each machine was last asked to look up its limits for check_usage.
   private limitsAsked = new Map<string, number>();
   // An agent's calls by their Idempotency-Key, for a few minutes: the call
@@ -859,6 +908,15 @@ export class Hub extends DurableObject<Env> {
     if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'note'`)) {
       this.sql.exec(`ALTER TABLE agents ADD COLUMN note TEXT`);
       this.sql.exec(`ALTER TABLE agents ADD COLUMN note_at INTEGER`);
+    }
+    // A note for an agent's next turn, after a fork or move; and the sessions
+    // agents ran before the hub recorded them: their current ones.
+    if (!this.row(`SELECT 1 FROM pragma_table_info('agents') WHERE name = 'arrival'`)) {
+      this.sql.exec(`ALTER TABLE agents ADD COLUMN arrival TEXT`);
+      this.sql.exec(
+        `INSERT OR IGNORE INTO agent_sessions (agent_id, session_id, machine_id, dir, first_seen, last_seen)
+         SELECT id, session_id, machine_id, dir, COALESCE(last_active, created_at), COALESCE(last_active, created_at) FROM agents WHERE session_id IS NOT NULL AND machine_id != ''`,
+      );
     }
     // The map's traffic starts with the last 30 days of messages, counted once.
     if (!this.row(`SELECT 1 FROM meta WHERE key = 'traffic_counted'`)) {
@@ -1263,6 +1321,7 @@ export class Hub extends DurableObject<Env> {
       automation: { ...parseAutomation(a.automation ? JSON.parse(a.automation) : null), turns: this.turnLimit(a) },
       live: a.live ? JSON.parse(a.live) : { todos: [], tasks: [] },
       paused: !!a.paused,
+      moving: this.moving.has(a.id), // being moved: its messages wait
       push_muted: !!a.push_muted,
       // Its pages (files in .chit in its folder), and the one shown first.
       pages: a.pages ? JSON.parse(a.pages) : [],
@@ -2098,7 +2157,7 @@ export class Hub extends DurableObject<Env> {
       void this.savePayloads(a);
       return;
     }
-    if (a.paused || BUSY.has(a.status)) return;
+    if (a.paused || BUSY.has(a.status) || this.moving.has(a.id)) return;
     const pending = this.rows<MessageRow & { wake: number }>(
       `SELECT m.*, d.wake FROM deliveries d CROSS JOIN messages m ON m.id = d.message_id
        WHERE d.agent_id = ? AND d.dispatched = 0 ORDER BY m.id`,
@@ -2130,9 +2189,11 @@ export class Hub extends DurableObject<Env> {
       }
     }
 
-    const text = this.batchText(pending, agentId);
+    let text = this.batchText(pending, agentId);
+    if (a.arrival) text = `${a.arrival}\n\n${text}`;
     const sent = this.toHost(a.machine_id, { type: "deliver", agent: agentId, text, images: this.imagesOf(pending) });
     if (!sent) return;
+    if (a.arrival) this.sql.exec(`UPDATE agents SET arrival = NULL WHERE id = ?`, agentId);
     this.sql.exec(
       `UPDATE deliveries SET dispatched = 1 WHERE agent_id = ? AND message_id IN ${IN_LIST}`,
       agentId,
@@ -2193,6 +2254,9 @@ export class Hub extends DurableObject<Env> {
 
   private setStatus(a: AgentRow, status: string, sessionId?: string | null) {
     const now = Date.now();
+    // While it's moved, the session it had is over, whatever its host says.
+    if (this.moving.has(a.id)) sessionId = undefined;
+    if (sessionId && sessionId !== a.session_id) this.recordSession(a.id, sessionId, a.machine_id, a.dir);
     if (sessionId !== undefined) {
       this.sql.exec(
         `UPDATE agents SET status = ?, session_id = ?, last_active = ? WHERE id = ?`,
@@ -2618,6 +2682,7 @@ export class Hub extends DurableObject<Env> {
         Date.now(),
       );
       const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, id)!;
+      if (session) this.recordSession(a.id, session, a.machine_id, a.dir);
       await this.upsertToHost(a);
       this.broadcast({ type: "agent", agent: this.agentView(a) });
       return json(this.agentView(a), 201);
@@ -2685,6 +2750,53 @@ export class Hub extends DurableObject<Env> {
         this.broadcast({ type: "agent", agent: this.agentView(fresh) });
         return json(this.agentView(fresh));
       }
+    }
+    // An agent's sessions, for forking or moving it: its current one, those
+    // the hub recorded it running there, and the rest of its folder's.
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/sessions$/)) && method === "GET") {
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      if (isOutside(a)) throw new HttpError(400, `${a.name} runs outside chit, which has none of its sessions`);
+      const recorded = this.rows<{ session_id: string; first_seen: number; last_seen: number }>(
+        `SELECT session_id, first_seen, last_seen FROM agent_sessions WHERE agent_id = ? AND machine_id = ? AND dir = ? ORDER BY last_seen DESC`,
+        a.id,
+        a.machine_id,
+        a.dir,
+      );
+      let folder: unknown[] = [];
+      let error: string | null = null;
+      try {
+        const list = (await this.rpc(a.machine_id, "list_sessions", { runtime: a.runtime, dir: a.dir })) as { id: string }[];
+        const taken = new Map(
+          this.rows<{ session_id: string; name: string }>(`SELECT session_id, name FROM agents WHERE session_id IS NOT NULL`).map((r) => [r.session_id, r.name]),
+        );
+        folder = (list ?? []).map((x) => ({ ...x, agent: taken.get(x.id) ?? null }));
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      return json({
+        current: a.session_id,
+        recorded: recorded.map((r) => ({ id: r.session_id, first_seen: r.first_seen, last_seen: r.last_seen })),
+        folder,
+        error,
+        version: this.hostVersion(a.machine_id),
+        online: this.machineOnline(a.machine_id),
+      });
+    }
+    // Fork an agent (a new agent, with a copy of its sessions and of its
+    // chat with the human) or move it (the same agent, elsewhere): to
+    // another folder, on its machine or another. It goes on in the
+    // background; the web app hears how it goes.
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/(fork|move)$/)) && method === "POST") {
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, m[1]);
+      if (!a) throw new HttpError(404, "no such agent");
+      if (isOutside(a)) throw new HttpError(400, `${a.name} runs outside chit, which has none of its sessions`);
+      return json(this.startTransfer(a, m[2] as "fork" | "move", await input()), 202);
+    }
+    if ((m = path.match(/^\/api\/transfers\/([^/]+)$/)) && method === "GET") {
+      const t = this.transfers.get(m[1]);
+      if (!t) throw new HttpError(404, "no such fork or move: it ended long ago, or the hub restarted since");
+      return json(t);
     }
     if ((m = path.match(/^\/api\/agents\/([^/]+)\/status$/)) && method === "PUT") {
       // The human sets or clears an agent's status.
@@ -3919,6 +4031,323 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
+  // ---------- forks and moves ----------
+
+  // recordSession notes a session an agent runs, and where.
+  private recordSession(agent: string, session: string, machine: string, dir: string) {
+    if (!machine) return;
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO agent_sessions (agent_id, session_id, machine_id, dir, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (agent_id, session_id) DO UPDATE SET machine_id = excluded.machine_id, dir = excluded.dir, last_seen = excluded.last_seen`,
+      agent,
+      session,
+      machine,
+      dir,
+      now,
+      now,
+    );
+    this.sql.exec(
+      `DELETE FROM agent_sessions WHERE agent_id = ? AND session_id NOT IN (SELECT session_id FROM agent_sessions WHERE agent_id = ? ORDER BY last_seen DESC LIMIT ?)`,
+      agent,
+      agent,
+      SESSIONS_KEPT,
+    );
+  }
+
+  private machineName(id: string): string {
+    return this.row<{ name: string }>(`SELECT name FROM machines WHERE id = ?`, id)?.name ?? "a machine that's gone";
+  }
+
+  // startTransfer checks a fork or move the human asked for, and starts it.
+  private startTransfer(a: AgentRow, mode: "fork" | "move", i: Record<string, unknown>): Transfer {
+    const doing = mode === "fork" ? "forking" : "moving";
+    for (const t of this.transfers.values()) {
+      if (t.agent === a.id && !t.ended_at) throw new HttpError(409, `${a.name} is being ${t.mode === "fork" ? "forked" : "moved"} already`);
+    }
+    const machine = this.row<{ id: string; name: string; info: string }>(`SELECT * FROM machines WHERE id = ?`, str(i.machine_id, "machine_id", 64));
+    if (!machine) throw new HttpError(404, "no such machine");
+    if (!this.machineOnline(machine.id)) throw new HttpError(409, `${machine.name} is offline`);
+    const tv = this.hostVersion(machine.id);
+    if (!versionAtLeast(tv, FORK_HOST)) {
+      throw new HttpError(409, `${doing} an agent to ${machine.name} needs chit ${FORK_HOST} there, and it runs ${tv || "an older version"}: update it first`);
+    }
+    const runtimes = (JSON.parse(machine.info || "{}").runtimes ?? []) as { name: string }[];
+    if (runtimes.length && !runtimes.some((r) => r.name === a.runtime)) throw new HttpError(400, `${machine.name} can't run ${a.runtime}`);
+    const dir = str(i.dir, "dir", 1024);
+    if (!dir.startsWith("/") && !dir.startsWith("~")) throw new HttpError(400, "dir must be an absolute path or start with ~");
+    // Its current session, with the others asked for; or none, to start afresh.
+    const asked = Array.isArray(i.sessions) ? i.sessions.slice(0, SESSIONS_KEPT).map((x) => str(x, "a session", 128)) : [];
+    const ids = i.copy_sessions === false ? [] : [...new Set([a.session_id, ...asked].filter((x): x is string => !!x))];
+    if (ids.length) {
+      if (!this.machineOnline(a.machine_id)) {
+        throw new HttpError(409, `${a.name}'s machine is offline, so its sessions can't be copied: wait until it's back, or ${mode} ${a.name} without them`);
+      }
+      const sv = this.hostVersion(a.machine_id);
+      if (!versionAtLeast(sv, FORK_HOST)) {
+        throw new HttpError(409, `copying ${a.name}'s sessions needs chit ${FORK_HOST} on its machine, and it runs ${sv || "an older version"}: update it first, or ${mode} ${a.name} without them`);
+      }
+    }
+    let nm = a.name;
+    if (mode === "fork") {
+      nm = name(i.name, "the fork's name");
+      if (nm === this.humanName()) throw new HttpError(409, `${nm} is the human's name`);
+      if (this.row(`SELECT 1 FROM agents WHERE name = ?`, nm)) throw new HttpError(409, `an agent named ${nm} exists`);
+    } else {
+      if (UPDATE_BUSY.has(a.status)) throw new HttpError(409, `${a.name} is at work: wait until it's idle, or stop it, then move it`);
+      if (machine.id === a.machine_id && dir === a.dir) throw new HttpError(400, `${a.name} is there already`);
+    }
+    const now = Date.now();
+    for (const [k, o] of this.transfers) if (o.ended_at && o.ended_at < now - 3600_000) this.transfers.delete(k);
+    const t: Transfer = {
+      id: crypto.randomUUID(),
+      agent: a.id,
+      mode,
+      name: nm,
+      from: { machine: a.machine_id, dir: a.dir },
+      to: { machine: machine.id, dir },
+      state: "preparing",
+      sent: 0,
+      size: 0,
+      started_at: now,
+    };
+    this.transfers.set(t.id, t);
+    if (mode === "move") {
+      this.moving.add(a.id);
+      this.broadcastAgent(a.id);
+    }
+    this.broadcast({ type: "transfer", transfer: t });
+    void this.runTransfer(t, ids, i.create === true);
+    return t;
+  }
+
+  private async runTransfer(t: Transfer, ids: string[], create: boolean) {
+    const step = (state: Transfer["state"]) => {
+      t.state = state;
+      this.broadcast({ type: "transfer", transfer: t });
+    };
+    const same = t.from.machine === t.to.machine;
+    let sessions: Record<string, string> = {};
+    let missing: string[] = [];
+    try {
+      const a0 = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, t.agent);
+      if (!a0) throw new Error("the agent is gone");
+      const prep = (await this.rpc(t.to.machine, "prepare_dir", { dir: t.to.dir, create, runtime: a0.runtime }, 60_000)) as { dir: string };
+      t.to.dir = prep.dir;
+      if (t.mode === "move" && same) {
+        const here = (await this.rpc(t.from.machine, "prepare_dir", { dir: t.from.dir }, 60_000).catch(() => null)) as { dir: string } | null;
+        if (here?.dir === prep.dir) throw new Error(`${t.name} is there already`);
+      }
+      if (t.mode === "move" && this.machineOnline(t.from.machine)) {
+        step("stopping");
+        await this.stopForMove(a0);
+      }
+      if (ids.length && same) {
+        step("copying");
+        const r = (await this.rpc(t.to.machine, "copy_sessions", { runtime: a0.runtime, from: t.from.dir, dir: prep.dir, sessions: ids }, TRANSFER_STEP)) as {
+          sessions: Record<string, string>;
+          missing: string[];
+        };
+        sessions = r.sessions ?? {};
+        missing = r.missing ?? [];
+      } else if (ids.length) {
+        step("packing");
+        const k = (await this.rpc(t.to.machine, "session_key", { id: t.id }, 60_000)) as { recipient: string };
+        try {
+          const ex = (await this.rpc(t.from.machine, "export_sessions", { id: t.id, runtime: a0.runtime, dir: t.from.dir, recipient: k.recipient, sessions: ids }, TRANSFER_STEP)) as {
+            size: number;
+            missing: string[];
+          };
+          t.size = ex.size;
+          missing = ex.missing ?? [];
+          step("copying");
+          await this.carrySessions(t);
+          step("unpacking");
+          const r = (await this.rpc(t.to.machine, "import_sessions", { id: t.id, size: t.size, dir: prep.dir }, TRANSFER_STEP)) as { sessions: Record<string, string> };
+          sessions = r.sessions ?? {};
+        } catch (e) {
+          void this.rpc(t.to.machine, "drop_import", { id: t.id }, 10_000).catch(() => {});
+          throw e;
+        } finally {
+          void this.rpc(t.from.machine, "drop_pack", { id: t.id }, 10_000).catch(() => {});
+        }
+      }
+      step("finishing");
+      const a = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, t.agent);
+      if (!a) throw new Error("the agent is gone");
+      const current = ids.length && ids[0] === a0.session_id ? ids[0] : null;
+      const agent = t.mode === "fork" ? await this.finishFork(t, a, current, sessions, ids) : await this.finishMove(t, a, current, sessions, ids);
+      t.result = { agent, sessions, missing };
+      t.state = "done";
+    } catch (e) {
+      t.state = "failed";
+      t.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      t.ended_at = Date.now();
+      if (this.moving.delete(t.agent)) {
+        this.dispatch(t.agent);
+        this.broadcastAgent(t.agent);
+      }
+      this.broadcast({ type: "transfer", transfer: t });
+    }
+  }
+
+  // stopForMove stops an agent's process, and waits until its host says so:
+  // then its session is as it will be copied.
+  private async stopForMove(a: AgentRow) {
+    const stopped = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.stopWaiters.delete(a.id);
+        reject(new Error(`${a.name} didn't stop`));
+      }, 60_000);
+      this.stopWaiters.set(a.id, () => {
+        clearTimeout(timer);
+        this.stopWaiters.delete(a.id);
+        resolve();
+      });
+    });
+    if (!this.toHost(a.machine_id, { type: "action", agent: a.id, action: "stop" })) {
+      this.stopWaiters.get(a.id)?.();
+      throw new Error(`${this.machineName(a.machine_id)} went offline`);
+    }
+    await stopped;
+  }
+
+  // carrySessions carries a pack of sessions from one machine to another,
+  // a few chunks at once: it can't read them, being encrypted to the other.
+  private async carrySessions(t: Transfer) {
+    let next = 0;
+    let told = 0;
+    let failed = false;
+    const worker = async () => {
+      while (next < t.size && !failed) {
+        const off = next;
+        next += ATTACH_CHUNK;
+        const want = Math.min(ATTACH_CHUNK, t.size - off);
+        try {
+          const r = (await this.rpc(t.from.machine, "read_pack", { id: t.id, offset: off, length: ATTACH_CHUNK }, 60_000)) as { data: string };
+          if (b64Size(r.data) !== want) throw new Error("a short read");
+          await this.rpc(t.to.machine, "import_chunk", { id: t.id, offset: off, data: r.data }, 60_000);
+        } catch (e) {
+          failed = true;
+          throw e;
+        }
+        t.sent += want;
+        if (Date.now() - told > 1000) {
+          told = Date.now();
+          this.broadcast({ type: "transfer", transfer: t });
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+  }
+
+  // arrivalNote is what an agent is told, with its next messages, after it
+  // was forked or moved.
+  private arrivalNote(t: Transfer, a: AgentRow, copied: boolean): string {
+    const h = this.humanName();
+    const to = `${this.machineName(t.to.machine)}, in ${t.to.dir}`;
+    const files = `Files there may differ from the ones you saw: check before relying on what you remember of them.`;
+    if (t.mode === "move") {
+      const from = `${this.machineName(t.from.machine)}, in ${t.from.dir}`;
+      return `[chit] ${h} moved you from ${from}, to ${to}${copied ? ", with your session" : ", without your session: you start afresh"}. ${files}`;
+    }
+    return copied
+      ? `[chit] You are ${t.name}, a fork of ${a.name}: ${h} copied ${a.name}'s session to ${to}, as a new agent, and from here on you and ${a.name} are separate agents. ${files}`
+      : `[chit] You are ${t.name}, a fork of ${a.name}, on ${to}, starting afresh: ${a.name}'s session wasn't copied.`;
+  }
+
+  // finishFork makes the fork: a new agent, with the agent's settings, the
+  // copies of its sessions, and a copy of its chat with the human.
+  private async finishFork(t: Transfer, a: AgentRow, current: string | null, sessions: Record<string, string>, ids: string[]): Promise<string> {
+    if (t.name === this.humanName() || this.row(`SELECT 1 FROM agents WHERE name = ?`, t.name)) throw new Error(`an agent named ${t.name} exists now`);
+    const id = crypto.randomUUID();
+    const session = current ? (sessions[current] ?? null) : null;
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO agents (id, name, machine_id, runtime, dir, settings, wake, session_id, maintainer, automation, reach, push_muted, arrival, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      t.name,
+      t.to.machine,
+      a.runtime,
+      t.to.dir,
+      a.settings,
+      a.wake,
+      session,
+      a.maintainer,
+      a.automation,
+      a.reach,
+      a.push_muted,
+      this.arrivalNote(t, a, !!session),
+      now,
+    );
+    for (const old of [...ids].reverse()) if (sessions[old]) this.recordSession(id, sessions[old], t.to.machine, t.to.dir);
+    // Its chat with the human, as it was: the last FORK_CHAT messages.
+    const conv = dmConv(id, "human");
+    const ids2 = new Map<number, number>();
+    const msgs = this.rows<MessageRow>(
+      `SELECT * FROM (SELECT * FROM messages WHERE conv = ? ORDER BY id DESC LIMIT ?) ORDER BY id`,
+      dmConv(a.id, "human"),
+      FORK_CHAT,
+    );
+    for (const m of msgs) {
+      const nid = this.row<{ id: number }>(
+        `INSERT INTO messages (conv, sender, kind, body, reply_to, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        conv,
+        m.sender === a.id ? id : m.sender,
+        m.kind,
+        m.body,
+        m.reply_to ? (ids2.get(m.reply_to) ?? null) : null,
+        m.meta,
+        m.created_at,
+      )!.id;
+      ids2.set(m.id, nid);
+    }
+    const where = (machine: string, dir: string) => `${this.machineName(machine)}, in ${dir}`;
+    const n = Object.keys(sessions).length;
+    const copied = n ? `, with ${n === 1 ? "its session" : `${n} sessions`}` : ", without its sessions";
+    this.post({ conv, sender: id, kind: "event", body: `Forked from ${a.name} (${where(a.machine_id, a.dir)}) to ${where(t.to.machine, t.to.dir)}${copied}` });
+    this.post({ conv: dmConv(a.id, "human"), sender: a.id, kind: "event", body: `Forked into ${t.name}, on ${where(t.to.machine, t.to.dir)}${copied}` });
+    const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, id)!;
+    await this.upsertToHost(fresh);
+    this.broadcast({ type: "agent", agent: this.agentView(fresh) });
+    return id;
+  }
+
+  // finishMove points the agent at its new place, with the copy of its
+  // session: the same agent, with its chat, schedules and the rest.
+  private async finishMove(t: Transfer, a: AgentRow, current: string | null, sessions: Record<string, string>, ids: string[]): Promise<string> {
+    const session = current ? (sessions[current] ?? null) : null;
+    const old = { machine: a.machine_id, dir: a.dir };
+    this.sql.exec(
+      `UPDATE agents SET machine_id = ?, dir = ?, session_id = ?, arrival = ?, status = 'stopped' WHERE id = ?`,
+      t.to.machine,
+      t.to.dir,
+      session,
+      this.arrivalNote(t, a, !!session),
+      a.id,
+    );
+    for (const o of [...ids].reverse()) if (sessions[o]) this.recordSession(a.id, sessions[o], t.to.machine, t.to.dir);
+    if (old.machine !== t.to.machine) {
+      // Its old machine lets it go (or, offline, when it's back).
+      this.toHost(old.machine, { type: "remove", agent: a.id });
+      this.sql.exec(`UPDATE approvals SET status = 'expired' WHERE agent_id = ? AND status = 'pending'`, a.id);
+    }
+    const n = Object.keys(sessions).length;
+    const copied = n ? `, with ${n === 1 ? "its session" : `${n} sessions`}` : ", without its sessions";
+    this.post({
+      conv: dmConv(a.id, "human"),
+      sender: a.id,
+      kind: "event",
+      body: `Moved from ${this.machineName(old.machine)}, in ${old.dir}, to ${this.machineName(t.to.machine)}, in ${t.to.dir}${copied}`,
+    });
+    const fresh = this.row<AgentRow>(`SELECT * FROM agents WHERE id = ?`, a.id)!;
+    await this.upsertToHost(fresh);
+    this.broadcast({ type: "agent", agent: this.agentView(fresh) });
+    return a.id;
+  }
+
   private deleteAgent(a: AgentRow) {
     for (const s of this.rows(`SELECT id FROM schedules WHERE target = ? OR created_by = ?`, `agent:${a.id}`, a.id)) {
       this.sql.exec(`DELETE FROM schedules WHERE id = ?`, s.id);
@@ -3937,6 +4366,7 @@ export class Hub extends DurableObject<Env> {
       this.broadcast({ type: "webhook_removed", id: w.id });
     }
     this.sql.exec(`DELETE FROM agents WHERE id = ?`, a.id);
+    this.sql.exec(`DELETE FROM agent_sessions WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM deliveries WHERE agent_id = ?`, a.id);
     this.sql.exec(`DELETE FROM traffic WHERE sender = ?`, a.id);
     // Others' rules about it go too.
@@ -5015,6 +5445,7 @@ export class Hub extends DurableObject<Env> {
         const resting = status === "idle" || status === "stopped" || status === "background";
         const next = a.status === "throttled" && resting ? "throttled" : status;
         this.setStatus(a, next, session);
+        if (status === "stopped") this.stopWaiters.get(a.id)?.();
         if (status === "idle" || status === "stopped") {
           // What it waited for is over; questions it asked without waiting
           // stay, for the human to answer when they like.

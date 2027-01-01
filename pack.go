@@ -28,7 +28,7 @@ import (
 const (
 	maxPackFiles = 50
 	maxPackTotal = 200 << 20
-	packTTL      = 15 * time.Minute // an unread pack is deleted after this
+	packTTL      = 15 * time.Minute // a pack not read for this long is deleted
 )
 
 var packIDRE = regexp.MustCompile(`^[A-Za-z0-9-]{1,40}$`)
@@ -72,14 +72,17 @@ func cleanPacks() {
 	}
 	ents, _ := os.ReadDir(dir)
 	for _, e := range ents {
+		// pack-PID-…, and sessions on their way here (sessions.go).
 		var pid int
-		fmt.Sscanf(e.Name(), "pack-%d-", &pid)
+		if _, rest, ok := strings.Cut(e.Name(), "-"); ok {
+			fmt.Sscanf(rest, "%d-", &pid)
+		}
 		fi, err := e.Info()
 		if err != nil || pid == os.Getpid() {
 			continue
 		}
 		if pid <= 0 || !processAlive(pid) || time.Since(fi.ModTime()) > packTTL {
-			os.Remove(filepath.Join(dir, e.Name()))
+			os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
 }
@@ -268,6 +271,9 @@ func writePack(w io.Writer, rcpt age.Recipient, folder string, files []packFile)
 func readPack(id string, offset, length int64) (any, error) {
 	packs.Lock()
 	p := packs.m[id]
+	if p != nil {
+		p.timer.Reset(packTTL) // still being read, as a fork's sessions may be for long
+	}
 	packs.Unlock()
 	if p == nil {
 		return nil, errors.New("no such pack (read already, or too late)")

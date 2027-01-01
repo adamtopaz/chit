@@ -81,6 +81,33 @@ func fakeCodex() {
 				map[string]any{"id": "t-old", "name": "Old work", "preview": "Fix the build\n please", "updatedAt": 1796000000},
 				map[string]any{"id": "t-chit", "preview": "[chit] A new message:\n\n— direct message from adam (human) (#2):\nRun the tests", "updatedAt": 1795000000},
 			}})
+		case "thread/read", "thread/fork":
+			// Threads in files, as Codex keeps them: the first line says
+			// which thread it is, and what it was forked from.
+			id, _ := p["threadId"].(string)
+			found, _ := filepath.Glob(filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "*", "*", "*", "rollout-*-"+id+".jsonl"))
+			if len(found) == 0 {
+				out.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32600, "message": "no rollout found for thread id " + id}})
+				continue
+			}
+			var meta struct {
+				Payload struct {
+					ForkedFromID string `json:"forked_from_id"`
+				} `json:"payload"`
+			}
+			b, _ := os.ReadFile(found[0])
+			first, _, _ := strings.Cut(string(b), "\n")
+			json.Unmarshal([]byte(first), &meta)
+			if m.Method == "thread/read" {
+				respond(m.ID, map[string]any{"thread": map[string]any{"id": id, "path": found[0], "forkedFromId": meta.Payload.ForkedFromID}})
+				continue
+			}
+			nid := fmt.Sprintf("fork-%d-%s", time.Now().UnixNano(), id)
+			path := filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "2027", "01", "01", "rollout-2027-01-01T00-00-00-"+nid+".jsonl")
+			os.MkdirAll(filepath.Dir(path), 0o700)
+			line, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": nid, "forked_from_id": id, "cwd": p["cwd"]}})
+			os.WriteFile(path, append(line, '\n'), 0o600)
+			respond(m.ID, map[string]any{"thread": map[string]any{"id": nid, "path": path, "forkedFromId": id, "cwd": p["cwd"]}})
 		case "thread/start":
 			if f := os.Getenv("FAKE_CODEX_ARGS"); f != "" {
 				os.WriteFile(f, m.Params, 0o600)

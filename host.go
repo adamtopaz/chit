@@ -766,6 +766,61 @@ func (h *host) rpc(method string, params json.RawMessage) (any, error) {
 			return readPack(f.ID, f.Offset, f.Length)
 		}
 		return dropPack(f.ID)
+	case "prepare_dir":
+		// The folder an agent is going to, made if it's missing.
+		var f struct {
+			Dir    string
+			Create bool
+		}
+		json.Unmarshal(params, &f)
+		dir, created, err := h.prepareDir(f.Dir, f.Create)
+		if err != nil {
+			return nil, err
+		}
+		if p.Runtime != "" {
+			rt, ok := runtimes[p.Runtime]
+			if !ok {
+				return nil, fmt.Errorf("unknown runtime %q", p.Runtime)
+			}
+			if rt.Version() == "" {
+				return nil, fmt.Errorf("%s isn't installed on this machine", rt.Title())
+			}
+		}
+		return map[string]any{"dir": dir, "created": created}, nil
+	case "export_sessions", "session_key", "import_chunk", "import_sessions", "drop_import", "copy_sessions":
+		// An agent's sessions, copied for a fork or a move (sessions.go).
+		var f struct {
+			ID, Runtime, Dir, From, Recipient, Data string
+			Sessions                                []string
+			Offset, Size                            int64
+		}
+		json.Unmarshal(params, &f)
+		switch method {
+		case "export_sessions":
+			dir, err := h.sessionsDir(f.Dir)
+			if err != nil {
+				return nil, err
+			}
+			return exportSessions(f.ID, f.Runtime, dir, f.Recipient, f.Sessions)
+		case "session_key":
+			return sessionKey(f.ID)
+		case "import_chunk":
+			return importChunk(f.ID, f.Offset, f.Data)
+		case "drop_import":
+			return dropImport(f.ID)
+		}
+		dir, err := h.checkDir(f.Dir)
+		if err != nil {
+			return nil, err
+		}
+		if method == "import_sessions" {
+			return importSessions(f.ID, f.Size, dir)
+		}
+		from, err := h.sessionsDir(f.From)
+		if err != nil {
+			return nil, err
+		}
+		return copySessions(f.Runtime, from, dir, f.Sessions)
 	case "list_sessions":
 		rt, ok := runtimes[p.Runtime]
 		if !ok {

@@ -103,6 +103,26 @@ its permission requests with a tap.
 - **Creating an agent.** You pick a machine, a runtime and a folder, and either
   start a new session or pick one of that folder's existing sessions to resume
   (Claude Code sessions, or Codex threads).
+- **Forking and moving agents.** In an agent's settings, Fork or move copies
+  its sessions to another folder, on its machine or another. A fork is a new
+  agent with the agent's settings and rules, copies of its sessions, and a
+  copy of its chat with you; the original carries on, and from then on
+  they're separate. A move is the same agent elsewhere: it keeps its name,
+  chat, schedules, webhooks and rules, stops first (so only an idle agent
+  moves), and goes on from a copy of its session. Its current session always
+  goes; you choose which of its past sessions go too (the hub remembers the
+  sessions each agent ran from chit 2.0.38 on, and the folder's others can be
+  picked). Only sessions are copied, never the agent's files: those are up to
+  you, and the folder, made if it's missing, may hold other files or none. An
+  agent whose machine is offline can still move, say to a fresh machine,
+  without its sessions, starting afresh. The copies are new sessions: Claude
+  Code's under new IDs, with their folder changed; Codex's forked into new
+  threads (with the threads they were forked from, which they need). Between
+  machines, the one that has the sessions packs them, gzipped and encrypted
+  with age to a key the other made for them, and the hub carries the chunks
+  across without being able to read them. The agent's next message starts
+  with a note saying where it came from and where it is now, and that files
+  there may differ. Both machines need chit 2.0.38 or later.
 - **Settings.** Each runtime declares its own, and the web app shows them for
   each agent. For Claude Code, the model, reasoning effort and permission mode
   change on the running agent (clearing the effort, back to the default,

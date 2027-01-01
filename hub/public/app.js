@@ -320,6 +320,7 @@ async function api(method, path, body) {
 // server: chit can't start or stop it, and it reads messages when it checks.
 function agentStatus(a) {
   if (a.outside) return "outside";
+  if (a.moving) return "moving";
   const m = S.machines.get(a.machine_id);
   return m && m.online ? a.status : "offline";
 }
@@ -540,6 +541,10 @@ function apply(ev) {
         return;
       }
       break;
+    case "transfer":
+      // A fork or move under way: its dialog, if open, shows how it goes.
+      TRANSFER_WATCH?.(ev.transfer);
+      return;
     case "agent_removed":
       S.agents.delete(ev.id);
       if (S.view.type === "agent" && S.view.id === ev.id) S.view = { type: "home" };
@@ -1797,7 +1802,7 @@ function renderMain() {
 
 // The order agents are listed in: those that need you, then those at work,
 // then the rest.
-const STATUS_RANK = { approval: 0, error: 1, throttled: 2, working: 3, starting: 3, background: 4, idle: 5, outside: 5, stopped: 6, offline: 7 };
+const STATUS_RANK = { approval: 0, error: 1, throttled: 2, working: 3, starting: 3, moving: 3, background: 4, idle: 5, outside: 5, stopped: 6, offline: 7 };
 
 // Where outside agents connect: the hub's MCP server.
 const mcpUrl = () => S.mcpUrl || `${location.origin}/api/mcp`;
@@ -5174,6 +5179,9 @@ async function agentDialog({ machine, agent }) {
   const automationOf = () => ({ mode: auMode.value, targets: auTargets.value, max: Number(auMax.value), min_interval: Number(auInterval.value), expire_days: Number(auExpire.value), notify: Number(auNotify.value), page_wakes: Number(auPageWakes.value), urgent: Number(auUrgent.value), turns: Number(auTurns.value) });
   const danger = editing
     ? el("div", { class: "danger-zone" },
+        el("div", {}, el("b", {}, "Fork or move"), el("div", { class: "sub" }, "Copy it, with its sessions, to another folder or machine; or move it there.")),
+        el("button", { type: "button", onclick: () => transferDialog(agent) }, "Fork or move…"),
+        el("div", { class: "break" }),
         el("div", {}, el("b", {}, "Session"), el("div", { class: "sub" }, agent.session_id ? `Resumes ${agent.session_id.slice(0, 8)}…` : "Starts a new one at its next message")),
         el("button", { type: "button", onclick: async () => { if (confirm("Start a new session? The agent forgets this conversation; the old session stays on the machine.")) { await act(agent, "new_session"); closeDialog(); } } }, "New session"),
         el("button", { type: "button", class: "danger", onclick: async () => { if (confirm(`Delete ${agent.name}? Its session stays on the machine.`)) { await api("DELETE", `/api/agents/${agent.id}`); closeDialog(); go({ type: "home" }); } } }, "Delete agent"))
@@ -5197,6 +5205,224 @@ async function agentDialog({ machine, agent }) {
       el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), el("button", { class: "primary" }, editing ? "Save" : "Create agent"))),
   );
   browse(dir);
+}
+
+// ---------- forking and moving agents ----------
+
+// The first release whose hosts copy agents' sessions.
+const FORK_HOST = "2.0.38";
+// Called with each fork or move the hub tells of, while its dialog is open.
+let TRANSFER_WATCH = null;
+
+// transferDialog forks an agent (a new agent, with copies of its sessions and
+// its chat with you) or moves it (the same agent, elsewhere, with a copy of
+// its session), to another folder, on its machine or another.
+async function transferDialog(agent) {
+  const err = el("p", { class: "error-text" });
+  const here = S.machines.get(agent.machine_id);
+  const canHost = (m) =>
+    !m.online ? "offline"
+      : compareVersions(m.info?.version ?? "", FORK_HOST) < 0 ? `needs chit ${FORK_HOST}`
+      : (m.info?.runtimes ?? []).length && !(m.info.runtimes).some((r) => r.name === agent.runtime) ? `no ${agent.runtime}`
+      : "";
+  const machines = [...S.machines.values()].sort((a, b) => (a.id === agent.machine_id ? -1 : b.id === agent.machine_id ? 1 : a.name.localeCompare(b.name)));
+  const mode = el("select", {},
+    el("option", { value: "fork" }, "Fork: a new agent, with a copy of its sessions and its chat with you"),
+    el("option", { value: "move" }, "Move: the same agent, elsewhere, with a copy of its session"));
+  const modeHelp = el("div", { class: "help" });
+  const machine = el("select", {}, machines.map((m) => {
+    const why = canHost(m);
+    return el("option", { value: m.id, disabled: !!why, selected: m.id === agent.machine_id && !why }, `${m.name}${m.id === agent.machine_id ? " (where it is)" : ""}${why ? ` (${why})` : ""}`);
+  }));
+  // The name of a fork: the agent's, with the first free number.
+  let n = 2;
+  while ([...S.agents.values()].some((a) => a.name === `${agent.name}-${n}`)) n++;
+  const name = el("input", { value: `${agent.name}-${n}`, required: true, autocapitalize: "none", autocomplete: "off" });
+  const nameField = field("Name of the fork", name, "What you and other agents call it. It gets the agent's settings and rules.");
+
+  // The folder: browsed, or typed (and made if it's missing).
+  const dirInput = el("input", { value: agent.dir, required: true, autocapitalize: "none", autocomplete: "off" });
+  const create = el("input", { type: "checkbox", checked: true, style: "width:auto" });
+  const browser = el("div", { class: "browser" });
+  const browse = async (path, quiet) => {
+    browser.replaceChildren(el("div", { class: "entry sub" }, "Loading…"));
+    try {
+      const l = await api("GET", `/api/machines/${machine.value}/dirs?path=${encodeURIComponent(path)}`);
+      dirInput.value = l.path;
+      const entries = [];
+      if (l.parent) entries.push(el("div", { class: "entry", onclick: () => browse(l.parent) }, icon("up"), el("span", {}, "Up")));
+      for (const r of l.roots) if (r !== l.path) entries.push(el("div", { class: "entry sub", title: r, onclick: () => browse(r) }, icon("home"), el("span", {}, r)));
+      for (const d of l.dirs) entries.push(el("div", { class: "entry", title: d, onclick: () => browse(`${l.path}/${d}`) }, icon("folder"), el("span", {}, d)));
+      browser.replaceChildren(...entries);
+    } catch (ex) {
+      // A folder that isn't there (yet): start at the machine's first root.
+      if (quiet) return browse("", false);
+      browser.replaceChildren(el("div", { class: "entry error-text" }, ex.message));
+    }
+  };
+  machine.onchange = () => {
+    const keep = dirInput.value;
+    browse(keep, true).then(() => {
+      // Keep the folder typed, if the machine has no such folder: it's made.
+      if (dirInput.value !== keep && machine.value !== agent.machine_id) dirInput.value = keep;
+    });
+  };
+
+  // Its sessions: the current one always goes; those it ran there are
+  // offered, and the folder's others, unchecked.
+  const copy = el("input", { type: "checkbox", checked: true, style: "width:auto" });
+  const sessionsEl = el("div", { class: "browser" }, el("div", { class: "entry sub" }, "Loading sessions…"));
+  const chosen = new Set();
+  let sourceReady = true;
+  const loadSessions = async () => {
+    try {
+      const r = await api("GET", `/api/agents/${agent.id}/sessions`);
+      sourceReady = r.online && compareVersions(r.version ?? "", FORK_HOST) >= 0;
+      if (!sourceReady) {
+        copy.checked = false;
+        copy.disabled = true;
+        sessionsEl.replaceChildren(el("div", { class: "entry sub" }, r.online
+          ? `Its machine runs chit ${r.version || "(an older version)"}: copying its sessions needs ${FORK_HOST} there. Update it first, or go on without them.`
+          : "Its machine is offline, so its sessions can't be copied: wait until it's back, or go on without them (it starts afresh)."));
+        return;
+      }
+      const info = new Map(r.folder.map((x) => [x.id, x]));
+      const recorded = new Set(r.recorded.map((x) => x.id));
+      const ids = [...new Set([r.current, ...r.recorded.map((x) => x.id), ...r.folder.filter((x) => !x.agent || x.agent === agent.name).map((x) => x.id)].filter(Boolean))];
+      if (!ids.length) {
+        sessionsEl.replaceChildren(el("div", { class: "entry sub" }, "It has no session yet: it starts afresh there."));
+        return;
+      }
+      const rows = ids.map((id) => {
+        const x = info.get(id);
+        const rec = r.recorded.find((y) => y.id === id);
+        const cur = id === r.current;
+        if (recorded.has(id) && !cur) chosen.add(id);
+        const box = el("input", { type: "checkbox", checked: cur || recorded.has(id), disabled: cur, onchange: (e) => (e.target.checked ? chosen.add(id) : chosen.delete(id)) });
+        const when = x?.modified ?? rec?.last_seen;
+        const tags = [cur ? "current" : recorded.has(id) ? "ran by it" : null, when ? ago(when) : null, id.slice(0, 8)].filter(Boolean).join(" · ");
+        return el("label", { class: "session" }, box,
+          el("div", {},
+            el("div", {}, el("b", {}, x?.title || (cur ? "Current session" : "(untitled)")), " ", el("span", { class: "sub" }, tags)),
+            (x?.recent ?? []).map((t) => el("div", { class: "recent" }, t))));
+      });
+      if (r.error) rows.push(el("div", { class: "entry sub" }, `Couldn't list the folder's sessions: ${r.error}`));
+      sessionsEl.replaceChildren(...rows);
+    } catch (ex) {
+      sessionsEl.replaceChildren(el("div", { class: "entry error-text" }, ex.message));
+    }
+  };
+  copy.onchange = () => (sessionsEl.hidden = !copy.checked);
+
+  const showMode = () => {
+    const fork = mode.value === "fork";
+    nameField.hidden = !fork;
+    modeHelp.textContent = fork
+      ? `${agent.name} carries on as it is. The fork starts from the same conversation, in the folder you choose, and from then on they're separate agents.`
+      : `${agent.name} keeps its name, chat, schedules, webhooks and rules, and goes on from the same conversation in the folder you choose. It stops first (wait until it's idle). Files aren't moved: that's up to you.`;
+    submit.textContent = fork ? "Fork" : "Move";
+  };
+  const submit = el("button", { class: "primary" }, "Fork");
+  mode.onchange = showMode;
+
+  const progress = el("div", { hidden: true });
+  const form = el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      err.textContent = "";
+      const body = {
+        machine_id: machine.value,
+        dir: dirInput.value.trim(),
+        create: create.checked,
+        copy_sessions: copy.checked,
+        sessions: [...chosen],
+        name: name.value.trim(),
+      };
+      submit.disabled = true;
+      try {
+        const t = await api("POST", `/api/agents/${agent.id}/${mode.value}`, body);
+        watch(t);
+      } catch (ex) {
+        err.textContent = ex.message;
+        submit.disabled = false;
+      }
+    },
+  });
+  // How it goes, until it's done.
+  const watch = (t) => {
+    form.hidden = true;
+    progress.hidden = false;
+    let last = t;
+    const fill = (...kids) => progress.replaceChildren(...kids.filter(Boolean));
+    const draw = (t) => {
+      last = t;
+      const doing = t.mode === "fork" ? `Forking ${agent.name} into ${t.name}` : `Moving ${agent.name}`;
+      const steps = { preparing: "Getting the folder ready", stopping: `Stopping ${agent.name}`, packing: "Packing its sessions (encrypted for the other machine)", copying: t.size ? `Copying its sessions: ${sizeText(t.sent)} of ${sizeText(t.size)}` : "Copying its sessions", unpacking: "Filing its sessions in the new folder", finishing: "Finishing" };
+      const where = `${S.machines.get(t.to.machine)?.name ?? "?"}, in ${t.to.dir}`;
+      const bar = t.state === "copying" && t.size ? el("div", { class: "limit" }, el("div", { class: "bar" }, el("span", { style: `width:${Math.round((100 * t.sent) / t.size)}%` }))) : null;
+      const missing = t.result?.missing?.length ? el("p", { class: "sub" }, `Not found, so not copied: ${t.result.missing.map((x) => x.slice(0, 8)).join(", ")}.`) : null;
+      if (t.state === "done") {
+        TRANSFER_WATCH = null;
+        const a = S.agents.get(t.result.agent);
+        fill(
+          el("h2", {}, t.mode === "fork" ? `Forked into ${t.name}` : `Moved ${agent.name}`),
+          el("p", {}, `${t.mode === "fork" ? t.name : agent.name} is on ${where}${Object.keys(t.result.sessions).length ? ", going on from the same conversation" : ", starting afresh"}. Its next message tells it so.`),
+          missing,
+          el("div", { class: "buttons" },
+            el("button", { type: "button", onclick: closeDialog }, "Close"),
+            el("button", { type: "button", class: "primary", onclick: () => { closeDialog(); go({ type: "agent", id: t.result.agent }); } }, `Open ${a?.name ?? t.name}`)));
+      } else if (t.state === "failed") {
+        TRANSFER_WATCH = null;
+        fill(
+          el("h2", {}, t.mode === "fork" ? "The fork failed" : "The move failed"),
+          el("p", { class: "error-text" }, t.error),
+          el("p", { class: "sub" }, t.mode === "move" ? `${agent.name} stays where it was.` : "No agent was made."),
+          el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close")));
+      } else {
+        fill(el("h2", {}, doing), el("p", {}, `To ${where}`), el("p", { class: "sub" }, `${steps[t.state] ?? t.state}…`), bar,
+          el("p", { class: "sub" }, "You can close this: it goes on, and the agent's chat says when it's done."),
+          el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Close")));
+      }
+    };
+    TRANSFER_WATCH = (u) => u.id === t.id && draw(u);
+    draw(t);
+    // If the hub's word was missed (a reconnect), ask.
+    const poll = setInterval(async () => {
+      if (TRANSFER_WATCH === null || document.getElementById("modal").hidden) return clearInterval(poll);
+      try {
+        const u = await api("GET", `/api/transfers/${t.id}`);
+        if (u.state !== last.state || u.sent !== last.sent) draw(u);
+      } catch {}
+    }, 5000);
+  };
+
+  form.append(
+    el("h2", {}, `Fork or move ${agent.name}`),
+    el("p", { class: "sub dialog-sub" }, `Now on ${here?.name ?? "?"}, in ${agent.dir}`),
+    el("div", { class: "field" }, el("label", {}, "What"), mode, modeHelp),
+    nameField,
+    field("Machine", machine),
+    field("Folder", dirInput, "Its files aren't copied: only its sessions."),
+    browser,
+    el("label", { class: "check" }, create, "Make the folder if it's missing"),
+    el("fieldset", {}, el("legend", {}, "Sessions"),
+      el("label", { class: "check" }, copy, "Copy its sessions (otherwise it starts afresh)"),
+      sessionsEl),
+    err,
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeDialog }, "Cancel"), submit));
+  dialog(form, progress);
+  showMode();
+  browse(agent.dir, true);
+  loadSessions();
+  // Closing the dialog stops watching.
+  const modal = document.getElementById("modal");
+  const stop = new MutationObserver(() => {
+    if (modal.hidden) {
+      TRANSFER_WATCH = null;
+      stop.disconnect();
+    }
+  });
+  stop.observe(modal, { attributes: true, attributeFilter: ["hidden"] });
 }
 
 // ---------- outside agents ----------
