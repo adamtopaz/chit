@@ -5357,9 +5357,10 @@ async function transferDialog(agent) {
     const draw = (t) => {
       last = t;
       const doing = t.mode === "fork" ? `Forking ${agent.name} into ${t.name}` : `Moving ${agent.name}`;
-      const steps = { preparing: "Getting the folder ready", stopping: `Stopping ${agent.name}`, packing: "Packing its sessions (encrypted for the other machine)", copying: t.size ? `Copying its sessions: ${sizeText(t.sent)} of ${sizeText(t.size)}` : "Copying its sessions", unpacking: "Filing its sessions in the new folder", finishing: "Finishing" };
+      const steps = { preparing: "Getting the folder ready", stopping: `Stopping ${agent.name}`, packing: "Packing its sessions (encrypted for the other machine)", copying: t.size ? `Copying its sessions: ${sizeText(t.sent)} of ${sizeText(t.size)}` : "Copying its sessions", unpacking: "Filing its sessions in the new folder", chat: t.chat ? `Copying its chat with you: ${t.chat.copied.toLocaleString()} of ${t.chat.total.toLocaleString()} messages` : "Copying its chat with you", finishing: "Finishing" };
       const where = `${S.machines.get(t.to.machine)?.name ?? "?"}, in ${t.to.dir}`;
-      const bar = t.state === "copying" && t.size ? el("div", { class: "limit" }, el("div", { class: "bar" }, el("span", { style: `width:${Math.round((100 * t.sent) / t.size)}%` }))) : null;
+      const frac = t.state === "copying" && t.size ? t.sent / t.size : t.state === "chat" && t.chat?.total ? t.chat.copied / t.chat.total : null;
+      const bar = frac != null ? el("div", { class: "limit" }, el("div", { class: "bar" }, el("span", { style: `width:${Math.round(100 * frac)}%` }))) : null;
       const missing = t.result?.missing?.length ? el("p", { class: "sub" }, `Not found, so not copied: ${t.result.missing.map((x) => x.slice(0, 8)).join(", ")}.`) : null;
       if (t.state === "done") {
         TRANSFER_WATCH = null;
@@ -5391,7 +5392,7 @@ async function transferDialog(agent) {
       if (TRANSFER_WATCH === null || document.getElementById("modal").hidden) return clearInterval(poll);
       try {
         const u = await api("GET", `/api/transfers/${t.id}`);
-        if (u.state !== last.state || u.sent !== last.sent) draw(u);
+        if (u.state !== last.state || u.sent !== last.sent || u.chat?.copied !== last.chat?.copied) draw(u);
       } catch {}
     }, 5000);
   };

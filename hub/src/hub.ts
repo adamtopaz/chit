@@ -642,8 +642,9 @@ const FORK_HOST = "2.0.38";
 const SESSIONS_KEPT = 200;
 // How long a fork or move may copy sessions: packing, carrying, unpacking.
 const TRANSFER_STEP = 20 * 60_000;
-// How much of an agent's chat with the human its fork gets: its last messages.
-const FORK_CHAT = 20000;
+// A fork gets all of the agent's chat with the human, copied this many
+// messages at a time, with the hub free to do other work in between.
+const FORK_CHAT_BATCH = 1000;
 
 // b64Size is how many bytes a base64 string holds.
 function b64Size(s: string): number {
@@ -659,9 +660,10 @@ interface Transfer {
   name: string; // the fork's name, or the agent's
   from: { machine: string; dir: string };
   to: { machine: string; dir: string };
-  state: "preparing" | "stopping" | "packing" | "copying" | "unpacking" | "finishing" | "done" | "failed";
+  state: "preparing" | "stopping" | "packing" | "copying" | "unpacking" | "chat" | "finishing" | "done" | "failed";
   sent: number; // bytes carried, of size
   size: number;
+  chat?: { copied: number; total: number }; // a fork's copy of the chat, as it goes
   error?: string;
   result?: { agent: string; sessions: Record<string, string>; missing: string[] };
   started_at: number;
@@ -4260,9 +4262,49 @@ export class Hub extends DurableObject<Env> {
   // finishFork makes the fork: a new agent, with the agent's settings, the
   // copies of its sessions, and a copy of its chat with the human.
   private async finishFork(t: Transfer, a: AgentRow, current: string | null, sessions: Record<string, string>, ids: string[]): Promise<string> {
-    if (t.name === this.humanName() || this.row(`SELECT 1 FROM agents WHERE name = ?`, t.name)) throw new Error(`an agent named ${t.name} exists now`);
+    const taken = () => t.name === this.humanName() || !!this.row(`SELECT 1 FROM agents WHERE name = ?`, t.name);
+    if (taken()) throw new Error(`an agent named ${t.name} exists now`);
     const id = crypto.randomUUID();
     const session = current ? (sessions[current] ?? null) : null;
+    // Its chat with the human, all of it as it is now, copied a batch at a
+    // time, before the fork is an agent that might get messages.
+    const conv = dmConv(id, "human");
+    const from = dmConv(a.id, "human");
+    const last = this.row<{ id: number | null }>(`SELECT MAX(id) AS id FROM messages WHERE conv = ?`, from)?.id ?? 0;
+    const total = this.row<{ n: number }>(`SELECT COUNT(*) AS n FROM messages WHERE conv = ? AND id <= ?`, from, last)!.n;
+    t.state = "chat";
+    t.chat = { copied: 0, total };
+    this.broadcast({ type: "transfer", transfer: t });
+    const newIds = new Map<number, number>();
+    try {
+      for (let after = 0; ; ) {
+        const msgs = this.rows<MessageRow>(`SELECT * FROM messages WHERE conv = ? AND id > ? AND id <= ? ORDER BY id LIMIT ?`, from, after, last, FORK_CHAT_BATCH);
+        if (!msgs.length) break;
+        for (const m of msgs) {
+          const nid = this.row<{ id: number }>(
+            `INSERT INTO messages (conv, sender, kind, body, reply_to, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+            conv,
+            m.sender === a.id ? id : m.sender,
+            m.kind,
+            m.body,
+            m.reply_to ? (newIds.get(m.reply_to) ?? null) : null,
+            m.meta,
+            m.created_at,
+          )!.id;
+          newIds.set(m.id, nid);
+        }
+        after = msgs[msgs.length - 1].id;
+        t.chat.copied += msgs.length;
+        this.broadcast({ type: "transfer", transfer: t });
+        await new Promise((r) => setTimeout(r, 0)); // the hub's other work goes on
+      }
+      if (taken()) throw new Error(`an agent named ${t.name} exists now`);
+    } catch (e) {
+      this.sql.exec(`DELETE FROM messages WHERE conv = ?`, conv);
+      throw e;
+    }
+    t.state = "finishing";
+    this.broadcast({ type: "transfer", transfer: t });
     const now = Date.now();
     this.sql.exec(
       `INSERT INTO agents (id, name, machine_id, runtime, dir, settings, wake, session_id, maintainer, automation, reach, push_muted, arrival, created_at)
@@ -4283,27 +4325,6 @@ export class Hub extends DurableObject<Env> {
       now,
     );
     for (const old of [...ids].reverse()) if (sessions[old]) this.recordSession(id, sessions[old], t.to.machine, t.to.dir);
-    // Its chat with the human, as it was: the last FORK_CHAT messages.
-    const conv = dmConv(id, "human");
-    const ids2 = new Map<number, number>();
-    const msgs = this.rows<MessageRow>(
-      `SELECT * FROM (SELECT * FROM messages WHERE conv = ? ORDER BY id DESC LIMIT ?) ORDER BY id`,
-      dmConv(a.id, "human"),
-      FORK_CHAT,
-    );
-    for (const m of msgs) {
-      const nid = this.row<{ id: number }>(
-        `INSERT INTO messages (conv, sender, kind, body, reply_to, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-        conv,
-        m.sender === a.id ? id : m.sender,
-        m.kind,
-        m.body,
-        m.reply_to ? (ids2.get(m.reply_to) ?? null) : null,
-        m.meta,
-        m.created_at,
-      )!.id;
-      ids2.set(m.id, nid);
-    }
     const where = (machine: string, dir: string) => `${this.machineName(machine)}, in ${dir}`;
     const n = Object.keys(sessions).length;
     const copied = n ? `, with ${n === 1 ? "its session" : `${n} sessions`}` : ", without its sessions";
